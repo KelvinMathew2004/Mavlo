@@ -28,7 +28,7 @@ actor Letterbox {
     private var activeProbes = Set<String>()
 
     static func cacheFile(for film: Film) -> URL {
-        cache.appendingPathComponent("bars6-\(film.key).json")
+        cache.appendingPathComponent("bars7-\(film.key).json")
     }
 
     private func fileSignature(_ url: URL) -> (size: Int, modified: Date)? {
@@ -157,7 +157,10 @@ actor Letterbox {
         let inset = min(topMin, bottomMin)
         guard inset >= minimum, inset <= height / 4 else { return 0 }
         guard abs(topMin - bottomMin) <= max(14, height / 45) else { return 0 }
-        return inset - inset % 2
+        // Trim 2–4 px of H.264/HEVC chroma-bleed/ringing along the matte boundary so no thin black line remains.
+        let edgeTrim = max(2, (height / 540) * 2)
+        let trimmed = min(height / 4, inset + edgeTrim)
+        return trimmed - trimmed % 2
     }
 
     /// Full-movie keyframe verification. Caches the verified result for instant reuse on future plays.
@@ -281,6 +284,9 @@ actor Letterbox {
         let topHits = topValues.filter { $0 <= topMin + tolerance }.count
         let bottomHits = bottomValues.filter { $0 <= bottomMin + tolerance }.count
         guard topHits >= 3, bottomHits >= 3 else { return nil }
-        return inset - inset % 2
+        // Trim 2–4 px of H.264/HEVC chroma-bleed/ringing along the matte boundary so no thin black line remains.
+        let edgeTrim = max(2, (height / 540) * 2)
+        let trimmed = min(height / 4, inset + edgeTrim)
+        return trimmed - trimmed % 2
     }
 }

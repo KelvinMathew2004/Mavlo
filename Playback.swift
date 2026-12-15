@@ -348,9 +348,11 @@ final class Playback: ObservableObject {
         // draw sub-text natively in SwiftUI to avoid Apple Silicon OpenGL glyph-atlas corruption.
         let ambientBrightness = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
         let ambientSpread = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
+        surface.setAmbientEnabled(ambientEnabled, brightness: ambientBrightness, spread: ambientSpread)
         var options = [
             "vo":"libmpv", "hwdec":"videotoolbox-copy", "osc":"no", "config":"no",
             "opengl-pbo":"no",
+            "keepaspect":"yes",
             "target-prim":"bt.709", "target-trc":"bt.1886", "target-peak":"100",
             "tone-mapping":"bt.2390",
             "sub-auto":"fuzzy",
@@ -363,10 +365,7 @@ final class Playback: ObservableObject {
             "sub-align-y":"bottom",
             "alang":mpvAudioLanguages,
             "slang":mpvSubtitleLanguages,
-            "log-file":cache.appendingPathComponent("playback.log").path,
-            "scripts":Bundle.main.resourceURL!.appendingPathComponent("ambient").path,
-            "script-opts":String(format: "ambient-enabled=%@,ambient-brightness=%.3f,ambient-spread=%.3f",
-                                 ambientEnabled ? "yes" : "no", ambientBrightness, ambientSpread)
+            "log-file":cache.appendingPathComponent("playback.log").path
         ]
         if let initialCrop {
             options["vf"] = "@letterbox:lavfi=[crop=iw:\(initialCrop.height - 2 * initialCrop.inset):0:\(initialCrop.inset)]"
@@ -401,7 +400,6 @@ final class Playback: ObservableObject {
             case "playback-restart":
                 if !started {
                     started = true
-                    ready = true
                     readTime()
                     readVideoAspect()
                     report("start", percent)
@@ -412,6 +410,10 @@ final class Playback: ObservableObject {
             }
         }
         guard started else { return }
+        if !ready, let dw = Double(surface.read("video-out-params/dw")), dw > 0 {
+            readVideoAspect()
+            ready = true
+        }
         if subsVisible, !bitmapSubs, !captions.isEmpty, captions != "no" {
             let nextText = surface.read("sub-text")
             if nextText != subText { subText = nextText }
@@ -658,15 +660,19 @@ final class Playback: ObservableObject {
         removeCrop()
     }
 
-    func toggleAmbient() {
-        ambientEnabled.toggle()
-        surface.send(["script-message", "ambient-set", ambientEnabled ? "yes" : "no"])
+    func setAmbient(enabled: Bool, brightness: Double, spread: Double) {
+        ambientEnabled = enabled
+        surface.setAmbientEnabled(enabled, brightness: brightness, spread: spread)
+    }
+
+    func toggleAmbient(brightness: Double? = nil, spread: Double? = nil) {
+        let b = brightness ?? (defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75)
+        let s = spread ?? (defaults.object(forKey: "ambientSpread") as? Double ?? 0.95)
+        setAmbient(enabled: !ambientEnabled, brightness: b, spread: s)
     }
 
     func updateAmbient(brightness: Double, spread: Double) {
-        surface.send(["script-message", "ambient-config",
-                      String(format: "%.3f", brightness),
-                      String(format: "%.3f", spread)])
+        surface.setAmbientEnabled(ambientEnabled, brightness: brightness, spread: spread)
     }
 
     private func readVideoAspect() {
@@ -903,7 +909,7 @@ struct Screening: View {
                         Toggle("Ambient glow", isOn: Binding(
                             get: { player.ambientEnabled },
                             set: { enabled in
-                                if enabled != player.ambientEnabled { player.toggleAmbient() }
+                                player.setAmbient(enabled: enabled, brightness: ambientBrightness, spread: ambientSpread)
                             }
                         ))
                         VStack(alignment: .leading, spacing: 4) {
@@ -912,10 +918,13 @@ struct Screening: View {
                                 Spacer()
                                 Text("\(Int((ambientBrightness * 100).rounded()))%").foregroundStyle(.secondary).monospacedDigit()
                             }
-                            Slider(value: $ambientBrightness, in: 0.15...1.50)
-                                .onChange(of: ambientBrightness) { _, val in
+                            Slider(value: Binding(
+                                get: { ambientBrightness },
+                                set: { val in
+                                    ambientBrightness = val
                                     player.updateAmbient(brightness: val, spread: ambientSpread)
                                 }
+                            ), in: 0.15...1.50)
                         }
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
@@ -923,10 +932,13 @@ struct Screening: View {
                                 Spacer()
                                 Text("\(Int((ambientSpread * 100).rounded()))%").foregroundStyle(.secondary).monospacedDigit()
                             }
-                            Slider(value: $ambientSpread, in: 0.25...1.60)
-                                .onChange(of: ambientSpread) { _, val in
+                            Slider(value: Binding(
+                                get: { ambientSpread },
+                                set: { val in
+                                    ambientSpread = val
                                     player.updateAmbient(brightness: ambientBrightness, spread: val)
                                 }
+                            ), in: 0.25...1.60)
                         }
                     }
                     .font(.subheadline)
@@ -963,8 +975,26 @@ struct Screening: View {
 
             ZStack {
                 Color.black.ignoresSafeArea()
-                MovieSurface(surface:player.surface).ignoresSafeArea().allowsHitTesting(false)
+                MovieSurface(surface:player.surface)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .opacity(player.ready ? 1 : 0)
+                    .animation(.easeOut(duration: 0.18), value: player.ready)
                 Color.clear.contentShape(Rectangle()).onTapGesture { player.surface.send(["cycle","pause"]) }
+                if player.subsVisible, !player.subText.isEmpty {
+                    VStack {
+                        Spacer()
+                        Text(player.subText)
+                            .font(.system(size: CGFloat(subSize), weight: .medium))
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.95), radius: 2, x: 0, y: 1)
+                            .shadow(color: .black.opacity(0.85), radius: 6, x: 0, y: 2)
+                            .padding(.horizontal, 48)
+                            .padding(.bottom, subBottomPadding)
+                    }
+                    .allowsHitTesting(false)
+                }
                 if player.preparing || !player.ready {
                     VStack(spacing: 14) {
                         DefuseLoader(size: 68)
@@ -1015,7 +1045,7 @@ struct Screening: View {
             case .leftArrow: player.surface.send(["seek","-10"])
             case .rightArrow: player.surface.send(["seek","10"])
             case "f": player.surface.window?.toggleFullScreen(nil)
-            case "b": player.toggleAmbient()
+            case "b": player.toggleAmbient(brightness: ambientBrightness, spread: ambientSpread)
             case "a": player.cycleAudio()
             case "s": player.surface.send(["cycle","sid"])
             case "v": player.toggleSubtitles()

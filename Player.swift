@@ -17,6 +17,8 @@ final class Library: ObservableObject {
     private var bookmarks = defaults.dictionary(forKey: "libraryBookmarks") as? [String: Data] ?? [:]
     private var active = [String: URL]()
     private var scanner: Task<Void, Never>?
+    private var barPreloader: Task<Void, Never>?
+    private var lastScan = Date.distantPast
 
     func browse() {
         let panel = NSOpenPanel()
@@ -47,7 +49,14 @@ final class Library: ObservableObject {
         scan()
     }
 
+    /// Rescans library folders when the app becomes active (debounced so quick app switches stay lightweight).
+    func rescanIfNeeded() {
+        guard !playing, !roots.isEmpty, Date().timeIntervalSince(lastScan) >= 3 else { return }
+        scan()
+    }
+
     func scan() {
+        lastScan = Date()
         scanner?.cancel()
         var paths = [String]()
         var locations = roots
@@ -80,11 +89,40 @@ final class Library: ObservableObject {
         scanner = Task {
             let library = await Task.detached { Film.scan(paths) }.value
             guard !Task.isCancelled else { return }
+            let previous = selected
             films = library
             progress = Dictionary(uniqueKeysWithValues: films.map { ($0.id,defaults.double(forKey:"resume." + $0.key)) })
-            select(films.first { $0.id == defaults.string(forKey:"last") } ?? films.first)
+            if let previous, library.contains(previous) {
+                select(previous)
+            } else {
+                select(films.first { $0.id == defaults.string(forKey:"last") } ?? films.first)
+            }
+            precomputeLetterbox()
         }
     }
+
+    /// Pre-calculates and caches black-bar crop values in the background so playback starts cropped immediately.
+    func precomputeLetterbox() {
+        barPreloader?.cancel()
+        guard !playing, !defaults.bool(forKey: "keepBlackBars") else { return }
+        let queue = films
+        guard !queue.isEmpty else { return }
+        barPreloader = Task(priority: .background) { [weak self] in
+            // Prioritize the currently selected film first, then scan remaining library items.
+            let prioritized: [Film]
+            if let current = self?.selected {
+                prioritized = [current] + queue.filter { $0 != current }
+            } else {
+                prioritized = queue
+            }
+            for film in prioritized {
+                guard !Task.isCancelled, self?.playing == false,
+                      !defaults.bool(forKey: "keepBlackBars") else { return }
+                await Letterbox.shared.precompute(for: film)
+            }
+        }
+    }
+
     func select(_ film:Film?) {
         selected = film
         rating = film.map { defaults.integer(forKey:"rating." + $0.key) } ?? 0
@@ -103,6 +141,7 @@ final class Library: ObservableObject {
     }
     func play(_ film:Film, restart:Bool = false, subtitle:URL? = nil) {
         guard !playing else { return }
+        barPreloader?.cancel()
         message = ""
         select(film)
         defaults.set(film.id, forKey: "last")
@@ -117,7 +156,10 @@ final class Library: ObservableObject {
                     trakt.send(film, info[film.id], event: event, progress: value)
                 }
             }
-            if ["stop", "error", "cancel"].contains(event) { playback = nil }
+            if ["stop", "error", "cancel"].contains(event) {
+                playback = nil
+                precomputeLetterbox()
+            }
         }
     }
 }

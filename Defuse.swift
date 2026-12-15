@@ -346,23 +346,25 @@ struct Home: View {
         let meta = heroMeta(for: film, match: match)
         return VStack(alignment: .leading, spacing: 14) {
             TitleLogo(path: match?.logo_path, title: match?.title ?? match?.name ?? film.title)
-                .padding(.bottom, 2)
-            if film.episode != nil || !meta.isEmpty {
-                HStack(spacing: 8) {
-                    if film.episode != nil {
-                        Text(film.label).foregroundStyle(amber)
-                        if !meta.isEmpty { Text("·").foregroundStyle(.white.opacity(0.45)) }
+                .padding(.bottom, 10)
+            VStack(alignment: .leading, spacing: 8) {
+                if film.episode != nil || !meta.isEmpty {
+                    HStack(spacing: 8) {
+                        if film.episode != nil {
+                            Text(film.label).foregroundStyle(amber)
+                            if !meta.isEmpty { Text("·").foregroundStyle(.white.opacity(0.45)) }
+                        }
+                        if !meta.isEmpty {
+                            Text(meta).foregroundStyle(.white.opacity(0.75))
+                        }
                     }
-                    if !meta.isEmpty {
-                        Text(meta).foregroundStyle(.white.opacity(0.75))
-                    }
+                    .font(.subheadline.weight(.medium))
+                    .shadow(color: .black.opacity(0.7), radius: 4, y: 1)
                 }
-                .font(.subheadline.weight(.medium))
-                .shadow(color: .black.opacity(0.7), radius: 4, y: 1)
-            }
-            if let overview = match?.overview, !overview.isEmpty {
-                Text(overview).font(.system(size: 18)).lineSpacing(3)
-                    .lineLimit(2).foregroundStyle(.white.opacity(0.9)).frame(maxWidth: 640, alignment: .leading)
+                if let overview = match?.overview, !overview.isEmpty {
+                    Text(overview).font(.system(size: 18)).lineSpacing(3)
+                        .lineLimit(2).foregroundStyle(.white.opacity(0.9)).frame(maxWidth: 640, alignment: .leading)
+                }
             }
             HStack(spacing: 12) {
                 Button { library.play(film) } label: {
@@ -407,11 +409,11 @@ struct Home: View {
             .controlSize(.large)
             .tint(nil)
             .font(.headline)
-            .padding(.top, 2)
+            .padding(.top, 4)
         }
         .frame(maxWidth: 800, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 40).padding(.bottom, 26)
+        .padding(.horizontal, 40).padding(.bottom, 30)
         .task(id: film.id + String(generation)) {
             await library.metadata(film)
             if durations[film.id] == nil,
