@@ -152,6 +152,24 @@ final class Library: ObservableObject {
             trakt.send(film, info[film.id], event: "rating", rating: value)
         }
     }
+
+    /// Finds the next sequential TV episode in the library for seamless binge playback.
+    func nextEpisode(after film: Film) -> Film? {
+        guard let season = film.season, let episode = film.episode else { return nil }
+        let key = film.title.lowercased()
+        let sameShow = films.filter { $0.season != nil && $0.episode != nil && $0.title.lowercased() == key }
+        if let nextInSeason = sameShow.first(where: { $0.season == season && $0.episode == episode + 1 }) {
+            return nextInSeason
+        }
+        return sameShow
+            .filter { ($0.season ?? 0) > season }
+            .sorted {
+                if ($0.season ?? 0) != ($1.season ?? 0) { return ($0.season ?? 0) < ($1.season ?? 0) }
+                return ($0.episode ?? 0) < ($1.episode ?? 0)
+            }
+            .first
+    }
+
     func play(_ film:Film, restart:Bool = false, subtitle:URL? = nil) {
         guard !playing else { return }
         barPreloader?.cancel()
@@ -159,7 +177,21 @@ final class Library: ObservableObject {
         select(film)
         defaults.set(film.id, forKey: "last")
         let offset = restart ? 0 : progress[film.id] ?? 0
-        playback = Playback(film: film, offset: offset, subtitle: subtitle) { [weak self] event, value in
+        let upNext = nextEpisode(after: film)
+        playback = Playback(
+            film: film,
+            match: info[film.id],
+            nextEpisode: upNext,
+            offset: offset,
+            subtitle: subtitle,
+            onPlayNext: { [weak self] next in
+                guard let self else { return }
+                Task { @MainActor in
+                    self.playback?.close(completed: true)
+                    self.play(next)
+                }
+            }
+        ) { [weak self] event, value in
             guard let self else { return }
             if event == "error" { message = "Playback failed. See playback.log in ~/Library/Caches/Defuse." }
             if event != "error" && event != "cancel" {

@@ -49,6 +49,7 @@ actor Letterbox {
 
     /// Synchronous-friendly cache lookup used before mpv starts so bars are cropped on frame 1.
     func cached(for film: Film) -> CachedCrop? {
+        guard !film.isRemote else { return nil }
         let file = Self.cacheFile(for: film)
         guard let sig = fileSignature(film.url),
               let data = try? Data(contentsOf: file),
@@ -89,6 +90,7 @@ actor Letterbox {
 
     /// Background full-movie pre-calculation invoked after library scans.
     func precompute(for film: Film) async {
+        guard !film.isRemote else { return }
         if cached(for: film) != nil { return }
         guard !activeProbes.contains(film.key) else { return }
         activeProbes.insert(film.key)
@@ -116,6 +118,7 @@ actor Letterbox {
 
     /// Fast on-demand preparation when a brand-new movie is played before background scan finishes.
     func quickPrepare(for film: Film) async -> QuickResult? {
+        guard !film.isRemote else { return nil }
         if let stored = cached(for: film) {
             return QuickResult(inset: stored.inset, height: stored.height, verified: true)
         }
@@ -156,15 +159,14 @@ actor Letterbox {
               let bottomMin = bottomValues.min() else { return nil }
         let inset = min(topMin, bottomMin)
         guard inset >= minimum, inset <= height / 4 else { return 0 }
-        guard abs(topMin - bottomMin) <= max(14, height / 45) else { return 0 }
-        // Trim 2–4 px of H.264/HEVC chroma-bleed/ringing along the matte boundary so no thin black line remains.
-        let edgeTrim = max(2, (height / 540) * 2)
-        let trimmed = min(height / 4, inset + edgeTrim)
-        return trimmed - trimmed % 2
+        guard abs(topMin - bottomMin) <= max(8, height / 90) else { return 0 }
+        // Conservative even-pixel inset so real movie content is never clipped.
+        return inset - inset % 2
     }
 
     /// Full-movie keyframe verification. Caches the verified result for instant reuse on future plays.
     func verifyInset(for film: Film, stream: Int?, height: Int, duration: Double) -> Int {
+        guard !film.isRemote else { return 0 }
         if let stored = cached(for: film), stored.height == height {
             return stored.inset
         }
@@ -180,8 +182,8 @@ actor Letterbox {
         task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
         task.qualityOfService = .utility
         let map = stream.map { "0:\($0)" } ?? "0:v:0"
-        // skip=0 is required because ffmpeg's cropdetect skips the first 2 frames by default.
-        let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=28:round=2:skip=0:reset=1,metadata=mode=print:file=-:direct=1"
+        // Strict luma limit=18 ensures dark scenes are never mistaken for black bars.
+        let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=18:round=2:skip=0:reset=1,metadata=mode=print:file=-:direct=1"
         task.arguments = ["-nostdin", "-v", "error", "-an", "-sn", "-dn", "-noautorotate",
                           "-ss", String(format: "%.2f", timestamp),
                           "-i", url.path, "-map", map, "-frames:v", "1",
@@ -217,7 +219,7 @@ actor Letterbox {
         task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
         task.qualityOfService = .background
         let map = stream.map { "0:\($0)" } ?? "0:v:0"
-        let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=28:round=2:skip=0:reset=1,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-:direct=1"
+        let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=18:round=2:skip=0:reset=1,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-:direct=1"
         task.arguments = ["-nostdin", "-v", "error", "-an", "-sn", "-dn", "-threads", "4", "-noautorotate",
                           "-skip_frame", "nokey",
                           "-i", url.path, "-map", map, "-filter_threads", "2",
@@ -279,14 +281,12 @@ actor Letterbox {
         guard let topMin = topValues.min(), let bottomMin = bottomValues.min() else { return 0 }
         let inset = min(topMin, bottomMin)
         guard inset >= minimum, inset <= height / 4 else { return 0 }
-        guard abs(topMin - bottomMin) <= max(14, height / 45) else { return 0 }
-        let tolerance = max(8, height / 120)
+        guard abs(topMin - bottomMin) <= max(8, height / 90) else { return 0 }
+        let tolerance = max(6, height / 150)
         let topHits = topValues.filter { $0 <= topMin + tolerance }.count
         let bottomHits = bottomValues.filter { $0 <= bottomMin + tolerance }.count
         guard topHits >= 3, bottomHits >= 3 else { return nil }
-        // Trim 2–4 px of H.264/HEVC chroma-bleed/ringing along the matte boundary so no thin black line remains.
-        let edgeTrim = max(2, (height / 540) * 2)
-        let trimmed = min(height / 4, inset + edgeTrim)
-        return trimmed - trimmed % 2
+        // Never overshoot the minimum verified bar height so real picture is guaranteed untouched.
+        return inset - inset % 2
     }
 }

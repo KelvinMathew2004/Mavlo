@@ -20,33 +20,30 @@ struct LiquidFill: View {
                 startPoint: .leading,
                 endPoint: .trailing
             )
-            LinearGradient(
-                colors: [.white.opacity(0.38), .white.opacity(0.05), .clear],
-                startPoint: .top,
-                endPoint: .bottom
+            .overlay(
+                LinearGradient(
+                    colors: [.white.opacity(0.32), .clear, .black.opacity(0.14)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
             )
             if leadingGlow {
                 Rectangle()
-                    .fill(
-                        LinearGradient(
-                            colors: [.clear, .white.opacity(0.45)],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .frame(width: 8)
-                    .blur(radius: 1.6)
+                    .fill(Color.white.opacity(0.45))
+                    .frame(width: 2)
+                    .blur(radius: 1.5)
             }
         }
     }
 }
 
-/// Smooth, thumb-free liquid-amber glass slider with zero tick marks.
+/// Smooth liquid-amber glass slider with a native circular thumb and optional hidden snap stops.
 struct LiquidSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     var step: Double? = nil
-    var trackHeight: CGFloat = 8
+    var stops: [Double] = []
+    var trackHeight: CGFloat = 6
     var disabled: Bool = false
     var onChange: ((Double) -> Void)? = nil
 
@@ -60,8 +57,17 @@ struct LiquidSlider: View {
 
     private func update(at x: CGFloat, width: CGFloat) {
         guard !disabled, width > 0 else { return }
-        let ratio = min(1, max(0, Double(x / width)))
+        let thumbSize: CGFloat = 14
+        let usable = max(1, width - thumbSize)
+        let ratio = min(1, max(0, Double((x - thumbSize / 2) / usable)))
         var next = range.lowerBound + ratio * (range.upperBound - range.lowerBound)
+        if !stops.isEmpty {
+            let snapRadius = (range.upperBound - range.lowerBound) * 0.03
+            if let closest = stops.min(by: { abs($0 - next) < abs($1 - next) }),
+               abs(closest - next) <= snapRadius {
+                next = closest
+            }
+        }
         if let step, step > 0 {
             next = (next / step).rounded() * step
             next = min(range.upperBound, max(range.lowerBound, next))
@@ -75,23 +81,37 @@ struct LiquidSlider: View {
     var body: some View {
         GeometryReader { geo in
             let pill = Capsule()
-            let h = (hovering || dragging) && !disabled ? trackHeight + 2 : trackHeight
-            let fillW = fraction > 0.001 ? max(h, geo.size.width * fraction) : 0
+            let active = (hovering || dragging) && !disabled
+            let thumbSize: CGFloat = active ? 15 : 13
+            let usable = max(1, geo.size.width - thumbSize)
+            let thumbX = thumbSize / 2 + usable * fraction
+            let fillW = max(trackHeight, thumbX)
+
             ZStack(alignment: .leading) {
-                pill
-                    .fill(Color.white.opacity(disabled ? 0.08 : (hovering ? 0.19 : 0.14)))
-                if fillW > 0 {
-                    LiquidFill()
-                        .frame(width: fillW)
-                        .opacity(disabled ? 0.35 : 1)
-                        .shadow(color: amber.opacity(disabled ? 0 : 0.45), radius: 5, x: 1)
+                ZStack(alignment: .leading) {
+                    pill
+                        .fill(Color.white.opacity(disabled ? 0.08 : (hovering ? 0.20 : 0.15)))
+                    if fillW > 0 {
+                        LiquidFill()
+                            .frame(width: fillW)
+                            .opacity(disabled ? 0.35 : 1)
+                            .shadow(color: amber.opacity(disabled ? 0 : 0.45), radius: 5, x: 1)
+                    }
                 }
+                .frame(height: trackHeight)
+                .clipShape(pill)
+                .overlay(
+                    pill.strokeBorder(.white.opacity(active ? 0.28 : 0.14), lineWidth: 0.75)
+                )
+
+                // Native-style circular white thumb
+                Circle()
+                    .fill(Color.white.opacity(disabled ? 0.45 : 0.98))
+                    .frame(width: thumbSize, height: thumbSize)
+                    .overlay(Circle().strokeBorder(.black.opacity(0.14), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.45), radius: 2.5, y: 1)
+                    .position(x: thumbX, y: geo.size.height / 2)
             }
-            .frame(height: h)
-            .clipShape(pill)
-            .overlay(
-                pill.strokeBorder(.white.opacity(hovering && !disabled ? 0.28 : 0.14), lineWidth: 0.75)
-            )
             .frame(maxHeight: .infinity, alignment: .center)
             .contentShape(Rectangle())
             .gesture(
@@ -105,10 +125,9 @@ struct LiquidSlider: View {
                         dragging = false
                     }
             )
-            .animation(.easeOut(duration: 0.12), value: hovering)
-            .animation(.easeOut(duration: 0.12), value: dragging)
+            .animation(.easeOut(duration: 0.12), value: active)
         }
-        .frame(height: max(20, trackHeight + 10))
+        .frame(height: 22)
         .onHover { hovering = $0 }
         .allowsHitTesting(!disabled)
     }
@@ -418,6 +437,7 @@ struct LibraryTile: View {
     let hit: Match?
     let selected: Bool
     let progress: Double
+    var badgeText: String? = nil
     let select: () -> Void
 
     var body: some View {
@@ -426,6 +446,18 @@ struct LibraryTile: View {
             VStack(alignment: .leading, spacing: 10) {
                 Art(film: film, remote: hit?.poster_path)
                     .aspectRatio(hit?.poster_path == nil ? 1.65 : 2.0/3, contentMode: .fit)
+                    .overlay(alignment: .topTrailing) {
+                        if let badgeText, !badgeText.isEmpty {
+                            Text(badgeText)
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(.black.opacity(0.68), in: Capsule())
+                                .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
+                                .padding(8)
+                        }
+                    }
                     .overlay(alignment: .bottom) {
                         if progress > 0 && !selected {
                             GeometryReader { rect in
@@ -439,7 +471,11 @@ struct LibraryTile: View {
                 Text(hit?.title ?? hit?.name ?? film.title)
                     .font(.system(size: 14, weight: .medium)).lineLimit(1)
                     .foregroundStyle(selected ? amber : Color.white)
-                if film.episode != nil { Text(film.label).foregroundStyle(.secondary) }
+                if let badgeText, !badgeText.isEmpty {
+                    Text(badgeText).font(.caption).foregroundStyle(.secondary)
+                } else if film.episode != nil {
+                    Text(film.label).font(.caption).foregroundStyle(.secondary)
+                }
             }.contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -447,214 +483,152 @@ struct LibraryTile: View {
     }
 }
 
-private struct LibrarySearch: NSViewRepresentable {
-    @Binding var query: String
+/// Groups episodes of the same TV show into a single poster card on the Home screen.
+private struct LibraryGroup: Identifiable, Equatable {
+    let id: String
+    let isShow: Bool
+    let episodes: [Film]
+    let active: Film
 
-    final class Coordinator: NSObject, NSSearchFieldDelegate {
-        var query: Binding<String>
-        init(_ query: Binding<String>) { self.query = query }
-
-        func controlTextDidChange(_ notification: Notification) {
-            if let field = notification.object as? NSSearchField {
-                query.wrappedValue = field.stringValue
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator($query) }
-    func makeNSView(context: Context) -> NSSearchField {
-        let field = NSSearchField()
-        field.placeholderString = "Search"
-        field.delegate = context.coordinator
-        field.sendsSearchStringImmediately = true
-        return field
-    }
-    func updateNSView(_ field: NSSearchField, context: Context) {
-        if field.stringValue != query { field.stringValue = query }
+    var badgeText: String? {
+        guard isShow else { return nil }
+        let seasons = Set(episodes.compactMap(\.season)).count
+        if seasons > 1 { return "\(seasons) Seasons" }
+        return "\(episodes.count) \(episodes.count == 1 ? "Episode" : "Episodes")"
     }
 }
 
-/// Compact 5-star (half-star = 1–10) rating popover with automatic Trakt sync (+ mark watched)
-/// and one-click Letterboxd Diary & IMDb browser handoff.
-private struct RatingPopover: View {
+/// Infuse/Plex-style Season & Episode picker drawer for grouped TV shows.
+private struct EpisodeDrawer: View {
     @ObservedObject var library: Library
-    let film: Film
-    let match: Match?
-    @Binding var isPresented: Bool
+    let showTitle: String
+    let episodes: [Film]
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedSeason: Int
 
-    @Environment(\.openURL) private var openURL
-    @AppStorage("rateOpenLetterboxd") private var autoOpenLetterboxd = false
-    @AppStorage("rateOpenIMDb") private var autoOpenIMDb = false
-    @State private var hovered: Int?
-
-    private var displayScore: Int { hovered ?? library.rating }
-    private var isMovie: Bool { film.episode == nil }
-
-    private func starFill(for index: Int, score: Int) -> CGFloat {
-        let full = index * 2
-        if score >= full { return 1.0 }
-        if score == full - 1 { return 0.5 }
-        return 0.0
+    private var seasons: [Int] {
+        Array(Set(episodes.compactMap(\.season))).sorted()
     }
 
-    private func openLetterboxdPage(_ match: Match) {
-        if let url = URL(string: "https://letterboxd.com/tmdb/\(match.id)/") {
-            openURL(url)
-        }
+    private var seasonEpisodes: [Film] {
+        episodes
+            .filter { ($0.season ?? 1) == selectedSeason }
+            .sorted { ($0.episode ?? 0) < ($1.episode ?? 0) }
     }
 
-    private func openIMDbPage(_ match: Match) {
-        if let cachedID = RatingLookup.cached(id: match.id, movie: isMovie)?.scores.imdbID,
-           let url = URL(string: "https://www.imdb.com/title/\(cachedID)/") {
-            openURL(url)
-            return
-        }
-        let movie = isMovie
-        let id = match.id
-        let fallbackTitle = (match.title ?? match.name ?? film.title)
-            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        Task {
-            let scores = await RatingLookup.ratings(id: id, movie: movie)
-            if let imdbID = scores.imdbID, let url = URL(string: "https://www.imdb.com/title/\(imdbID)/") {
-                openURL(url)
-            } else if let url = URL(string: "https://www.imdb.com/find/?q=\(fallbackTitle)") {
-                openURL(url)
-            }
-        }
-    }
-
-    private func commit(_ value: Int) {
-        library.rate(film, value)
-        if let match {
-            if autoOpenLetterboxd && isMovie { openLetterboxdPage(match) }
-            if autoOpenIMDb { openIMDbPage(match) }
-        }
-        isPresented = false
+    init(library: Library, showTitle: String, episodes: [Film]) {
+        self.library = library
+        self.showTitle = showTitle
+        self.episodes = episodes
+        let initial = library.selected?.season ?? episodes.compactMap(\.season).min() ?? 1
+        _selectedSeason = State(initialValue: initial)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                if displayScore > 0 {
-                    Text("\(displayScore)/10")
-                        .font(.headline.monospacedDigit())
-                    Text(String(format: "%.1f ★", Double(displayScore) / 2.0))
-                        .font(.caption.monospacedDigit())
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(showTitle).font(.title2.bold())
+                    Text("\(episodes.count) episodes across \(max(1, seasons.count)) \(seasons.count == 1 ? "season" : "seasons")")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
-                } else {
-                    Text("Rate").font(.headline)
                 }
                 Spacer()
-                if library.rating > 0 {
-                    Button("Clear") {
-                        library.rate(film, 0)
-                        isPresented = false
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            if seasons.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(seasons, id: \.self) { season in
+                            let active = selectedSeason == season
+                            Button("Season \(season)") { selectedSeason = season }
+                                .buttonStyle(.bordered)
+                                .tint(active ? .orange : .secondary)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 }
             }
 
-            HStack(spacing: 4) {
-                ForEach(1...5, id: \.self) { index in
-                    let half = index * 2 - 1
-                    let full = index * 2
-                    let fill = starFill(for: index, score: displayScore)
-                    let highlighted = hovered == half || hovered == full
-                    ZStack {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 25))
-                            .foregroundStyle(.white.opacity(0.14))
-                        if fill > 0 {
-                            GeometryReader { geo in
-                                LiquidFill(leadingGlow: fill < 1.0)
-                                    .frame(width: geo.size.width * fill, height: geo.size.height)
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(seasonEpisodes) { ep in
+                        let prog = library.progress[ep.id] ?? 0
+                        let watched = library.isWatched(ep)
+                        let isCurrent = library.selected == ep
+                        Button {
+                            dismiss()
+                            library.play(ep)
+                        } label: {
+                            HStack(spacing: 14) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color.white.opacity(isCurrent ? 0.14 : 0.06))
+                                        .frame(width: 54, height: 38)
+                                    Text("E\(ep.episode ?? 0)")
+                                        .font(.headline.monospacedDigit())
+                                        .foregroundStyle(isCurrent ? amber : .white)
+                                }
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack {
+                                        Text("\(ep.label) · \(ep.url.deletingPathExtension().lastPathComponent)")
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(1)
+                                            .foregroundStyle(.white)
+                                        Spacer()
+                                        if watched {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(amber)
+                                        } else if prog > 0 {
+                                            Text("\(Int(prog.rounded()))%")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    if prog > 0 && prog < 95 {
+                                        GeometryReader { geo in
+                                            ZStack(alignment: .leading) {
+                                                Capsule().fill(Color.white.opacity(0.14))
+                                                LiquidFill(leadingGlow: false)
+                                                    .frame(width: max(8, geo.size.width * prog / 100))
+                                                    .clipShape(Capsule())
+                                            }
+                                        }
+                                        .frame(height: 4)
+                                    }
+                                }
+                                Image(systemName: "play.circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(isCurrent ? amber : .white.opacity(0.75))
                             }
-                            .mask(
-                                Image(systemName: "star.fill")
-                                    .font(.system(size: 25))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .fill(Color.white.opacity(isCurrent ? 0.10 : 0.04))
                             )
-                            .shadow(color: amber.opacity(highlighted ? 0.72 : 0.48), radius: highlighted ? 6 : 3)
-                        }
-                        Image(systemName: "star")
-                            .font(.system(size: 25, weight: .light))
-                            .foregroundStyle(.white.opacity(fill > 0 ? 0.36 : 0.22))
-                        HStack(spacing: 0) {
-                            Button { commit(half) } label: { Color.clear.contentShape(Rectangle()) }
-                                .buttonStyle(.plain)
-                                .onHover { if $0 { hovered = half } else if hovered == half { hovered = nil } }
-                                .accessibilityLabel("\(half) out of 10")
-                            Button { commit(full) } label: { Color.clear.contentShape(Rectangle()) }
-                                .buttonStyle(.plain)
-                                .onHover { if $0 { hovered = full } else if hovered == full { hovered = nil } }
-                                .accessibilityLabel("\(full) out of 10")
-                        }
-                    }
-                    .frame(width: 34, height: 32)
-                    .scaleEffect(highlighted ? 1.14 : 1.0)
-                    .animation(.spring(response: 0.20, dampingFraction: 0.75), value: displayScore)
-                }
-            }
-            .frame(maxWidth: .infinity)
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: library.trakt.connected ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(library.trakt.connected ? amber : .secondary)
-                    Text("Trakt")
-                    Spacer()
-                    if library.trakt.connected {
-                        Text(library.isWatched(film) ? "Auto" : "Auto · +Watched")
-                            .font(.caption)
-                            .foregroundStyle(amber)
-                    } else {
-                        Text("Not connected")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if let match {
-                    if isMovie {
-                        HStack(spacing: 6) {
-                            Toggle("Letterboxd Diary", isOn: $autoOpenLetterboxd)
-                                .toggleStyle(.checkbox)
-                            Spacer()
-                            Button { openLetterboxdPage(match) } label: {
-                                Image(systemName: "arrow.up.right.square")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Open on Letterboxd to log in diary")
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        Toggle("IMDb", isOn: $autoOpenIMDb)
-                            .toggleStyle(.checkbox)
-                        Spacer()
-                        Button { openIMDbPage(match) } label: {
-                            Image(systemName: "arrow.up.right.square")
-                                .foregroundStyle(.secondary)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .strokeBorder(isCurrent ? amber.opacity(0.6) : .white.opacity(0.08), lineWidth: 1)
+                            )
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("Open on IMDb to rate")
                     }
                 }
             }
-            .font(.subheadline)
         }
-        .padding(14)
-        .frame(width: 236)
+        .padding(22)
+        .frame(width: 560, height: 460)
+        .preferredColorScheme(.dark)
         .tint(.orange)
     }
 }
 
 /// Glass capsule Resume button partially filled with a subtle, thumb-free liquid amber gauge.
 private struct ResumeProgressButton: View {
+    var title: String = "Resume"
     let progress: Double
     let action: () -> Void
     @State private var hovering = false
@@ -666,7 +640,7 @@ private struct ResumeProgressButton: View {
     var body: some View {
         let pill = Capsule()
         Button(action: action) {
-            Label("Resume", systemImage: "play.fill")
+            Label(title, systemImage: "play.fill")
                 .font(.headline)
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
@@ -714,6 +688,7 @@ private struct ResumeProgressButton: View {
 struct Home: View {
     @ObservedObject var library: Library
     @State private var ratingOpen = false
+    @State private var episodesOpen = false
     @State private var filter = "Library"
     @State private var search = ""
     @State private var durations = [String: Double]()
@@ -726,6 +701,59 @@ struct Home: View {
             return include && (search.isEmpty || f.title.localizedCaseInsensitiveContains(search))
         }
     }
+
+    /// Groups episodes of the same TV show into one poster card while keeping movies individual.
+    private var groupedVisible: [LibraryGroup] {
+        var result = [LibraryGroup]()
+        var showBuckets = [String: [Film]]()
+        var showOrder = [String]()
+
+        for film in visible {
+            if film.episode != nil {
+                let key = film.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if showBuckets[key] == nil { showOrder.append(key) }
+                showBuckets[key, default: []].append(film)
+            } else {
+                result.append(LibraryGroup(id: film.id, isShow: false, episodes: [film], active: film))
+            }
+        }
+
+        for key in showOrder {
+            guard let eps = showBuckets[key], !eps.isEmpty else { continue }
+            let sorted = eps.sorted {
+                if ($0.season ?? 0) != ($1.season ?? 0) { return ($0.season ?? 0) < ($1.season ?? 0) }
+                return ($0.episode ?? 0) < ($1.episode ?? 0)
+            }
+            // Pick active "Up Next" episode: currently selected if in this show, else first in-progress, else first unwatched, else first.
+            let active: Film
+            if let sel = library.selected, sorted.contains(sel) {
+                active = sel
+            } else if let inProgress = sorted.first(where: { let p = library.progress[$0.id] ?? 0; return p > 0 && p < 95 }) {
+                active = inProgress
+            } else if let unwatched = sorted.first(where: { !library.isWatched($0) }) {
+                active = unwatched
+            } else {
+                active = sorted[0]
+            }
+            result.append(LibraryGroup(id: "show::\(key)", isShow: true, episodes: sorted, active: active))
+        }
+
+        return result.sorted {
+            $0.active.title.localizedStandardCompare($1.active.title) == .orderedAscending
+        }
+    }
+
+    private func showEpisodes(for film: Film) -> [Film] {
+        guard film.episode != nil else { return [] }
+        let key = film.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return library.films
+            .filter { $0.episode != nil && $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }
+            .sorted {
+                if ($0.season ?? 0) != ($1.season ?? 0) { return ($0.season ?? 0) < ($1.season ?? 0) }
+                return ($0.episode ?? 0) < ($1.episode ?? 0)
+            }
+    }
+
     func icon(_ symbol: String) -> some View {
         Image(systemName: symbol).frame(width: 24, height: 24)
     }
@@ -765,6 +793,10 @@ struct Home: View {
         let position = library.progress[film.id] ?? 0
         let resume = position > 0 && position < 95
         let meta = heroMeta(for: film, match: match)
+        let episodes = showEpisodes(for: film)
+        let primaryLabel = film.episode != nil
+            ? (resume ? "Resume \(film.label)" : "Play \(film.label)")
+            : (resume ? "Resume" : "Play")
         return VStack(alignment: .leading, spacing: 14) {
             TitleLogo(path: match?.logo_path, title: match?.title ?? match?.name ?? film.title)
                 .padding(.bottom, 10)
@@ -789,16 +821,29 @@ struct Home: View {
             }
             HStack(spacing: 12) {
                 if resume {
-                    ResumeProgressButton(progress: position) {
+                    ResumeProgressButton(title: primaryLabel, progress: position) {
                         library.play(film)
                     }
                 } else {
                     Button { library.play(film) } label: {
-                        Label("Play", systemImage: "play.fill")
+                        Label(primaryLabel, systemImage: "play.fill")
                             .frame(minWidth: 92, minHeight: 24)
                     }
                     .buttonStyle(.glassProminent).buttonBorderShape(.capsule).tint(.orange)
                     .keyboardShortcut(.return, modifiers: [])
+                }
+                if episodes.count > 1 {
+                    Button { episodesOpen = true } label: {
+                        Label("Episodes", systemImage: "list.bullet.rectangle")
+                            .frame(minHeight: 24)
+                    }
+                    .buttonStyle(.glass).buttonBorderShape(.capsule)
+                    .help("Browse seasons and episodes")
+                    .sheet(isPresented: $episodesOpen) {
+                        EpisodeDrawer(library: library,
+                                      showTitle: match?.name ?? match?.title ?? film.title,
+                                      episodes: episodes)
+                    }
                 }
                 if resume {
                     Button { library.play(film, restart: true) } label: { icon("arrow.counterclockwise") }
@@ -865,17 +910,36 @@ struct Home: View {
                     hero(film)
                     let shelfHeight = min(320, rect.size.height * 0.38)
                     let width = floor((shelfHeight - 76) / 1.5)
+                    let horizontalPadding: CGFloat = 40
+                    let availableWidth = max(width, rect.size.width - horizontalPadding * 2)
+                    let minGap: CGFloat = 16
+                    let columnsCount = max(1, Int(floor((availableWidth + minGap) / (width + minGap))))
+                    let dynamicGap: CGFloat = columnsCount > 1
+                        ? max(minGap, (availableWidth - CGFloat(columnsCount) * width) / CGFloat(columnsCount - 1))
+                        : minGap
+                    let gridColumns = Array(
+                        repeating: GridItem(.fixed(width), spacing: dynamicGap, alignment: .top),
+                        count: columnsCount
+                    )
                     ScrollView {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: width, maximum: width), spacing: 16, alignment: .top)], spacing: 24) {
-                            ForEach(visible) { film in
-                                LibraryTile(film: film, hit: library.info[film.id],
-                                            selected: library.selected == film,
-                                            progress: library.progress[film.id] ?? 0) {
+                        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 24) {
+                            ForEach(groupedVisible) { group in
+                                let film = group.active
+                                let isSelected = library.selected == film ||
+                                    (group.isShow && library.selected != nil && group.episodes.contains(library.selected!))
+                                LibraryTile(film: film,
+                                            hit: library.info[film.id],
+                                            selected: isSelected,
+                                            progress: library.progress[film.id] ?? 0,
+                                            badgeText: group.badgeText) {
                                     library.select(film)
                                 }
                                 .task(id: generation) { await library.metadata(film) }
                             }
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 40).padding(.vertical, 8)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, horizontalPadding)
+                        .padding(.vertical, 8)
                     }
                     .frame(height: shelfHeight)
                 }
@@ -927,7 +991,11 @@ struct Preferences:View {
     @Environment(\.dismiss) var dismiss
     @AppStorage("hdrBrightness") var hdrBrightness = "auto"
     @AppStorage("matchRefreshRate") var matchRefreshRate = true
+    @AppStorage("motionSmoothing") var motionSmoothing = false
     @AppStorage("blackoutOtherScreens") var blackoutOtherScreens = true
+    @AppStorage("enableSkipSegments") var enableSkipSegments = true
+    @AppStorage("autoplayNextEpisode") var autoplayNextEpisode = true
+    @AppStorage("autoFetchMissingSubs") var autoFetchMissingSubs = true
     @AppStorage("keepBlackBars") var keepBlackBars = false
     @AppStorage("disableAmbient") var disableAmbient = false
     @AppStorage("ambientBrightness") var ambientBrightness = 0.75
@@ -945,6 +1013,10 @@ struct Preferences:View {
     @State var omdbStatus = ""
     @State var omdbTesting = false
     @State var client = defaults.string(forKey:"client") ?? ""
+    @State var newServerKind: MediaServer.Kind = .jellyfin
+    @State var newServerName = ""
+    @State var newServerURL = ""
+    @State var newServerKey = ""
     @Environment(\.webAuthenticationSession) private var authentication
     @State var error = ""
 
@@ -982,11 +1054,14 @@ struct Preferences:View {
                 }
                 .pickerStyle(.segmented)
                 Toggle("Match movie frame rate", isOn: $matchRefreshRate)
+                Toggle("Motion smoothing", isOn: $motionSmoothing)
                 Toggle("Black out other screens in full screen", isOn: $blackoutOtherScreens)
+                Toggle("Show Skip Intro & Credits buttons", isOn: $enableSkipSegments)
+                Toggle("Autoplay next episode when finished", isOn: $autoplayNextEpisode)
             } header: {
                 Text("Cinema")
             } footer: {
-                Text("Color accuracy, cinema scaling, HDR tone mapping, and smooth 24 fps motion are tuned automatically for your projector or Mac display.")
+                Text("Automatically adapts color, HDR, and 24 fps cadence to your HDMI projector (including mirrored displays) or MacBook Pro XDR screen. Motion smoothing stays off by default for pure director-intended film cadence.")
             }
 
             Section("Widescreen & Ambient") {
@@ -1035,8 +1110,8 @@ struct Preferences:View {
                 Text("Audio")
             } footer: {
                 Text(pcm
-                    ? "Plays full-range cinema sound through your Mac or headphones."
-                    : "Sends lossless Dolby Atmos and surround sound directly to your sound system.")
+                    ? "Plays full-range multichannel sound through your Mac or AirPods (with macOS Spatial Audio & Head Tracking when enabled in Control Center)."
+                    : "Sends lossless Dolby Atmos and surround sound directly to your HDMI sound system.")
             }
 
             Section {
@@ -1070,7 +1145,7 @@ struct Preferences:View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .frame(width: 46, alignment: .trailing)
-                }
+                Toggle("Auto-download missing subtitles", isOn: $autoFetchMissingSubs)
                 Toggle("Auto-sync to dialogue", isOn: Binding(
                     get: { !disableAutoSyncSubs }, set: { disableAutoSyncSubs = !$0 }
                 ))
@@ -1200,9 +1275,66 @@ struct Preferences:View {
                 }
             }
 
+            Section {
+                if library.servers.isEmpty {
+                    Text("Connect Jellyfin, Emby, or Plex to stream your shows and movies seamlessly.")
+                        .foregroundStyle(.secondary)
+                        .font(.caption)
+                } else {
+                    ForEach(library.servers) { server in
+                        HStack {
+                            Image(systemName: "server.rack").foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(server.name.isEmpty ? server.kind.rawValue : server.name)
+                                Text("\(server.kind.rawValue) · \(server.baseURL)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button(role: .destructive) { library.removeServer(server.id) } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+                Picker("Server type", selection: $newServerKind) {
+                    ForEach(MediaServer.Kind.allCases, id: \.self) { kind in
+                        Text(kind.rawValue).tag(kind)
+                    }
+                }
+                TextField("Server URL (e.g. http://192.168.1.10:8096)", text: $newServerURL)
+                SecureField(newServerKind == .plex ? "Plex Token" : "API Key", text: $newServerKey)
+                TextField("Label (optional)", text: $newServerName)
+                Button("Add Media Server") {
+                    let server = MediaServer(
+                        kind: newServerKind,
+                        name: newServerName.trimmingCharacters(in: .whitespacesAndNewlines),
+                        baseURL: newServerURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                        apiKey: newServerKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                    library.addServer(server)
+                    newServerName = ""
+                    newServerURL = ""
+                    newServerKey = ""
+                }
+                .disabled(newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          newServerKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } header: {
+                Text("Media Servers (Stream Library)")
+            }
+
             Section("Playback Shortcuts") {
                 LabeledContent("Play / Pause", value: "Space")
                 LabeledContent("Seek ±10 s", value: "← / →")
+                LabeledContent("Skip Intro / Credits", value: "Tab")
+                LabeledContent("Next Episode", value: "N")
+                LabeledContent("Picture in Picture", value: "P")
+                LabeledContent("Zoom to Fill", value: "E")
+                LabeledContent("Save Screenshot", value: "C")
+                LabeledContent("Playback Speed", value: "[ / ]")
+                LabeledContent("Stream Info", value: "I")
                 LabeledContent("Full Screen", value: "F")
                 LabeledContent("Ambient Glow", value: "B")
                 LabeledContent("Cycle Audio / Subtitles", value: "A / S")
@@ -1235,6 +1367,9 @@ struct Preferences:View {
 
 @main struct Defuse: App {
     @StateObject var library = Library()
+    @State private var streamPrompt = false
+    @State private var streamURLText = ""
+    @State private var streamTitleText = ""
     init() { try? FileManager.default.createDirectory(at:cache,withIntermediateDirectories:true) }
     var body: some Scene {
         Window("Defuse",id:"main") {
@@ -1251,12 +1386,47 @@ struct Preferences:View {
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 library.rescanIfNeeded()
             }
+            .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                for provider in providers {
+                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                        guard let data = item as? Data,
+                              let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                        Task { @MainActor in library.openDropped(urls: [url]) }
+                    }
+                }
+                return true
+            }
+            .sheet(isPresented: $streamPrompt) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Open Stream URL").font(.headline)
+                    TextField("https://example.com/movie.mkv or .m3u8", text: $streamURLText)
+                    TextField("Title (optional)", text: $streamTitleText)
+                    HStack {
+                        Spacer()
+                        Button("Cancel") { streamPrompt = false }
+                        Button("Play") {
+                            if let url = URL(string: streamURLText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                                library.playStream(url: url, title: streamTitleText.trimmingCharacters(in: .whitespacesAndNewlines))
+                                streamPrompt = false
+                                streamURLText = ""
+                                streamTitleText = ""
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(URL(string: streamURLText.trimmingCharacters(in: .whitespacesAndNewlines)) == nil)
+                    }
+                }
+                .padding(20)
+                .frame(width: 440)
+                .tint(.orange)
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width:1350,height:850)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Add Files or Folders…", action: library.browse).keyboardShortcut("o")
+                Button("Open Stream URL…") { streamPrompt = true }.keyboardShortcut("u")
             }
         }
         Settings { Preferences(library: library, trakt: library.trakt) }
