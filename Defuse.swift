@@ -15,11 +15,48 @@ private enum ArtworkRequests {
         return URLSession(configuration: config)
     }()
 
-    static func request(_ path: String, wide: Bool) -> URLRequest? {
-        let size = wide ? "w1280" : "w342"
+    static func request(_ path: String, size: String) -> URLRequest? {
         guard let url = URL(string: "https://image.tmdb.org/t/p/" + size + path) else { return nil }
         // TMDB changes the path when artwork changes.
         return URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
+    }
+
+    static func request(_ path: String, wide: Bool) -> URLRequest? {
+        request(path, size: wide ? "w1280" : "w342")
+    }
+}
+
+private struct TitleLogo: View {
+    let path: String?
+    let title: String
+    @State private var failed = false
+
+    private var text: some View {
+        Text(title)
+            .font(.system(size: 48, weight: .bold)).tracking(-1.2)
+            .lineLimit(2).minimumScaleFactor(0.55)
+    }
+
+    var body: some View {
+        if let path, !failed, let request = ArtworkRequests.request(path, size: "w500") {
+            AsyncImage(request: request) { phase in
+                if let image = phase.image {
+                    image.resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 460, maxHeight: 110, alignment: .leading)
+                        .shadow(color: .black.opacity(0.65), radius: 10, y: 3)
+                        .accessibilityLabel(title)
+                } else if phase.error != nil {
+                    text.onAppear { failed = true }
+                } else {
+                    Color.clear.frame(height: 110)
+                }
+            }
+            .id(path)
+            .onChange(of: path) { _, _ in failed = false }
+        } else {
+            text
+        }
     }
 }
 
@@ -146,9 +183,7 @@ struct Home: View {
             if film.episode != nil {
                 Text(film.label).foregroundStyle(amber).font(.headline)
             }
-            Text(match?.title ?? match?.name ?? film.title)
-                .font(.system(size: 48, weight: .bold)).tracking(-1.2)
-                .lineLimit(2).minimumScaleFactor(0.55)
+            TitleLogo(path: match?.logo_path, title: match?.title ?? match?.name ?? film.title)
             if let overview = match?.overview, !overview.isEmpty {
                 Text(overview).font(.system(size: 18)).lineSpacing(3)
                     .lineLimit(2).foregroundStyle(.white.opacity(0.9)).frame(maxWidth: 640, alignment: .leading)
@@ -281,7 +316,9 @@ struct Preferences:View {
     @ObservedObject var library:Library
     @ObservedObject var trakt:Trakt
     @Environment(\.dismiss) var dismiss
+    @AppStorage("keepBlackBars") var keepBlackBars = false
     @AppStorage("disableAmbient") var disableAmbient = false
+    @AppStorage("disableAutoSyncSubs") var disableAutoSyncSubs = false
     @AppStorage("hdmiName") var hdmiName = "EPSON PJ"
     @AppStorage("pcm") var pcm = false
     @AppStorage("language") var language = "eng,en"
@@ -294,12 +331,18 @@ struct Preferences:View {
     @State var error = ""
     func save() -> Bool {
         do {
-            if client != defaults.string(forKey:"client") {
+            let cleanClient = client.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanOMDb = omdb.trimmingCharacters(in: .whitespacesAndNewlines)
+            client = cleanClient
+            token = cleanToken
+            omdb = cleanOMDb
+            if cleanClient != defaults.string(forKey:"client") {
                 if trakt.connected { try Vault.save("oauth",""); trakt.connected = false }
             }
-            if token != Vault.read("tmdb") { try Vault.save("tmdb",token); library.info.removeAll() }
-            if omdb != Vault.read("omdb") { try Vault.save("omdb",omdb) }
-            defaults.set(client,forKey:"client")
+            if cleanToken != Vault.read("tmdb") { try Vault.save("tmdb", cleanToken); library.info.removeAll() }
+            if cleanOMDb != Vault.read("omdb") { try Vault.save("omdb", cleanOMDb) }
+            defaults.set(cleanClient,forKey:"client")
             library.generation += 1
             error = ""
             return true
@@ -311,6 +354,12 @@ struct Preferences:View {
                 Section("Projector & subtitles") {
                     Toggle("Ambient widescreen edges", isOn: Binding(
                         get: { !disableAmbient }, set: { disableAmbient = !$0 }
+                    ))
+                    Toggle("Crop constant black bars after a full movie scan", isOn: Binding(
+                        get: { !keepBlackBars }, set: { keepBlackBars = !$0 }
+                    ))
+                    Toggle("Auto-sync subtitles to audio", isOn: Binding(
+                        get: { !disableAutoSyncSubs }, set: { disableAutoSyncSubs = !$0 }
                     ))
                     Toggle("Use system audio", isOn: $pcm)
                     TextField("HDMI passthrough device", text: $hdmiName).disabled(pcm)
@@ -324,9 +373,10 @@ struct Preferences:View {
                         do {
                             try Vault.restore()
                             token = Vault.read("tmdb")
+                            omdb = Vault.read("omdb")
                             trakt.connected = !Vault.read("oauth").isEmpty
                             library.generation += 1
-                            error = token.isEmpty && !trakt.connected ? "No accounts restored." : ""
+                            error = token.isEmpty && omdb.isEmpty && !trakt.connected ? "No accounts restored." : ""
                         } catch { self.error = error.localizedDescription }
                     }
                     Link("Get an API read access token",destination:URL(string:"https://www.themoviedb.org/settings/api")!)

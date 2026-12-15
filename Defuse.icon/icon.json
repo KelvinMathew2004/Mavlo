@@ -15,9 +15,21 @@
               "value" : true
             }
           ],
-          "hidden" : false,
+          "hidden" : true,
           "image-name" : "Gemini_Generated_Image_vc9z8fvc9z8fvc9z.png",
           "name" : "Penrose",
+          "position" : {
+            "scale" : 0.45,
+            "translation-in-points" : [
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "hidden" : false,
+          "image-name" : "Gemini_Generated_Image_9rzrmx9rzrmx9rzr.png",
+          "name" : "Gemini_Generated_Image_9rzrmx9rzrmx9rzr",
           "position" : {
             "scale" : 0.45,
             "translation-in-points" : [
