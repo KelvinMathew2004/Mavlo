@@ -1,0 +1,87 @@
+diff --git a/audio/decode/ad_spdif.c b/audio/decode/ad_spdif.c
+index 0bce4c6..f3cfe15 100644
+--- a/audio/decode/ad_spdif.c
++++ b/audio/decode/ad_spdif.c
+@@ -316,8 +316,14 @@ static int init_filter(struct mp_filter *da)
+         break;
+     case AV_CODEC_ID_TRUEHD:
+         sample_format                   = AF_FORMAT_S_TRUEHD;
++#ifdef __APPLE__
++        // Preserve MAT burst size and duration on the CoreAudio carrier.
++        samplerate                      = 768000;
++        num_channels                    = 2;
++#else
+         samplerate                      = 192000;
+         num_channels                    = 8;
++#endif
+         break;
+     default:
+         abort();
+diff --git a/audio/out/ao_coreaudio_exclusive.c b/audio/out/ao_coreaudio_exclusive.c
+index 6dac7c0..189057f 100644
+--- a/audio/out/ao_coreaudio_exclusive.c
++++ b/audio/out/ao_coreaudio_exclusive.c
+@@ -266,6 +266,21 @@ static int find_best_format(struct ao *ao, AudioStreamBasicDescription *out_fmt)
+ 
+         ca_print_asbd(ao, "- ", stream_asbd);
+ 
++        if (asbd.mFormatID == 'mtc+' || asbd.mFormatID == 'cc+3') {
++            UInt32 id = stream_asbd->mFormatID;
++            if (asbd.mSampleRate != stream_asbd->mSampleRate ||
++                stream_asbd->mChannelsPerFrame != 2)
++                continue;
++            if (id == asbd.mFormatID) {
++                *out_fmt = *stream_asbd;
++                break;
++            }
++            if ((asbd.mFormatID == 'mtc+' && id == 'mtct') ||
++                (asbd.mFormatID == 'cc+3' && (id == 'cd+3' ||
++                 (id == 'cec3' && !out_fmt->mFormatID))))
++                *out_fmt = *stream_asbd;
++            continue;
++        }
+         if (!out_fmt->mFormatID || ca_asbd_is_better(&asbd, out_fmt, stream_asbd))
+             *out_fmt = *stream_asbd;
+     }
+diff --git a/audio/out/ao_coreaudio_utils.c b/audio/out/ao_coreaudio_utils.c
+index 8ff76a8..3a9e5f6 100644
+--- a/audio/out/ao_coreaudio_utils.c
++++ b/audio/out/ao_coreaudio_utils.c
+@@ -148,10 +148,13 @@ static void ca_fill_asbd_raw(AudioStreamBasicDescription *asbd, int mp_format,
+                              int samplerate, int num_channels)
+ {
+     asbd->mSampleRate       = samplerate;
+-    // Set "AC3" for other spdif formats too - unknown if that works.
+     asbd->mFormatID         = af_fmt_is_spdif(mp_format) ?
+                               kAudioFormat60958AC3 :
+                               kAudioFormatLinearPCM;
++    if (mp_format == AF_FORMAT_S_TRUEHD)
++        asbd->mFormatID = 'mtc+';
++    if (mp_format == AF_FORMAT_S_EAC3)
++        asbd->mFormatID = 'cc+3';
+     asbd->mChannelsPerFrame = num_channels;
+     asbd->mBitsPerChannel   = af_fmt_to_bytes(mp_format) * 8;
+     asbd->mFormatFlags      = kAudioFormatFlagIsPacked;
+@@ -185,6 +188,11 @@ void ca_fill_asbd(struct ao *ao, AudioStreamBasicDescription *asbd)
+ bool ca_formatid_is_compressed(uint32_t formatid)
+ {
+     switch (formatid)
++    case 'mtc+':
++    case 'mtct':
++    case 'cec3':
++    case 'cc+3':
++    case 'cd+3':
+     case 'IAC3':
+     case 'iac3':
+     case  kAudioFormat60958AC3:
+@@ -196,6 +204,10 @@ bool ca_formatid_is_compressed(uint32_t formatid)
+ // This might be wrong, but for now it's sufficient for us.
+ static uint32_t ca_normalize_formatid(uint32_t formatID)
+ {
++    switch (formatID) {
++    case 'mtct': case 'mtc+': return 'mtc+';
++    case 'cc+3': case 'cd+3': case 'cec3': return 'cc+3';
++    }
+     return ca_formatid_is_compressed(formatID) ? kAudioFormat60958AC3 : formatID;
+ }
+ 
