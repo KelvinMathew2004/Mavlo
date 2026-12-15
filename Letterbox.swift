@@ -1,6 +1,8 @@
 import Foundation
 
-/// One scan at a time. A movie that opens up even once stays uncropped.
+/// Detects constant hardcoded top/bottom black bars.
+/// Runs a fast multi-point keyframe probe first for immediate cropping, then verifies every
+/// keyframe in the entire movie so titles that open up (e.g. IMAX / Deadpool) stay uncropped.
 actor Letterbox {
     static let shared = Letterbox()
 
@@ -10,33 +12,123 @@ actor Letterbox {
         let inset: Int
     }
 
-    func inset(for url: URL, stream: Int, height: Int, duration: Double, cacheFile: URL) -> Int {
+    private func fileSignature(_ url: URL) -> (size: Int, modified: Date)? {
         let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
-        guard height >= 120, height.isMultiple(of: 2), duration > 0, stream >= 0,
-              let before = try? url.resourceValues(forKeys: keys), before.isRegularFile == true,
-              let size = before.fileSize, let modified = before.contentModificationDate else { return 0 }
-        if let data = try? Data(contentsOf: cacheFile),
-           let cached = try? JSONDecoder().decode(Result.self, from: data),
-           cached.size == size, cached.modified == modified { return cached.inset }
+        guard let values = try? url.resourceValues(forKeys: keys),
+              values.isRegularFile == true,
+              let size = values.fileSize,
+              let modified = values.contentModificationDate else { return nil }
+        return (size, modified)
+    }
 
-        guard let inset = scan(url, stream: stream, height: height, duration: duration),
-              let after = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: keys),
-              after.fileSize == size, after.contentModificationDate == modified else { return 0 }
-        let result = Result(size: size, modified: modified, inset: inset)
+    private func saveCache(_ inset: Int, for url: URL, expected: (size: Int, modified: Date), cacheFile: URL) {
+        guard let after = fileSignature(URL(fileURLWithPath: url.path)),
+              after.size == expected.size, after.modified == expected.modified else { return }
+        let result = Result(size: expected.size, modified: expected.modified, inset: inset)
         try? JSONEncoder().encode(result).write(to: cacheFile, options: .atomic)
+    }
+
+    func cachedInset(for url: URL, stream: Int?, height: Int, cacheFile: URL) -> Int? {
+        guard height >= 120, height.isMultiple(of: 2),
+              let sig = fileSignature(url),
+              let data = try? Data(contentsOf: cacheFile),
+              let cached = try? JSONDecoder().decode(Result.self, from: data),
+              cached.size == sig.size, cached.modified == sig.modified else { return nil }
+        return cached.inset
+    }
+
+    /// Fast ~1 s seek probe across 18 timestamps spanning the full movie.
+    /// Returns 0 immediately (and caches it) if any probed frame opens up into the bars.
+    func quickInset(for url: URL, stream: Int?, height: Int, duration: Double, cacheFile: URL) -> Int? {
+        guard height >= 120, height.isMultiple(of: 2), duration > 10,
+              let sig = fileSignature(url) else { return nil }
+
+        let minimum = max(6, height / 90)
+        let samples = min(18, max(6, Int(duration / 60)))
+        var topValues = [Int]()
+        var bottomValues = [Int]()
+
+        for i in 0..<samples {
+            guard !Task.isCancelled else { return nil }
+            let fraction = 0.04 + 0.92 * (Double(i) / Double(max(1, samples - 1)))
+            let timestamp = duration * fraction
+            guard let edges = probeFrame(url, stream: stream, height: height, at: timestamp) else { continue }
+            if min(edges.top, edges.bottom) < minimum {
+                saveCache(0, for: url, expected: sig, cacheFile: cacheFile)
+                return 0
+            }
+            topValues.append(edges.top)
+            bottomValues.append(edges.bottom)
+        }
+
+        guard topValues.count >= 4,
+              let topMin = topValues.min(),
+              let bottomMin = bottomValues.min() else { return nil }
+        let inset = min(topMin, bottomMin)
+        guard inset >= minimum, inset <= height / 4 else { return 0 }
+        guard abs(topMin - bottomMin) <= max(14, height / 45) else { return 0 }
+        return inset - inset % 2
+    }
+
+    /// Full-movie keyframe verification. Caches the verified result for instant reuse on future plays.
+    func verifyInset(for url: URL, stream: Int?, height: Int, duration: Double, cacheFile: URL) -> Int {
+        if let cached = cachedInset(for: url, stream: stream, height: height, cacheFile: cacheFile) {
+            return cached
+        }
+        guard height >= 120, height.isMultiple(of: 2), duration > 0,
+              let sig = fileSignature(url),
+              let inset = scan(url, stream: stream, height: height, duration: duration) else { return 0 }
+        saveCache(inset, for: url, expected: sig, cacheFile: cacheFile)
         return inset
     }
 
-    private func scan(_ url: URL, stream: Int, height: Int, duration: Double) -> Int? {
+    private func probeFrame(_ url: URL, stream: Int?, height: Int, at timestamp: Double) -> (top: Int, bottom: Int)? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
-        task.qualityOfService = .background
-        // format=gray keeps 8-bit luma without chroma work. min_val=32 ignores faint compression
-        // ringing near studio black (16) while still catching real detail or burned-in subtitles.
-        let filters = "format=gray,bbox=min_val=32,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-:direct=1"
-        task.arguments = ["-nostdin","-v","error","-xerror","-threads","2","-noautorotate",
-                          "-i",url.path,"-map","0:\(stream)","-filter_threads","1",
-                          "-vf",filters,"-fps_mode","passthrough","-f","null","-"]
+        task.qualityOfService = .utility
+        let map = stream.map { "0:\($0)" } ?? "0:v:0"
+        // skip=0 is required because ffmpeg's cropdetect skips the first 2 frames by default.
+        let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=28:round=2:skip=0:reset=1,metadata=mode=print:file=-:direct=1"
+        task.arguments = ["-nostdin", "-v", "error", "-an", "-sn", "-dn", "-noautorotate",
+                          "-ss", String(format: "%.2f", timestamp),
+                          "-i", url.path, "-map", map, "-frames:v", "1",
+                          "-vf", filters, "-f", "null", "-"]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0,
+              let text = String(data: data, encoding: .utf8) else { return nil }
+
+        var y1: Int?
+        var y2: Int?
+        var cropH: Int?
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("lavfi.cropdetect.y1=") {
+                y1 = Int(line.dropFirst("lavfi.cropdetect.y1=".count))
+            } else if line.hasPrefix("lavfi.cropdetect.y2=") {
+                y2 = Int(line.dropFirst("lavfi.cropdetect.y2=".count))
+            } else if line.hasPrefix("lavfi.cropdetect.h=") {
+                cropH = Int(line.dropFirst("lavfi.cropdetect.h=".count))
+            }
+        }
+        guard let y1, let y2, let cropH, cropH > 0, y2 >= y1 else { return nil }
+        return (y1, height - 1 - y2)
+    }
+
+    private func scan(_ url: URL, stream: Int?, height: Int, duration: Double) -> Int? {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        task.qualityOfService = .utility
+        let map = stream.map { "0:\($0)" } ?? "0:v:0"
+        let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=28:round=2:skip=0:reset=1,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-:direct=1"
+        task.arguments = ["-nostdin", "-v", "error", "-an", "-sn", "-dn", "-threads", "4", "-noautorotate",
+                          "-skip_frame", "nokey",
+                          "-i", url.path, "-map", map, "-filter_threads", "2",
+                          "-vf", filters, "-fps_mode", "passthrough", "-f", "null", "-"]
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
@@ -52,54 +144,53 @@ actor Letterbox {
             task.waitUntilExit()
         }
 
-        let minimum = max(4, height / 50)
+        let minimum = max(6, height / 90)
         var first: Double?
         var last = 0.0
-        var count = 0
-        var top: Int?
-        var bottom: Int?
-        var smallest = height
-        var largest = 0
-        let tolerance = max(4, height / 360)
-        var visible = 0
-        var matches = 0
+        var y1: Int?
+        var y2: Int?
+        var cropH: Int?
+        var topValues = [Int]()
+        var bottomValues = [Int]()
         var buffer = [CChar](repeating: 0, count: 1024)
         while fgets(&buffer, Int32(buffer.count), input) != nil {
-            let line = String(cString: buffer).dropLast()
+            if Task.isCancelled { return nil }
+            let line = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
             if line.hasPrefix("frame:") {
-                guard line.hasPrefix("frame:\(count) "),
-                      let stamp = line.components(separatedBy:"pts_time:").last,
-                      let seconds = Double(stamp), seconds.isFinite else { return nil }
-                if first == nil { first = seconds }
-                last = seconds
-                top = nil
-                bottom = nil
-            } else if line.hasPrefix("lavfi.bbox.y1=") {
-                top = Int(line.dropFirst("lavfi.bbox.y1=".count))
-            } else if line.hasPrefix("lavfi.bbox.y2=") {
-                guard let y = Int(line.dropFirst("lavfi.bbox.y2=".count)) else { return nil }
-                bottom = height - 1 - y
+                if let stamp = line.components(separatedBy: "pts_time:").last?.split(whereSeparator: \.isWhitespace).first,
+                   let seconds = Double(stamp), seconds.isFinite {
+                    if first == nil { first = seconds }
+                    last = seconds
+                }
+                y1 = nil
+                y2 = nil
+                cropH = nil
+            } else if line.hasPrefix("lavfi.cropdetect.y1=") {
+                y1 = Int(line.dropFirst("lavfi.cropdetect.y1=".count))
+            } else if line.hasPrefix("lavfi.cropdetect.y2=") {
+                y2 = Int(line.dropFirst("lavfi.cropdetect.y2=".count))
+            } else if line.hasPrefix("lavfi.cropdetect.h=") {
+                cropH = Int(line.dropFirst("lavfi.cropdetect.h=".count))
             } else if line == "defuse=1" {
-                count += 1
-                // Fully black frames have no bounding box and provide no boundary evidence.
-                if top == nil && bottom == nil { continue }
-                guard let top, let bottom else { return nil }
-                let edge = min(top, bottom)
-                if edge < minimum { return 0 }
-                smallest = min(smallest, edge)
-                visible += 1
-                guard abs(top - bottom) <= tolerance, edge <= height / 4 else { continue }
-                // Only remove the even rows that stayed black in every frame.
-                largest = max(largest, edge)
-                if largest - smallest > tolerance { return 0 }
-                matches += 1
+                guard let y1, let y2, let cropH, cropH > 0, y2 >= y1 else { continue }
+                let top = y1
+                let bottom = height - 1 - y2
+                if min(top, bottom) < minimum { return 0 }
+                topValues.append(top)
+                bottomValues.append(bottom)
             }
         }
         task.waitUntilExit()
-        // Allow up to 2.5 s container/audio tail slack while still requiring a clean full-file EOF.
-        guard task.terminationStatus == 0, let first, last - first >= max(0, duration - 2.5),
-              count >= 24, visible >= 12, matches * 10 >= visible * 9 else { return nil }
-        guard largest - smallest <= tolerance else { return 0 }
-        return smallest - smallest % 2
+        guard task.terminationStatus == 0, topValues.count >= 6 else { return nil }
+        if let first, duration > 120, last - first < duration * 0.80 { return nil }
+        guard let topMin = topValues.min(), let bottomMin = bottomValues.min() else { return 0 }
+        let inset = min(topMin, bottomMin)
+        guard inset >= minimum, inset <= height / 4 else { return 0 }
+        guard abs(topMin - bottomMin) <= max(14, height / 45) else { return 0 }
+        let tolerance = max(8, height / 120)
+        let topHits = topValues.filter { $0 <= topMin + tolerance }.count
+        let bottomHits = bottomValues.filter { $0 <= bottomMin + tolerance }.count
+        guard topHits >= 3, bottomHits >= 3 else { return nil }
+        return inset - inset % 2
     }
 }

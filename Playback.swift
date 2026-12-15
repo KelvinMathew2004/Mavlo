@@ -247,12 +247,17 @@ final class Playback: ObservableObject {
     private let report: (String, Double) -> Void
     private var started = false
     private var scanStarted = false
+    private var appliedInset = 0
+    private var letterboxTask: Task<Void, Never>?
+    private var rememberNextAudio = false
     @Published var cropped = false
     private var finished = false
     private var savedAt = Date.distantPast
     private var syncedTrack: String?
     private var syncTask: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
+    private var bitmapSubs = false
+    private var tickCount = 0
     @Published var paused = false
     @Published var time = 0.0
     @Published var duration = 0.0
@@ -260,6 +265,10 @@ final class Playback: ObservableObject {
     @Published var tracks: [Track] = []
     @Published var audio = ""
     @Published var captions = ""
+    @Published var subText = ""
+    @Published var subsVisible = true
+    @Published var videoAspect = 16.0 / 9.0
+    @Published var ambientEnabled: Bool
     @Published var bitstream = false
     @Published var chapters = false
     @Published var syncing = false
@@ -271,45 +280,78 @@ final class Playback: ObservableObject {
         self.offset = offset
         self.subtitle = subtitle
         self.report = report
+        self.subsVisible = subtitle != nil || !defaults.bool(forKey: "hideSubs")
+        self.ambientEnabled = !defaults.bool(forKey: "disableAmbient")
     }
 
     private var percent: Double {
         duration > 0 ? min(100, max(0, time * 100 / duration)) : offset
     }
 
+    private var preferredAudioLanguages: [String] {
+        let raw = defaults.string(forKey: "audioLanguage") ?? ""
+        let parts = raw.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? ["eng", "en"] : parts
+    }
+
+    private var mpvAudioLanguages: String {
+        var list = [String]()
+        for code in preferredAudioLanguages {
+            if !list.contains(code) { list.append(code) }
+            if code == "eng" || code == "en" {
+                for extra in ["eng", "en", "en-us", "en-gb", "en-US", "en-GB"] where !list.contains(extra) {
+                    list.append(extra)
+                }
+            }
+        }
+        return list.joined(separator: ",")
+    }
+
+    private var mpvSubtitleLanguages: String {
+        let raw = defaults.string(forKey: "language") ?? ""
+        let parts = raw.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? "eng,en" : parts.joined(separator: ",")
+    }
+
     func run() async {
-        // mpv color options use #AARRGGBB.
+        // Keep mpv's OpenGL text subtitle renderer hidden (sub-visibility=no) for text tracks and
+        // draw sub-text natively in SwiftUI to avoid Apple Silicon OpenGL glyph-atlas corruption.
+        let ambientBrightness = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
+        let ambientSpread = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
         var options = [
             "vo":"libmpv", "hwdec":"videotoolbox-copy", "osc":"no", "config":"no",
+            "opengl-pbo":"no",
             "target-prim":"bt.709", "target-trc":"bt.1886", "target-peak":"100",
             "tone-mapping":"bt.2390",
             "sub-auto":"fuzzy",
             "sub-file-paths":"Subs:Subtitles:subs:subtitles",
             "sub-codepage":"auto",
-            "sub-fix-timing":"yes",
             "demuxer-mkv-subtitle-preroll":"yes",
-            "sub-font":"Helvetica Neue",
-            "sub-font-size":String(defaults.object(forKey:"size") as? Int ?? 28),
-            "sub-color":"#F5FFFFFF",
-            "sub-border-size":"1.2",
-            "sub-border-color":"#80000000",
-            "sub-shadow-offset":"1.5",
-            "sub-shadow-color":"#A6000000",
+            "sub-visibility":"no",
             "sub-use-margins":"no",
             "sub-margin-y":"58",
             "sub-align-y":"bottom",
-            "slang":defaults.string(forKey:"language") ?? "eng,en",
+            "alang":mpvAudioLanguages,
+            "slang":mpvSubtitleLanguages,
             "log-file":cache.appendingPathComponent("playback.log").path,
-            "scripts":Bundle.main.resourceURL!.appendingPathComponent("ambient").path
+            "scripts":Bundle.main.resourceURL!.appendingPathComponent("ambient").path,
+            "script-opts":String(format: "ambient-enabled=%@,ambient-brightness=%.3f,ambient-spread=%.3f",
+                                 ambientEnabled ? "yes" : "no", ambientBrightness, ambientSpread)
         ]
-        if defaults.bool(forKey:"disableAmbient") { options["script-opts"] = "ambient-enabled=no" }
+        if let savedAudio = defaults.string(forKey: "audio." + film.key), !savedAudio.isEmpty {
+            options["aid"] = savedAudio
+        }
         if offset > 0 && offset < 95 { options["start"] = "\(offset)%" }
         if subtitle == nil && defaults.bool(forKey:"hideSubs") { options["sid"] = "no" }
         guard !finished else { return }
         guard surface.start(film.id, options: options) else { close(error: true); return }
         while !Task.isCancelled && !finished {
             tick()
-            try? await Task.sleep(for: .milliseconds(200))
+            try? await Task.sleep(for: .milliseconds(50))
         }
     }
 
@@ -322,6 +364,7 @@ final class Playback: ObservableObject {
                 chapters = (Int(surface.read("chapters")) ?? 0) > 0
                 if let subtitle { surface.send(["sub-add",subtitle.path,"select"]) }
                 refreshTracks()
+                applyPreferredAudio()
             case "tracks-changed", "track-switched": refreshTracks()
             case "playback-restart":
                 if !started {
@@ -335,7 +378,16 @@ final class Playback: ObservableObject {
             }
         }
         guard started else { return }
+        if subsVisible, !bitmapSubs, !captions.isEmpty, captions != "no" {
+            let nextText = surface.read("sub-text")
+            if nextText != subText { subText = nextText }
+        } else if !subText.isEmpty {
+            subText = ""
+        }
+        tickCount += 1
+        guard tickCount % 4 == 1 else { return }
         readTime()
+        readVideoAspect()
         if !scanStarted && duration > 0 { checkLetterbox() }
         if !defaults.bool(forKey: "disableAutoSyncSubs"),
            duration >= 30, !captions.isEmpty, captions != "no", syncedTrack != captions {
@@ -355,6 +407,108 @@ final class Playback: ObservableObject {
         }
         let format = surface.read("audio-out-params/format")
         if bitstream != format.contains("spdif") { bitstream = format.contains("spdif") }
+    }
+
+    private func matchesLanguage(_ code: String, lang: String, title: String) -> Bool {
+        let l = lang.lowercased()
+        let t = title.lowercased()
+        if !l.isEmpty {
+            if l == code || l.hasPrefix(code + "-") || l.hasPrefix(code + "_") { return true }
+            if (code == "eng" || code == "en") && (l == "en" || l == "eng" || l.hasPrefix("en-") || l.hasPrefix("en_")) {
+                return true
+            }
+            if code.count == 3, l.count == 2, code.hasPrefix(l) { return true }
+        }
+        let names: [String: [String]] = [
+            "eng": ["english"], "en": ["english"],
+            "spa": ["spanish", "español", "espanol"], "es": ["spanish", "español", "espanol"],
+            "fre": ["french", "français", "francais"], "fra": ["french", "français", "francais"], "fr": ["french", "français", "francais"],
+            "ger": ["german", "deutsch"], "deu": ["german", "deutsch"], "de": ["german", "deutsch"],
+            "jpn": ["japanese"], "ja": ["japanese"],
+            "kor": ["korean"], "ko": ["korean"],
+            "ita": ["italian", "italiano"], "it": ["italian", "italiano"],
+            "por": ["portuguese", "português", "portugues"], "pt": ["portuguese", "português", "portugues"],
+            "hin": ["hindi"], "hi": ["hindi"],
+            "chi": ["chinese", "mandarin", "cantonese"], "zho": ["chinese", "mandarin", "cantonese"], "zh": ["chinese", "mandarin", "cantonese"]
+        ]
+        if let words = names[code] {
+            for word in words where t.range(of: "\\b\(word)\\b", options: .regularExpression) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func applyPreferredAudio() {
+        struct AudioInfo {
+            let id: String
+            let lang: String
+            let title: String
+            let selected: Bool
+            var isCommentary: Bool {
+                let t = title.lowercased()
+                return t.contains("commentary") || t.contains("description") || t.contains("descriptive")
+            }
+        }
+        var audioTracks = [AudioInfo]()
+        for index in 0..<(Int(surface.read("track-list/count")) ?? 0) {
+            let key = "track-list/\(index)/"
+            guard surface.read(key + "type") == "audio" else { continue }
+            audioTracks.append(AudioInfo(
+                id: surface.read(key + "id"),
+                lang: surface.read(key + "lang"),
+                title: surface.read(key + "title"),
+                selected: surface.read(key + "selected") == "yes"
+            ))
+        }
+        guard !audioTracks.isEmpty else { return }
+
+        if let saved = defaults.string(forKey: "audio." + film.key),
+           let savedTrack = audioTracks.first(where: { $0.id == saved }) {
+            if !savedTrack.selected {
+                surface.send(["set", "aid", savedTrack.id])
+                audio = savedTrack.id
+            }
+            return
+        }
+
+        let prefs = preferredAudioLanguages
+        if let current = audioTracks.first(where: { $0.selected }),
+           !current.isCommentary,
+           prefs.contains(where: { matchesLanguage($0, lang: current.lang, title: current.title) }) {
+            return
+        }
+
+        for code in prefs {
+            let matches = audioTracks.filter { matchesLanguage(code, lang: $0.lang, title: $0.title) }
+            if let best = matches.first(where: { !$0.isCommentary }) ?? matches.first {
+                if !best.selected {
+                    surface.send(["set", "aid", best.id])
+                    audio = best.id
+                }
+                return
+            }
+        }
+    }
+
+    func cycleAudio() {
+        rememberNextAudio = true
+        surface.send(["cycle", "aid"])
+    }
+
+    private func applySubtitleVisibility() {
+        let codec = surface.read("current-tracks/sub/codec").lowercased()
+        bitmapSubs = ["pgs", "dvd", "dvb", "xsub"].contains { codec.contains($0) }
+        let showInMpv = subsVisible && bitmapSubs
+        surface.send(["set", "sub-visibility", showInMpv ? "yes" : "no"])
+        if !subsVisible || bitmapSubs || captions.isEmpty || captions == "no" {
+            if !subText.isEmpty { subText = "" }
+        }
+    }
+
+    func toggleSubtitles() {
+        subsVisible.toggle()
+        applySubtitleVisibility()
     }
 
     private func showSyncStatus(_ text: String) {
@@ -419,34 +573,101 @@ final class Playback: ObservableObject {
         }
     }
 
+    private func applyCrop(_ inset: Int, height: Int) {
+        guard inset > 0, inset <= height / 4 else {
+            removeCrop()
+            return
+        }
+        guard inset != appliedInset else { return }
+        if appliedInset > 0 { surface.send(["vf", "remove", "@letterbox"]) }
+        surface.send(["vf", "add", "@letterbox:lavfi=[crop=iw:\(height - 2 * inset):0:\(inset)]"])
+        appliedInset = inset
+        cropped = true
+        if let width = Double(surface.read("video-dec-params/w")) ?? Double(surface.read("video-params/w")), width > 0 {
+            let par = Double(surface.read("video-out-params/par")).flatMap { $0 > 0 ? $0 : nil } ?? 1.0
+            videoAspect = (width * par) / Double(height - 2 * inset)
+        }
+    }
+
+    private func removeCrop() {
+        guard appliedInset > 0 || cropped else { return }
+        surface.send(["vf", "remove", "@letterbox"])
+        appliedInset = 0
+        cropped = false
+        readVideoAspect()
+    }
+
     private func checkLetterbox() {
         guard !defaults.bool(forKey: "keepBlackBars") else { scanStarted = true; return }
-        guard let height = Int(surface.read("video-dec-params/h")),
-              let index = Int(surface.read("current-tracks/video/ff-index")) else { return }
+        guard let height = Int(surface.read("video-dec-params/h")) ?? Int(surface.read("video-params/h")) else { return }
+        let index = Int(surface.read("current-tracks/video/ff-index"))
         scanStarted = true
         let url = film.url
-        let file = cache.appendingPathComponent("bars-\(film.key)-\(index)-\(height).json")
+        let file = cache.appendingPathComponent("bars5-\(film.key)-\(index ?? 0)-\(height).json")
         let length = duration
-        Task(priority: .background) { [weak self] in
-            let inset = await Letterbox.shared.inset(for: url, stream: index, height: height,
-                                                      duration: length, cacheFile: file)
-            guard let self, !finished, inset > 0, inset <= height / 4,
-                  !defaults.bool(forKey: "keepBlackBars"),
-                  Int(surface.read("current-tracks/video/ff-index")) == index else { return }
-            surface.send(["vf", "add", "@letterbox:lavfi=[crop=iw:\(height - 2 * inset):0:\(inset)]"])
-            cropped = true
+        letterboxTask?.cancel()
+        letterboxTask = Task(priority: .utility) { [weak self] in
+            if let cached = await Letterbox.shared.cachedInset(for: url, stream: index, height: height, cacheFile: file) {
+                guard let self, !Task.isCancelled, !finished,
+                      !defaults.bool(forKey: "keepBlackBars") else { return }
+                if cached > 0 { applyCrop(cached, height: height) }
+                return
+            }
+
+            if let quick = await Letterbox.shared.quickInset(for: url, stream: index, height: height,
+                                                             duration: length, cacheFile: file) {
+                guard let self, !Task.isCancelled, !finished,
+                      !defaults.bool(forKey: "keepBlackBars") else { return }
+                if quick == 0 { return }
+                applyCrop(quick, height: height)
+            }
+
+            let verified = await Letterbox.shared.verifyInset(for: url, stream: index, height: height,
+                                                              duration: length, cacheFile: file)
+            guard let self, !Task.isCancelled, !finished,
+                  !defaults.bool(forKey: "keepBlackBars") else { return }
+            if verified > 0 {
+                applyCrop(verified, height: height)
+            } else {
+                removeCrop()
+            }
         }
     }
 
     func restoreFrame() {
-        guard cropped else { return }
-        surface.send(["vf", "remove", "@letterbox"])
-        cropped = false
+        letterboxTask?.cancel()
+        removeCrop()
+    }
+
+    func toggleAmbient() {
+        ambientEnabled.toggle()
+        surface.send(["script-message", "ambient-set", ambientEnabled ? "yes" : "no"])
+    }
+
+    func updateAmbient(brightness: Double, spread: Double) {
+        surface.send(["script-message", "ambient-config",
+                      String(format: "%.3f", brightness),
+                      String(format: "%.3f", spread)])
+    }
+
+    private func readVideoAspect() {
+        if let ar = Double(surface.read("video-out-params/aspect")), ar > 0.2 {
+            if abs(ar - videoAspect) > 0.005 { videoAspect = ar }
+            return
+        }
+        if let dw = Double(surface.read("video-out-params/dw")),
+           let dh = Double(surface.read("video-out-params/dh")), dw > 0, dh > 0 {
+            let ar = dw / dh
+            if abs(ar - videoAspect) > 0.005 { videoAspect = ar }
+        }
     }
 
     private func readTime() {
         if let seconds = Double(surface.read("time-pos")), seconds != time { time = seconds }
-        if let total = Double(surface.read("duration")), total != duration { duration = total }
+        if let total = Double(surface.read("duration")), total != duration {
+            duration = total
+            if total > 0 { defaults.set(total, forKey: "duration." + film.key) }
+        }
     }
 
     private func refreshTracks() {
@@ -460,21 +681,30 @@ final class Playback: ObservableObject {
             list.append(Track(id: id, title: fields.isEmpty ? id : fields.joined(separator: " · "), kind: kind))
         }
         tracks = list
-        audio = surface.read("aid")
+        let nextAudio = surface.read("aid")
+        if rememberNextAudio, !nextAudio.isEmpty, nextAudio != "no", nextAudio != audio {
+            defaults.set(nextAudio, forKey: "audio." + film.key)
+            rememberNextAudio = false
+        }
+        audio = nextAudio
         let nextCaptions = surface.read("sid")
         if nextCaptions != captions { syncedTrack = nil }
         captions = nextCaptions
+        applySubtitleVisibility()
     }
 
     func choose(_ property: String, _ id: String) {
         surface.send(["set",property,id])
         if property == "aid" {
             audio = id
+            defaults.set(id, forKey: "audio." + film.key)
         } else {
             captions = id
             syncedTrack = nil
+            subsVisible = id != "no"
             surface.send(["set", "sub-delay", "0"])
             subDelay = 0
+            applySubtitleVisibility()
         }
     }
 
@@ -483,6 +713,7 @@ final class Playback: ObservableObject {
         panel.allowedContentTypes = ["srt","ass","ssa","vtt","sub","idx","sup"].compactMap { UTType(filenameExtension:$0) }
         if panel.runModal() == .OK, let url = panel.url {
             syncedTrack = nil
+            subsVisible = true
             surface.send(["set", "sub-delay", "0"])
             subDelay = 0
             surface.send(["sub-add",url.path,"select"])
@@ -492,6 +723,7 @@ final class Playback: ObservableObject {
     func close(completed: Bool = false, error: Bool = false) {
         guard !finished else { return }
         finished = true
+        letterboxTask?.cancel()
         syncTask?.cancel()
         noticeTask?.cancel()
         if started { readTime() }
@@ -527,8 +759,55 @@ private struct VolumeControl: NSViewRepresentable {
     }
 }
 
+private struct ScrubberControl: NSViewRepresentable {
+    let value: Double
+    let duration: Double
+    @Binding var drag: Double?
+    let seek: (Double) -> Void
+
+    final class Coordinator: NSObject {
+        var drag: Binding<Double?>
+        var seek: (Double) -> Void
+        init(drag: Binding<Double?>, seek: @escaping (Double) -> Void) {
+            self.drag = drag
+            self.seek = seek
+        }
+        @objc func changed(_ sender: NSSlider) {
+            let target = sender.doubleValue
+            switch NSApp.currentEvent?.type {
+            case .leftMouseDown, .leftMouseDragged:
+                drag.wrappedValue = target
+            default:
+                drag.wrappedValue = nil
+                seek(target)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(drag: $drag, seek: seek) }
+    func makeNSView(context: Context) -> NSSlider {
+        let slider = NSSlider(value: value, minValue: 0, maxValue: duration,
+                              target: context.coordinator, action: #selector(Coordinator.changed(_:)))
+        slider.trackFillColor = .systemOrange
+        slider.isContinuous = true
+        slider.setAccessibilityLabel("Playback position")
+        return slider
+    }
+    func updateNSView(_ slider: NSSlider, context: Context) {
+        context.coordinator.drag = $drag
+        context.coordinator.seek = seek
+        slider.maxValue = duration
+        if drag == nil { slider.doubleValue = min(duration, max(0, value)) }
+    }
+}
+
 struct Screening: View {
     @ObservedObject var player: Playback
+    @AppStorage("size") private var subSize = 28
+    @AppStorage("subHeight") private var subHeight = 24
+    @AppStorage("ambientBrightness") private var ambientBrightness = 0.75
+    @AppStorage("ambientSpread") private var ambientSpread = 0.95
+    @State private var ambientOpen = false
     @State private var activity = Date()
     @State private var drag: Double?
     @FocusState private var focused: Bool
@@ -596,19 +875,56 @@ struct Screening: View {
                 }
                 trackMenu("audio")
                 trackMenu("sub")
-                command("light.max","Ambient edges",["script-binding","ambient/ambient"])
+                Button { ambientOpen.toggle() } label: {
+                    Image(systemName: player.ambientEnabled ? "light.max" : "light.min").frame(width: 28, height: 28)
+                }
+                .help("Ambient edges").accessibilityLabel("Ambient edges")
+                .popover(isPresented: $ambientOpen) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle("Ambient glow", isOn: Binding(
+                            get: { player.ambientEnabled },
+                            set: { enabled in
+                                if enabled != player.ambientEnabled { player.toggleAmbient() }
+                            }
+                        ))
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Brightness")
+                                Spacer()
+                                Text("\(Int((ambientBrightness * 100).rounded()))%").foregroundStyle(.secondary).monospacedDigit()
+                            }
+                            Slider(value: $ambientBrightness, in: 0.15...1.50)
+                                .onChange(of: ambientBrightness) { _, val in
+                                    player.updateAmbient(brightness: val, spread: ambientSpread)
+                                }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Spread")
+                                Spacer()
+                                Text("\(Int((ambientSpread * 100).rounded()))%").foregroundStyle(.secondary).monospacedDigit()
+                            }
+                            Slider(value: $ambientSpread, in: 0.25...1.60)
+                                .onChange(of: ambientSpread) { _, val in
+                                    player.updateAmbient(brightness: ambientBrightness, spread: val)
+                                }
+                        }
+                    }
+                    .font(.subheadline)
+                    .padding(14)
+                    .frame(width: 220)
+                    .tint(.orange)
+                }
                 Button { player.surface.window?.toggleFullScreen(nil) } label: {
                     Image(systemName:"arrow.up.left.and.arrow.down.right")
                 }.help("Full screen")
             }.font(.title3).buttonStyle(.plain)
             HStack(spacing: 14) {
                 Text(clock(drag ?? player.time))
-                Slider(value: Binding(get: { drag ?? player.time }, set: { drag = $0 }),
-                       in: 0...max(1,player.duration)) { editing in
-                    if !editing, let target = drag {
-                        player.surface.send(["seek",String(target),"absolute+exact"])
-                        drag = nil
-                    }
+                ScrubberControl(value: drag ?? player.time,
+                                duration: max(1, player.duration),
+                                drag: $drag) { target in
+                    player.surface.send(["seek", String(target), "absolute+exact"])
                 }
                 Text("−" + clock(player.duration - (drag ?? player.time)))
             }.monospacedDigit()
@@ -618,31 +934,55 @@ struct Screening: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            MovieSurface(surface:player.surface).ignoresSafeArea().allowsHitTesting(false)
-            Color.clear.contentShape(Rectangle()).onTapGesture { player.surface.send(["cycle","pause"]) }
-            if !player.subSyncStatus.isEmpty {
-                VStack {
-                    Text(player.subSyncStatus)
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .glassEffect(.regular, in: Capsule())
-                    Spacer()
-                }.padding(.top, 28).allowsHitTesting(false)
-            }
-            if player.paused || drag != nil || Date().timeIntervalSince(activity) < 3 {
-                VStack {
-                    HStack {
-                        Button { player.close() } label: { Label("Library",systemImage:"chevron.left") }
-                            .buttonStyle(.glass).controlSize(.large).tint(nil)
+        GeometryReader { rect in
+            let winAspect = rect.size.width / max(1, rect.size.height)
+            let contentHeight = player.videoAspect > winAspect
+                ? rect.size.width / max(0.5, player.videoAspect)
+                : rect.size.height
+            let bottomEdge = max(0, (rect.size.height - contentHeight) / 2)
+            let subBottomPadding = max(16, bottomEdge + CGFloat(subHeight))
+
+            ZStack {
+                Color.black.ignoresSafeArea()
+                MovieSurface(surface:player.surface).ignoresSafeArea().allowsHitTesting(false)
+                Color.clear.contentShape(Rectangle()).onTapGesture { player.surface.send(["cycle","pause"]) }
+                if player.subsVisible, !player.subText.isEmpty {
+                    VStack {
                         Spacer()
-                    }
-                    Spacer()
-                    controls
-                }.padding(24).padding(.top, 20)
+                        Text(player.subText)
+                            .font(.system(size: CGFloat(subSize), weight: .medium))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .shadow(color: .black.opacity(0.9), radius: 2, y: 1.5)
+                            .shadow(color: .black.opacity(0.65), radius: 6, y: 2)
+                            .padding(.horizontal, 56)
+                            .padding(.bottom, subBottomPadding)
+                    }.allowsHitTesting(false)
+                }
+                if !player.subSyncStatus.isEmpty {
+                    VStack {
+                        Text(player.subSyncStatus)
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .glassEffect(.regular, in: Capsule())
+                        Spacer()
+                    }.padding(.top, 28).allowsHitTesting(false)
+                }
+                if player.paused || drag != nil || ambientOpen || Date().timeIntervalSince(activity) < 3 {
+                    VStack {
+                        HStack {
+                            Button { player.close() } label: { Label("Close", systemImage: "xmark") }
+                                .buttonStyle(.glass).controlSize(.large).tint(nil)
+                            Spacer()
+                        }
+                        Spacer()
+                        controls
+                    }.padding(24).padding(.top, 20)
+                }
             }
+            .frame(width: rect.size.width, height: rect.size.height)
         }
+        .ignoresSafeArea()
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .preferredColorScheme(.dark)
         .focusable().focusEffectDisabled().focused($focused)
@@ -655,10 +995,10 @@ struct Screening: View {
             case .leftArrow: player.surface.send(["seek","-10"])
             case .rightArrow: player.surface.send(["seek","10"])
             case "f": player.surface.window?.toggleFullScreen(nil)
-            case "b": player.surface.send(["script-binding","ambient/ambient"])
-            case "a": player.surface.send(["cycle","aid"])
+            case "b": player.toggleAmbient()
+            case "a": player.cycleAudio()
             case "s": player.surface.send(["cycle","sid"])
-            case "v": player.surface.send(["cycle","sub-visibility"])
+            case "v": player.toggleSubtitles()
             case "z": player.surface.send(["add","sub-delay","-0.1"])
             case "x": player.surface.send(["add","sub-delay","0.1"])
             default: return .ignored

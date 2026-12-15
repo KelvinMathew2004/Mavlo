@@ -31,6 +31,11 @@ private struct TitleLogo: View {
     let title: String
     @State private var failed = false
 
+    private var resolvedPath: String? {
+        guard let path else { return nil }
+        return path.lowercased().hasSuffix(".svg") ? String(path.dropLast(4)) + ".png" : path
+    }
+
     private var text: some View {
         Text(title)
             .font(.system(size: 48, weight: .bold)).tracking(-1.2)
@@ -38,25 +43,27 @@ private struct TitleLogo: View {
     }
 
     var body: some View {
-        if let path, !failed, let request = ArtworkRequests.request(path, size: "w500") {
-            AsyncImage(request: request) { phase in
-                if let image = phase.image {
-                    image.resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 460, maxHeight: 110, alignment: .leading)
-                        .shadow(color: .black.opacity(0.65), radius: 10, y: 3)
-                        .accessibilityLabel(title)
-                } else if phase.error != nil {
-                    text.onAppear { failed = true }
-                } else {
-                    Color.clear.frame(height: 110)
+        Group {
+            if let resolvedPath, !failed, let request = ArtworkRequests.request(resolvedPath, size: "w500") {
+                AsyncImage(request: request) { phase in
+                    if let image = phase.image {
+                        image.resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 440, maxHeight: 116, alignment: .bottomLeading)
+                            .shadow(color: .black.opacity(0.65), radius: 10, y: 3)
+                            .accessibilityLabel(title)
+                    } else if phase.error != nil {
+                        text.onAppear { failed = true }
+                    } else {
+                        Color.clear.frame(height: 76)
+                    }
                 }
+                .id(resolvedPath)
+            } else {
+                text
             }
-            .id(path)
-            .onChange(of: path) { _, _ in failed = false }
-        } else {
-            text
         }
+        .onChange(of: path) { _, _ in failed = false }
     }
 }
 
@@ -162,6 +169,7 @@ struct Home: View {
     @State private var ratingOpen = false
     @State private var filter = "Library"
     @State private var search = ""
+    @State private var durations = [String: Double]()
     private var generation: Int { library.generation }
     var visible:[Film] {
         library.films.filter { f in
@@ -175,15 +183,54 @@ struct Home: View {
         Image(systemName: symbol).frame(width: 24, height: 24)
     }
 
+    private func formatDuration(_ seconds: Double) -> String? {
+        let totalMinutes = Int((seconds / 60).rounded())
+        guard totalMinutes > 0 else { return nil }
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
+        if hours > 0 && minutes > 0 { return "\(hours)h \(minutes)m" }
+        if hours > 0 { return "\(hours)h" }
+        return "\(minutes)m"
+    }
+
+    private func heroMeta(for film: Film, match: Match?) -> String {
+        var parts = [String]()
+        let rawDate = match?.release_date ?? match?.first_air_date ?? ""
+        let prefix = String(rawDate.prefix(4))
+        if prefix.count == 4, Int(prefix) != nil {
+            parts.append(prefix)
+        } else if !film.year.isEmpty {
+            parts.append(film.year)
+        }
+        let stored = defaults.double(forKey: "duration." + film.key)
+        let seconds = durations[film.id] ?? (stored > 0 ? stored : nil)
+        if let seconds, let formatted = formatDuration(seconds) {
+            parts.append(formatted)
+        }
+        return parts.joined(separator: "  ·  ")
+    }
+
     func hero(_ film: Film) -> some View {
         let match = library.info[film.id]
         let position = library.progress[film.id] ?? 0
         let resume = position > 0 && position < 95
-        return VStack(alignment: .leading, spacing: 16) {
-            if film.episode != nil {
-                Text(film.label).foregroundStyle(amber).font(.headline)
-            }
+        let meta = heroMeta(for: film, match: match)
+        return VStack(alignment: .leading, spacing: 14) {
             TitleLogo(path: match?.logo_path, title: match?.title ?? match?.name ?? film.title)
+                .padding(.bottom, 2)
+            if film.episode != nil || !meta.isEmpty {
+                HStack(spacing: 8) {
+                    if film.episode != nil {
+                        Text(film.label).foregroundStyle(amber)
+                        if !meta.isEmpty { Text("·").foregroundStyle(.white.opacity(0.45)) }
+                    }
+                    if !meta.isEmpty {
+                        Text(meta).foregroundStyle(.white.opacity(0.75))
+                    }
+                }
+                .font(.subheadline.weight(.medium))
+                .shadow(color: .black.opacity(0.7), radius: 4, y: 1)
+            }
             if let overview = match?.overview, !overview.isEmpty {
                 Text(overview).font(.system(size: 18)).lineSpacing(3)
                     .lineLimit(2).foregroundStyle(.white.opacity(0.9)).frame(maxWidth: 640, alignment: .leading)
@@ -231,11 +278,19 @@ struct Home: View {
             .controlSize(.large)
             .tint(nil)
             .font(.headline)
+            .padding(.top, 2)
         }
         .frame(maxWidth: 800, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 40).padding(.bottom, 22)
-        .task(id: film.id + String(generation)) { await library.metadata(film) }
+        .padding(.horizontal, 40).padding(.bottom, 26)
+        .task(id: film.id + String(generation)) {
+            await library.metadata(film)
+            if durations[film.id] == nil,
+               let seconds = await Artwork.shared.duration(film),
+               !Task.isCancelled {
+                durations[film.id] = seconds
+            }
+        }
     }
 
     private var content: some View {
@@ -318,14 +373,19 @@ struct Preferences:View {
     @Environment(\.dismiss) var dismiss
     @AppStorage("keepBlackBars") var keepBlackBars = false
     @AppStorage("disableAmbient") var disableAmbient = false
+    @AppStorage("ambientBrightness") var ambientBrightness = 0.75
+    @AppStorage("ambientSpread") var ambientSpread = 0.95
     @AppStorage("disableAutoSyncSubs") var disableAutoSyncSubs = false
     @AppStorage("hdmiName") var hdmiName = "EPSON PJ"
     @AppStorage("pcm") var pcm = false
+    @AppStorage("audioLanguage") var audioLanguage = "eng,en"
     @AppStorage("language") var language = "eng,en"
     @AppStorage("size") var size = 28
+    @AppStorage("subHeight") var subHeight = 24
     @AppStorage("hideSubs") var hide = false
     @State var token = ""
     @State var omdb = ""
+    @State var omdbStatus = ""
     @State var client = defaults.string(forKey:"client") ?? ""
     @Environment(\.webAuthenticationSession) private var authentication
     @State var error = ""
@@ -339,9 +399,13 @@ struct Preferences:View {
             omdb = cleanOMDb
             if cleanClient != defaults.string(forKey:"client") {
                 if trakt.connected { try Vault.save("oauth",""); trakt.connected = false }
+                RatingLookup.clearMemory()
             }
             if cleanToken != Vault.read("tmdb") { try Vault.save("tmdb", cleanToken); library.info.removeAll() }
-            if cleanOMDb != Vault.read("omdb") { try Vault.save("omdb", cleanOMDb) }
+            if cleanOMDb != Vault.read("omdb") {
+                try Vault.save("omdb", cleanOMDb)
+                RatingLookup.clearMemory()
+            }
             defaults.set(cleanClient,forKey:"client")
             library.generation += 1
             error = ""
@@ -355,6 +419,16 @@ struct Preferences:View {
                     Toggle("Ambient widescreen edges", isOn: Binding(
                         get: { !disableAmbient }, set: { disableAmbient = !$0 }
                     ))
+                    HStack {
+                        Text("Ambient brightness")
+                        Slider(value: $ambientBrightness, in: 0.15...1.50)
+                        Text("\(Int((ambientBrightness * 100).rounded()))%").monospacedDigit().frame(width: 44, alignment: .trailing)
+                    }.disabled(disableAmbient)
+                    HStack {
+                        Text("Ambient spread")
+                        Slider(value: $ambientSpread, in: 0.25...1.60)
+                        Text("\(Int((ambientSpread * 100).rounded()))%").monospacedDigit().frame(width: 44, alignment: .trailing)
+                    }.disabled(disableAmbient)
                     Toggle("Crop constant black bars after a full movie scan", isOn: Binding(
                         get: { !keepBlackBars }, set: { keepBlackBars = !$0 }
                     ))
@@ -363,9 +437,11 @@ struct Preferences:View {
                     ))
                     Toggle("Use system audio", isOn: $pcm)
                     TextField("HDMI passthrough device", text: $hdmiName).disabled(pcm)
+                    TextField("Preferred audio languages", text: $audioLanguage)
                     TextField("Preferred subtitle languages",text:$language)
                     Toggle("Start with subtitles off",isOn:$hide)
                     Stepper("Subtitle size  \(size)",value:$size,in:24...80)
+                    Stepper("Subtitle height  \(subHeight) pt above picture", value: $subHeight, in: -40...160, step: 4)
                     Text("B  Ambient     S  Cycle subtitles     A  Cycle audio     V  Toggle subtitles     Z / X  Delay     Q  Library")
                 }
                 Section("Artwork and ratings") {
@@ -375,14 +451,28 @@ struct Preferences:View {
                             token = Vault.read("tmdb")
                             omdb = Vault.read("omdb")
                             trakt.connected = !Vault.read("oauth").isEmpty
+                            library.info.removeAll()
+                            RatingLookup.clearMemory()
                             library.generation += 1
                             error = token.isEmpty && omdb.isEmpty && !trakt.connected ? "No accounts restored." : ""
                         } catch { self.error = error.localizedDescription }
                     }
                     Link("Get an API read access token",destination:URL(string:"https://www.themoviedb.org/settings/api")!)
                     SecureField("Read token",text:$token)
-                    Link("Get an optional OMDb key for Rotten Tomatoes and Metacritic", destination:URL(string:"https://www.omdbapi.com/apikey.aspx")!)
-                    SecureField("OMDb API key",text:$omdb)
+                    Link("Get a free OMDb key for Rotten Tomatoes and Metacritic", destination:URL(string:"https://www.omdbapi.com/apikey.aspx")!)
+                    HStack {
+                        SecureField("OMDb API key", text: $omdb)
+                        Button("Test") {
+                            let key = omdb.trimmingCharacters(in: .whitespacesAndNewlines)
+                            omdbStatus = "Testing…"
+                            Task { omdbStatus = await RatingLookup.testOMDb(key: key) }
+                        }.disabled(omdb.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if !omdbStatus.isEmpty {
+                        Text(omdbStatus).font(.caption).foregroundStyle(.secondary)
+                    } else if omdb.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("Rotten Tomatoes and Metacritic require an activated OMDb API key (free at omdbapi.com).").font(.caption).foregroundStyle(.secondary)
+                    }
                     Text("This product uses the TMDB API but is not endorsed or certified by TMDB.")
                 }
                 Section("Trakt") {
@@ -415,7 +505,7 @@ struct Preferences:View {
             }.formStyle(.grouped)
             HStack { Text(error); Spacer(); Button("Done") { if save() { dismiss() } }.keyboardShortcut(.defaultAction) }.padding()
         }
-        .frame(width: 620, height: 640)
+        .frame(width: 620, height: 700)
         .tint(.orange)
         .onAppear {
             token = Vault.read("tmdb")
