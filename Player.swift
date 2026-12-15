@@ -127,6 +127,9 @@ final class Library: ObservableObject {
         selected = film
         rating = film.map { defaults.integer(forKey:"rating." + $0.key) } ?? 0
     }
+    func isWatched(_ film: Film) -> Bool {
+        defaults.bool(forKey: "watched." + film.key) || (progress[film.id] ?? 0) >= 80
+    }
     func metadata(_ film: Film) async {
         guard info[film.id] == nil else { return }
         let token = Vault.read("tmdb")
@@ -136,8 +139,18 @@ final class Library: ObservableObject {
     }
     func rate(_ film: Film,_ value:Int) {
         rating = value
+        if value <= 0 {
+            defaults.removeObject(forKey: "rating." + film.key)
+            return
+        }
         defaults.set(value,forKey:"rating." + film.key)
-        trakt.send(film,info[film.id],event:"rating",rating:value)
+        if trakt.connected {
+            if !isWatched(film) {
+                defaults.set(true, forKey: "watched." + film.key)
+                trakt.send(film, info[film.id], event: "stop", progress: 100)
+            }
+            trakt.send(film, info[film.id], event: "rating", rating: value)
+        }
     }
     func play(_ film:Film, restart:Bool = false, subtitle:URL? = nil) {
         guard !playing else { return }
@@ -152,6 +165,9 @@ final class Library: ObservableObject {
             if event != "error" && event != "cancel" {
                 progress[film.id] = value
                 defaults.set(value, forKey: "resume." + film.key)
+                if value >= 80 {
+                    defaults.set(true, forKey: "watched." + film.key)
+                }
                 if event != "progress" {
                     trakt.send(film, info[film.id], event: event, progress: value)
                 }

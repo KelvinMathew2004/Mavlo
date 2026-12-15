@@ -5,6 +5,115 @@ import UniformTypeIdentifiers
 let amber = Color.orange
 let ink = Color(red:0.045,green:0.054,blue:0.075)
 
+/// Reusable molten-amber liquid fill with top glass sheen and soft leading glow.
+struct LiquidFill: View {
+    var leadingGlow: Bool = true
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.94, green: 0.36, blue: 0.02),
+                    Color(red: 1.00, green: 0.52, blue: 0.06),
+                    Color(red: 1.00, green: 0.67, blue: 0.20)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            LinearGradient(
+                colors: [.white.opacity(0.38), .white.opacity(0.05), .clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            if leadingGlow {
+                Rectangle()
+                    .fill(
+                        LinearGradient(
+                            colors: [.clear, .white.opacity(0.45)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: 8)
+                    .blur(radius: 1.6)
+            }
+        }
+    }
+}
+
+/// Smooth, thumb-free liquid-amber glass slider with zero tick marks.
+struct LiquidSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var step: Double? = nil
+    var trackHeight: CGFloat = 8
+    var disabled: Bool = false
+    var onChange: ((Double) -> Void)? = nil
+
+    @State private var hovering = false
+    @State private var dragging = false
+
+    private var fraction: CGFloat {
+        let span = max(0.0001, range.upperBound - range.lowerBound)
+        return CGFloat(min(1, max(0, (value - range.lowerBound) / span)))
+    }
+
+    private func update(at x: CGFloat, width: CGFloat) {
+        guard !disabled, width > 0 else { return }
+        let ratio = min(1, max(0, Double(x / width)))
+        var next = range.lowerBound + ratio * (range.upperBound - range.lowerBound)
+        if let step, step > 0 {
+            next = (next / step).rounded() * step
+            next = min(range.upperBound, max(range.lowerBound, next))
+        }
+        if abs(next - value) > 1e-6 {
+            value = next
+            onChange?(next)
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let pill = Capsule()
+            let h = (hovering || dragging) && !disabled ? trackHeight + 2 : trackHeight
+            let fillW = fraction > 0.001 ? max(h, geo.size.width * fraction) : 0
+            ZStack(alignment: .leading) {
+                pill
+                    .fill(Color.white.opacity(disabled ? 0.08 : (hovering ? 0.19 : 0.14)))
+                if fillW > 0 {
+                    LiquidFill()
+                        .frame(width: fillW)
+                        .opacity(disabled ? 0.35 : 1)
+                        .shadow(color: amber.opacity(disabled ? 0 : 0.45), radius: 5, x: 1)
+                }
+            }
+            .frame(height: h)
+            .clipShape(pill)
+            .overlay(
+                pill.strokeBorder(.white.opacity(hovering && !disabled ? 0.28 : 0.14), lineWidth: 0.75)
+            )
+            .frame(maxHeight: .infinity, alignment: .center)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        dragging = true
+                        update(at: gesture.location.x, width: geo.size.width)
+                    }
+                    .onEnded { gesture in
+                        update(at: gesture.location.x, width: geo.size.width)
+                        dragging = false
+                    }
+            )
+            .animation(.easeOut(duration: 0.12), value: hovering)
+            .animation(.easeOut(duration: 0.12), value: dragging)
+        }
+        .frame(height: max(20, trackHeight + 10))
+        .onHover { hovering = $0 }
+        .allowsHitTesting(!disabled)
+    }
+}
+
 /// Rounded hollow play-triangle matching Defuse's tube logo geometry.
 struct PlayTriangleShape: Shape {
     func path(in rect: CGRect) -> Path {
@@ -152,6 +261,80 @@ private enum ArtworkRequests {
     }
 }
 
+/// Crossfades and subtly morphs between selected backdrop images without flashing black while loading.
+private struct HeroBackdrop: View {
+    let film: Film
+    let remote: String?
+
+    @State private var current: NSImage?
+    @State private var previous: NSImage?
+    @State private var loadedKey = ""
+    @State private var morph: CGFloat = 1
+
+    private var targetKey: String { "\(film.id)|\(remote ?? "")" }
+
+    var body: some View {
+        GeometryReader { rect in
+            ZStack {
+                ink
+                if let previous {
+                    Image(nsImage: previous)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: rect.size.width, height: rect.size.height)
+                        .scaleEffect(1.0 - 0.015 * morph)
+                        .opacity(Double(1.0 - morph))
+                        .clipped()
+                }
+                if let current {
+                    Image(nsImage: current)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: rect.size.width, height: rect.size.height)
+                        .scaleEffect(1.0 + 0.03 * (1.0 - morph))
+                        .blur(radius: 4.0 * (1.0 - morph))
+                        .opacity(Double(morph))
+                        .clipped()
+                }
+            }
+            .frame(width: rect.size.width, height: rect.size.height)
+            .clipped()
+        }
+        .allowsHitTesting(false)
+        .task(id: targetKey) {
+            let key = targetKey
+            guard key != loadedKey else { return }
+            var image: NSImage?
+            if let remote, let request = ArtworkRequests.request(remote, wide: true) {
+                if let cached = ArtworkRequests.session.configuration.urlCache?.cachedResponse(for: request) {
+                    image = NSImage(data: cached.data)
+                } else if let (data, response) = try? await ArtworkRequests.session.data(for: request),
+                          (response as? HTTPURLResponse)?.statusCode == 200 {
+                    image = NSImage(data: data)
+                }
+            }
+            if image == nil, !Task.isCancelled {
+                if let data = await Artwork.shared.still(film) {
+                    image = NSImage(data: data)
+                }
+            }
+            guard !Task.isCancelled, let next = image else { return }
+            loadedKey = key
+            if current == nil {
+                current = next
+                morph = 1
+            } else {
+                previous = current
+                current = next
+                morph = 0
+                withAnimation(.easeOut(duration: 0.34)) {
+                    morph = 1
+                }
+            }
+        }
+    }
+}
+
 private struct TitleLogo: View {
     let path: String?
     let title: String
@@ -244,10 +427,11 @@ struct LibraryTile: View {
                 Art(film: film, remote: hit?.poster_path)
                     .aspectRatio(hit?.poster_path == nil ? 1.65 : 2.0/3, contentMode: .fit)
                     .overlay(alignment: .bottom) {
-                        if progress > 0 {
+                        if progress > 0 && !selected {
                             GeometryReader { rect in
-                                amber.frame(width: max(5, rect.size.width * progress / 100))
-                            }.frame(height: 4).background(.white.opacity(0.25))
+                                LiquidFill(leadingGlow: false)
+                                    .frame(width: max(6, rect.size.width * progress / 100))
+                            }.frame(height: 4).background(.white.opacity(0.22))
                         }
                     }
                     .clipShape(rounded)
@@ -287,6 +471,243 @@ private struct LibrarySearch: NSViewRepresentable {
     }
     func updateNSView(_ field: NSSearchField, context: Context) {
         if field.stringValue != query { field.stringValue = query }
+    }
+}
+
+/// Compact 5-star (half-star = 1–10) rating popover with automatic Trakt sync (+ mark watched)
+/// and one-click Letterboxd Diary & IMDb browser handoff.
+private struct RatingPopover: View {
+    @ObservedObject var library: Library
+    let film: Film
+    let match: Match?
+    @Binding var isPresented: Bool
+
+    @Environment(\.openURL) private var openURL
+    @AppStorage("rateOpenLetterboxd") private var autoOpenLetterboxd = false
+    @AppStorage("rateOpenIMDb") private var autoOpenIMDb = false
+    @State private var hovered: Int?
+
+    private var displayScore: Int { hovered ?? library.rating }
+    private var isMovie: Bool { film.episode == nil }
+
+    private func starFill(for index: Int, score: Int) -> CGFloat {
+        let full = index * 2
+        if score >= full { return 1.0 }
+        if score == full - 1 { return 0.5 }
+        return 0.0
+    }
+
+    private func openLetterboxdPage(_ match: Match) {
+        if let url = URL(string: "https://letterboxd.com/tmdb/\(match.id)/") {
+            openURL(url)
+        }
+    }
+
+    private func openIMDbPage(_ match: Match) {
+        if let cachedID = RatingLookup.cached(id: match.id, movie: isMovie)?.scores.imdbID,
+           let url = URL(string: "https://www.imdb.com/title/\(cachedID)/") {
+            openURL(url)
+            return
+        }
+        let movie = isMovie
+        let id = match.id
+        let fallbackTitle = (match.title ?? match.name ?? film.title)
+            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        Task {
+            let scores = await RatingLookup.ratings(id: id, movie: movie)
+            if let imdbID = scores.imdbID, let url = URL(string: "https://www.imdb.com/title/\(imdbID)/") {
+                openURL(url)
+            } else if let url = URL(string: "https://www.imdb.com/find/?q=\(fallbackTitle)") {
+                openURL(url)
+            }
+        }
+    }
+
+    private func commit(_ value: Int) {
+        library.rate(film, value)
+        if let match {
+            if autoOpenLetterboxd && isMovie { openLetterboxdPage(match) }
+            if autoOpenIMDb { openIMDbPage(match) }
+        }
+        isPresented = false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                if displayScore > 0 {
+                    Text("\(displayScore)/10")
+                        .font(.headline.monospacedDigit())
+                    Text(String(format: "%.1f ★", Double(displayScore) / 2.0))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Rate").font(.headline)
+                }
+                Spacer()
+                if library.rating > 0 {
+                    Button("Clear") {
+                        library.rate(film, 0)
+                        isPresented = false
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 4) {
+                ForEach(1...5, id: \.self) { index in
+                    let half = index * 2 - 1
+                    let full = index * 2
+                    let fill = starFill(for: index, score: displayScore)
+                    let highlighted = hovered == half || hovered == full
+                    ZStack {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 25))
+                            .foregroundStyle(.white.opacity(0.14))
+                        if fill > 0 {
+                            GeometryReader { geo in
+                                LiquidFill(leadingGlow: fill < 1.0)
+                                    .frame(width: geo.size.width * fill, height: geo.size.height)
+                            }
+                            .mask(
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 25))
+                            )
+                            .shadow(color: amber.opacity(highlighted ? 0.72 : 0.48), radius: highlighted ? 6 : 3)
+                        }
+                        Image(systemName: "star")
+                            .font(.system(size: 25, weight: .light))
+                            .foregroundStyle(.white.opacity(fill > 0 ? 0.36 : 0.22))
+                        HStack(spacing: 0) {
+                            Button { commit(half) } label: { Color.clear.contentShape(Rectangle()) }
+                                .buttonStyle(.plain)
+                                .onHover { if $0 { hovered = half } else if hovered == half { hovered = nil } }
+                                .accessibilityLabel("\(half) out of 10")
+                            Button { commit(full) } label: { Color.clear.contentShape(Rectangle()) }
+                                .buttonStyle(.plain)
+                                .onHover { if $0 { hovered = full } else if hovered == full { hovered = nil } }
+                                .accessibilityLabel("\(full) out of 10")
+                        }
+                    }
+                    .frame(width: 34, height: 32)
+                    .scaleEffect(highlighted ? 1.14 : 1.0)
+                    .animation(.spring(response: 0.20, dampingFraction: 0.75), value: displayScore)
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: library.trakt.connected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(library.trakt.connected ? amber : .secondary)
+                    Text("Trakt")
+                    Spacer()
+                    if library.trakt.connected {
+                        Text(library.isWatched(film) ? "Auto" : "Auto · +Watched")
+                            .font(.caption)
+                            .foregroundStyle(amber)
+                    } else {
+                        Text("Not connected")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let match {
+                    if isMovie {
+                        HStack(spacing: 6) {
+                            Toggle("Letterboxd Diary", isOn: $autoOpenLetterboxd)
+                                .toggleStyle(.checkbox)
+                            Spacer()
+                            Button { openLetterboxdPage(match) } label: {
+                                Image(systemName: "arrow.up.right.square")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open on Letterboxd to log in diary")
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Toggle("IMDb", isOn: $autoOpenIMDb)
+                            .toggleStyle(.checkbox)
+                        Spacer()
+                        Button { openIMDbPage(match) } label: {
+                            Image(systemName: "arrow.up.right.square")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open on IMDb to rate")
+                    }
+                }
+            }
+            .font(.subheadline)
+        }
+        .padding(14)
+        .frame(width: 236)
+        .tint(.orange)
+    }
+}
+
+/// Glass capsule Resume button partially filled with a subtle, thumb-free liquid amber gauge.
+private struct ResumeProgressButton: View {
+    let progress: Double
+    let action: () -> Void
+    @State private var hovering = false
+
+    private var fraction: CGFloat {
+        CGFloat(min(0.96, max(0.08, progress / 100.0)))
+    }
+
+    var body: some View {
+        let pill = Capsule()
+        Button(action: action) {
+            Label("Resume", systemImage: "play.fill")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+                .padding(.horizontal, 18)
+                .frame(minWidth: 118, minHeight: 36)
+                .background {
+                    GeometryReader { geo in
+                        let fillWidth = max(14, geo.size.width * fraction)
+                        ZStack(alignment: .leading) {
+                            // Translucent tinted glass base for the unwatched portion
+                            amber.opacity(hovering ? 0.22 : 0.14)
+
+                            // Partial liquid-amber fill with soft glass sheen and luminous front meniscus
+                            LiquidFill()
+                                .frame(width: fillWidth)
+                                .shadow(color: amber.opacity(0.55), radius: 6, x: 2)
+                                .animation(.easeOut(duration: 0.32), value: fraction)
+                        }
+                    }
+                    .clipShape(pill)
+                    .glassEffect(.regular, in: pill)
+                    .overlay(
+                        pill.strokeBorder(
+                            LinearGradient(
+                                colors: [.white.opacity(hovering ? 0.45 : 0.30), .white.opacity(0.08)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
+                    )
+                }
+                .contentShape(pill)
+                .scaleEffect(hovering ? 1.02 : 1.0)
+                .animation(.easeOut(duration: 0.14), value: hovering)
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut(.return, modifiers: [])
+        .onHover { hovering = $0 }
+        .help("Resume (\(Int(progress.rounded()))% watched)")
+        .accessibilityValue("\(Int(progress.rounded())) percent watched")
     }
 }
 
@@ -367,12 +788,18 @@ struct Home: View {
                 }
             }
             HStack(spacing: 12) {
-                Button { library.play(film) } label: {
-                    Label(resume ? "Resume" : "Play", systemImage: "play.fill")
-                        .frame(minWidth: 92, minHeight: 24)
+                if resume {
+                    ResumeProgressButton(progress: position) {
+                        library.play(film)
+                    }
+                } else {
+                    Button { library.play(film) } label: {
+                        Label("Play", systemImage: "play.fill")
+                            .frame(minWidth: 92, minHeight: 24)
+                    }
+                    .buttonStyle(.glassProminent).buttonBorderShape(.capsule).tint(.orange)
+                    .keyboardShortcut(.return, modifiers: [])
                 }
-                .buttonStyle(.glassProminent).buttonBorderShape(.capsule).tint(.orange)
-                .keyboardShortcut(.return, modifiers: [])
                 if resume {
                     Button { library.play(film, restart: true) } label: { icon("arrow.counterclockwise") }
                         .help("Restart").accessibilityLabel("Restart")
@@ -382,14 +809,7 @@ struct Home: View {
                 }
                 .accessibilityLabel("Rate").help("Rate")
                 .popover(isPresented: $ratingOpen) {
-                    HStack(spacing: 4) {
-                        ForEach(1...10, id: \.self) { value in
-                            Button(String(value)) {
-                                library.rate(film, value)
-                                ratingOpen = false
-                            }.tint(library.rating == value ? Color.orange : Color.secondary)
-                        }
-                    }.padding()
+                    RatingPopover(library: library, film: film, match: match, isPresented: $ratingOpen)
                 }
                 Button {
                     let panel = NSOpenPanel()
@@ -414,6 +834,9 @@ struct Home: View {
         .frame(maxWidth: 800, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 40).padding(.bottom, 30)
+        .id(film.id)
+        .transition(.opacity.combined(with: .offset(y: 6)))
+        .animation(.easeOut(duration: 0.24), value: film.id)
         .task(id: film.id + String(generation)) {
             await library.metadata(film)
             if durations[film.id] == nil,
@@ -460,7 +883,7 @@ struct Home: View {
             .frame(width: rect.size.width, height: rect.size.height)
             .background {
                 if let film = library.selected, !visible.isEmpty {
-                    Art(film: film, remote: library.info[film.id]?.backdrop_path, wide: true)
+                    HeroBackdrop(film: film, remote: library.info[film.id]?.backdrop_path)
                         .overlay(LinearGradient(colors: [ink.opacity(0.84), .clear], startPoint: .leading, endPoint: .trailing))
                         .overlay(LinearGradient(stops: [
                             .init(color: ink.opacity(0.28), location: 0),
@@ -502,6 +925,9 @@ struct Preferences:View {
     @ObservedObject var library:Library
     @ObservedObject var trakt:Trakt
     @Environment(\.dismiss) var dismiss
+    @AppStorage("hdrBrightness") var hdrBrightness = "auto"
+    @AppStorage("matchRefreshRate") var matchRefreshRate = true
+    @AppStorage("blackoutOtherScreens") var blackoutOtherScreens = true
     @AppStorage("keepBlackBars") var keepBlackBars = false
     @AppStorage("disableAmbient") var disableAmbient = false
     @AppStorage("ambientBrightness") var ambientBrightness = 0.75
@@ -521,6 +947,7 @@ struct Preferences:View {
     @State var client = defaults.string(forKey:"client") ?? ""
     @Environment(\.webAuthenticationSession) private var authentication
     @State var error = ""
+
     func save() -> Bool {
         do {
             let cleanClient = client.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -544,40 +971,187 @@ struct Preferences:View {
             return true
         } catch { self.error = error.localizedDescription; return false }
     }
-    var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                Section("Projector & subtitles") {
-                    Toggle("Ambient widescreen edges", isOn: Binding(
-                        get: { !disableAmbient }, set: { disableAmbient = !$0 }
-                    ))
-                    HStack {
-                        Text("Ambient brightness")
-                        Slider(value: $ambientBrightness, in: 0.15...1.50)
-                        Text("\(Int((ambientBrightness * 100).rounded()))%").monospacedDigit().frame(width: 44, alignment: .trailing)
-                    }.disabled(disableAmbient)
-                    HStack {
-                        Text("Ambient spread")
-                        Slider(value: $ambientSpread, in: 0.25...1.60)
-                        Text("\(Int((ambientSpread * 100).rounded()))%").monospacedDigit().frame(width: 44, alignment: .trailing)
-                    }.disabled(disableAmbient)
-                    Toggle("Crop constant black bars after a full movie scan", isOn: Binding(
-                        get: { !keepBlackBars }, set: { keepBlackBars = !$0 }
-                    ))
-                    Toggle("Auto-sync subtitles to audio", isOn: Binding(
-                        get: { !disableAutoSyncSubs }, set: { disableAutoSyncSubs = !$0 }
-                    ))
-                    Toggle("Use system audio", isOn: $pcm)
-                    TextField("HDMI passthrough device", text: $hdmiName).disabled(pcm)
-                    TextField("Preferred audio languages", text: $audioLanguage)
-                    TextField("Preferred subtitle languages",text:$language)
-                    Toggle("Start with subtitles off",isOn:$hide)
-                    Stepper("Subtitle size  \(size)",value:$size,in:24...80)
-                    Stepper("Subtitle height  \(subHeight) pt above picture", value: $subHeight, in: -40...160, step: 4)
-                    Text("B  Ambient     S  Cycle subtitles     A  Cycle audio     V  Toggle subtitles     Z / X  Delay     Q  Library")
+
+    private var pictureTab: some View {
+        Form {
+            Section {
+                Picker("HDR brightness", selection: $hdrBrightness) {
+                    Text("Auto").tag("auto")
+                    Text("Dark Room").tag("dim")
+                    Text("Bright Room").tag("bright")
                 }
-                Section("Artwork and ratings") {
-                    Button("Restore saved accounts from the previous build…") {
+                .pickerStyle(.segmented)
+                Toggle("Match movie frame rate", isOn: $matchRefreshRate)
+                Toggle("Black out other screens in full screen", isOn: $blackoutOtherScreens)
+            } header: {
+                Text("Cinema")
+            } footer: {
+                Text("Color accuracy, cinema scaling, HDR tone mapping, and smooth 24 fps motion are tuned automatically for your projector or Mac display.")
+            }
+
+            Section("Widescreen & Ambient") {
+                Toggle("Remove constant black bars", isOn: Binding(
+                    get: { !keepBlackBars }, set: { keepBlackBars = !$0 }
+                ))
+                Toggle("Ambient glow", isOn: Binding(
+                    get: { !disableAmbient }, set: { disableAmbient = !$0 }
+                ))
+                if !disableAmbient {
+                    HStack(spacing: 12) {
+                        Text("Brightness")
+                        LiquidSlider(value: $ambientBrightness, range: 0.15...1.50)
+                        Text("\(Int((ambientBrightness * 100).rounded()))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                    HStack(spacing: 12) {
+                        Text("Spread")
+                        LiquidSlider(value: $ambientSpread, range: 0.25...1.60)
+                        Text("\(Int((ambientSpread * 100).rounded()))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var audioSubtitlesTab: some View {
+        Form {
+            Section {
+                Picker("Sound output", selection: $pcm) {
+                    Text("HDMI Receiver / Projector").tag(false)
+                    Text("Mac Speakers").tag(true)
+                }
+                .pickerStyle(.segmented)
+                if !pcm {
+                    TextField("HDMI device name", text: $hdmiName)
+                }
+                TextField("Preferred language", text: $audioLanguage)
+            } header: {
+                Text("Audio")
+            } footer: {
+                Text(pcm
+                    ? "Plays full-range cinema sound through your Mac or headphones."
+                    : "Sends lossless Dolby Atmos and surround sound directly to your sound system.")
+            }
+
+            Section {
+                TextField("Preferred language", text: $language)
+                HStack(spacing: 12) {
+                    Text("Size")
+                    LiquidSlider(
+                        value: Binding(
+                            get: { Double(size) },
+                            set: { size = Int($0.rounded()) }
+                        ),
+                        range: 22...64,
+                        step: 1
+                    )
+                    Text("\(size) pt")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 46, alignment: .trailing)
+                }
+                HStack(spacing: 12) {
+                    Text("Height above picture")
+                    LiquidSlider(
+                        value: Binding(
+                            get: { Double(subHeight) },
+                            set: { subHeight = Int($0.rounded()) }
+                        ),
+                        range: 0...140,
+                        step: 2
+                    )
+                    Text("\(subHeight) pt")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 46, alignment: .trailing)
+                }
+                Toggle("Auto-sync to dialogue", isOn: Binding(
+                    get: { !disableAutoSyncSubs }, set: { disableAutoSyncSubs = !$0 }
+                ))
+                Toggle("Start with subtitles off", isOn: $hide)
+            } header: {
+                Text("Subtitles")
+            } footer: {
+                Text("Height sits above the bottom edge of the visible movie frame and can also be adjusted live while watching.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var accountsTab: some View {
+        Form {
+            Section {
+                SecureField("TMDB read token", text: $token)
+                    .onSubmit { _ = save() }
+                HStack {
+                    SecureField("OMDb API key", text: $omdb)
+                        .onSubmit { _ = save() }
+                    Button("Test") {
+                        let key = omdb.trimmingCharacters(in: .whitespacesAndNewlines)
+                        omdbTesting = true
+                        omdbStatus = "Testing…"
+                        Task {
+                            omdbStatus = await RatingLookup.testOMDb(key: key)
+                            omdbTesting = false
+                        }
+                    }
+                    .disabled(omdbTesting || omdb.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if !omdbStatus.isEmpty {
+                    HStack(spacing: 6) {
+                        if omdbTesting { DefuseLoader(size: 16) }
+                        Text(omdbStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                HStack(spacing: 16) {
+                    Link("Get TMDB token", destination: URL(string: "https://www.themoviedb.org/settings/api")!)
+                    Link("Get free OMDb key", destination: URL(string: "https://www.omdbapi.com/apikey.aspx")!)
+                }
+                .font(.caption)
+            } header: {
+                Text("Artwork & Ratings")
+            } footer: {
+                Text("TMDB provides posters, title logos, and metadata. OMDb adds Rotten Tomatoes and Metacritic scores.")
+            }
+
+            Section {
+                TextField("Client ID", text: $client)
+                    .disabled(trakt.connecting)
+                HStack {
+                    if trakt.connected {
+                        Button("Disconnect Trakt") {
+                            do { try Vault.save("oauth", ""); trakt.connected = false; trakt.status = "" }
+                            catch { self.error = error.localizedDescription }
+                        }
+                    } else {
+                        Button("Connect Trakt") {
+                            client = client.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if save() { Task { await trakt.connect(authentication) } }
+                        }
+                        .disabled(trakt.connecting || client.isEmpty)
+                    }
+                    Spacer()
+                    Link("Register app", destination: URL(string: "https://trakt.tv/oauth/applications")!)
+                        .font(.caption)
+                }
+                if !trakt.status.isEmpty {
+                    Text(trakt.status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            } header: {
+                Text("Trakt")
+            } footer: {
+                Text("Redirect URI: " + Trakt.redirectURI).textSelection(.enabled)
+            }
+
+            Section {
+                HStack {
+                    Button("Restore from previous build…") {
                         do {
                             try Vault.restore()
                             token = Vault.read("tmdb")
@@ -589,62 +1163,66 @@ struct Preferences:View {
                             error = token.isEmpty && omdb.isEmpty && !trakt.connected ? "No accounts restored." : ""
                         } catch { self.error = error.localizedDescription }
                     }
-                    Link("Get an API read access token",destination:URL(string:"https://www.themoviedb.org/settings/api")!)
-                    SecureField("Read token",text:$token)
-                    Link("Get a free OMDb key for Rotten Tomatoes and Metacritic", destination:URL(string:"https://www.omdbapi.com/apikey.aspx")!)
-                    HStack {
-                        SecureField("OMDb API key", text: $omdb)
-                        Button("Test") {
-                            let key = omdb.trimmingCharacters(in: .whitespacesAndNewlines)
-                            omdbTesting = true
-                            omdbStatus = "Testing…"
-                            Task {
-                                omdbStatus = await RatingLookup.testOMDb(key: key)
-                                omdbTesting = false
-                            }
-                        }.disabled(omdbTesting || omdb.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    if !omdbStatus.isEmpty {
-                        HStack(spacing: 6) {
-                            if omdbTesting { DefuseLoader(size: 16) }
-                            Text(omdbStatus).font(.caption).foregroundStyle(.secondary)
-                        }
-                    } else if omdb.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("Rotten Tomatoes and Metacritic require an activated OMDb API key (free at omdbapi.com).").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Text("This product uses the TMDB API but is not endorsed or certified by TMDB.")
+                    Spacer()
+                    Button("Save Keys") { _ = save() }
+                        .buttonStyle(.borderedProminent)
                 }
-                Section("Trakt") {
-                    Link("Register a Trakt app",destination:URL(string:"https://trakt.tv/oauth/applications")!)
-                    Text("Development · Redirect URI  " + Trakt.redirectURI).textSelection(.enabled)
-                    TextField("Client ID",text:$client)
-                        .disabled(trakt.connecting)
-                    if trakt.connected {
-                        Button("Disconnect Trakt") {
-                            do { try Vault.save("oauth",""); trakt.connected = false; trakt.status = "" }
-                            catch { self.error = error.localizedDescription }
-                        }
-                    } else {
-                        Button("Connect Trakt") {
-                            client = client.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if save() { Task { await trakt.connect(authentication) } }
-                        }.disabled(trakt.connecting || client.isEmpty)
-                    }
-                    Text(trakt.status).textSelection(.enabled)
+                if !error.isEmpty {
+                    Text(error).font(.caption).foregroundStyle(.red)
                 }
-                Section("Library") {
-                    ForEach(library.roots,id:\.self) { root in
-                        HStack { Text(root).lineLimit(1); Spacer(); Button("Remove") { library.remove(root) } }
-                    }
-                    HStack {
-                        Button("Add files or folders…", action: library.browse)
-                        Button("Rescan folders") { library.scan() }
-                    }
-                }
-            }.formStyle(.grouped)
-            HStack { Text(error); Spacer(); Button("Done") { if save() { dismiss() } }.keyboardShortcut(.defaultAction) }.padding()
+            }
         }
-        .frame(width: 620, height: 700)
+        .formStyle(.grouped)
+    }
+
+    private var libraryTab: some View {
+        Form {
+            Section("Watched Folders") {
+                if library.roots.isEmpty {
+                    Text("No folders added yet.").foregroundStyle(.secondary)
+                } else {
+                    ForEach(library.roots, id: \.self) { root in
+                        HStack {
+                            Image(systemName: "folder.fill").foregroundStyle(.orange)
+                            Text(root).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Button(role: .destructive) { library.remove(root) } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Remove folder")
+                        }
+                    }
+                }
+                HStack {
+                    Button("Add Folder…", action: library.browse)
+                    Button("Rescan Now") { library.scan() }
+                }
+            }
+
+            Section("Playback Shortcuts") {
+                LabeledContent("Play / Pause", value: "Space")
+                LabeledContent("Seek ±10 s", value: "← / →")
+                LabeledContent("Full Screen", value: "F")
+                LabeledContent("Ambient Glow", value: "B")
+                LabeledContent("Cycle Audio / Subtitles", value: "A / S")
+                LabeledContent("Toggle Subtitles", value: "V")
+                LabeledContent("Subtitle Delay ±0.1 s", value: "Z / X")
+                LabeledContent("Close Player", value: "Esc / Q")
+            }
+            .font(.subheadline)
+        }
+        .formStyle(.grouped)
+    }
+
+    var body: some View {
+        TabView {
+            Tab("Picture", systemImage: "sparkles.tv") { pictureTab }
+            Tab("Audio & Subs", systemImage: "waveform") { audioSubtitlesTab }
+            Tab("Accounts", systemImage: "person.crop.circle") { accountsTab }
+            Tab("Library", systemImage: "folder") { libraryTab }
+        }
+        .frame(width: 520, height: 470)
         .tint(.orange)
         .onAppear {
             token = Vault.read("tmdb")
