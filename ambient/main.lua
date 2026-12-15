@@ -1,7 +1,7 @@
 -- Defuse ambient widescreen glow controller for mpv.
--- Dynamically computes letterbox/pillarbox padding from the active video and
--- window aspect ratios, compiles ambient.glsl with live brightness/spread
--- settings, and updates automatically when the window resizes or bars crop.
+-- Computes letterbox/pillarbox padding from the cropped video and window aspect
+-- ratios, generates ambient.glsl with live brightness/spread values, and keeps
+-- keepaspect safely enabled if the shader cannot load.
 
 local mp = require("mp")
 local options = require("mp.options")
@@ -18,8 +18,7 @@ local script_dir = mp.get_script_directory() or ""
 local template_path = script_dir .. "/ambient.glsl"
 local template_source = nil
 
--- Alternate between two temp shader paths so mpv immediately reloads GLSL
--- changes without a blank frame when brightness, spread, or padding updates.
+-- Alternate between two temp shader paths so mpv reloads GLSL updates cleanly.
 local tmp_dir = os.getenv("TMPDIR") or "/tmp"
 if tmp_dir:sub(-1) == "/" then
 tmp_dir = tmp_dir:sub(1, -2)
@@ -57,14 +56,14 @@ end
 local function video_aspect()
 local vp = mp.get_property_native("video-out-params")
 if not vp then return nil end
-local aspect = tonumber(vp.aspect)
-if aspect and aspect > 0.2 then
-return aspect
-end
 local dw = tonumber(vp.dw)
 local dh = tonumber(vp.dh)
 if dw and dh and dw > 0 and dh > 0 then
 return dw / dh
+end
+local aspect = tonumber(vp.aspect)
+if aspect and aspect > 0.2 then
+return aspect
 end
 local w = tonumber(vp.w)
 local h = tonumber(vp.h)
@@ -91,7 +90,7 @@ end
 
 local function disable_shader()
 if active_shader then
-mp.commandv("change-list", "glsl-shaders", "remove", active_shader)
+mp.set_property_native("glsl-shaders", {})
 active_shader = nil
 end
 last_key = nil
@@ -113,7 +112,7 @@ if not va or not wa or va <= 0 or wa <= 0 then
 end
 
 -- Calculate normalized edge padding needed to preserve the video's true
--- aspect ratio while keepaspect=no fills the shader input texture.
+-- aspect ratio while keepaspect=no fills the shader output texture.
 local pad_x = 0.0
 local pad_y = 0.0
 if va > wa * 1.005 then
@@ -136,10 +135,15 @@ end
 
 local src = load_template()
 if not src then
+    disable_shader()
     return
 end
 
 local compiled = src
+    :gsub("(#define%s+PAD_X%s+)[^\n]+", "%1" .. string.format("%.6f", pad_x))
+    :gsub("(#define%s+PAD_Y%s+)[^\n]+", "%1" .. string.format("%.6f", pad_y))
+    :gsub("(#define%s+BRIGHTNESS%s+)[^\n]+", "%1" .. string.format("%.4f", brightness))
+    :gsub("(#define%s+SPREAD%s+)[^\n]+", "%1" .. string.format("%.4f", spread))
     :gsub("__PAD_X__", string.format("%.6f", pad_x))
     :gsub("__PAD_Y__", string.format("%.6f", pad_y))
     :gsub("__BRIGHTNESS__", string.format("%.4f", brightness))
@@ -150,21 +154,26 @@ local next_shader = shader_slots[slot_index]
 local out = io.open(next_shader, "w")
 if not out then
     mp.msg.error("ambient: failed to write generated shader to " .. next_shader)
+    disable_shader()
     return
 end
 out:write(compiled)
 out:close()
 
--- Stretch output texture to fill the viewport so ambient.glsl can sample
--- active movie pixels across [0, 1] and remap the picture to [pad, 1-pad].
-mp.set_property("keepaspect", "no")
-mp.commandv("change-list", "glsl-shaders", "add", next_shader)
-if active_shader and active_shader ~= next_shader then
-    mp.commandv("change-list", "glsl-shaders", "remove", active_shader)
+-- Apply the GLSL shader atomically before disabling keepaspect so video can
+-- never end up stretched if shader assignment fails.
+local ok, err = mp.set_property_native("glsl-shaders", { next_shader })
+if not ok then
+    mp.msg.error("ambient: failed to set glsl-shaders: " .. tostring(err))
+    disable_shader()
+    return
 end
 
+mp.set_property("keepaspect", "no")
 active_shader = next_shader
 last_key = key
+mp.msg.info(string.format("ambient: va=%.3f wa=%.3f pad=(%.4f,%.4f) b=%.2f s=%.2f",
+    va, wa, pad_x, pad_y, brightness, spread))
 
 
 end

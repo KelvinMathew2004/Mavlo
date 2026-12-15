@@ -1,15 +1,34 @@
 import Foundation
 
-/// Detects constant hardcoded top/bottom black bars.
-/// Runs a fast multi-point keyframe probe first for immediate cropping, then verifies every
-/// keyframe in the entire movie so titles that open up (e.g. IMAX / Deadpool) stay uncropped.
+/// Detects and caches constant hardcoded top/bottom black bars.
+/// Supports background pre-calculation right after library scan so playback starts cropped
+/// on frame 1, plus fast on-demand preparation when a brand-new movie is played immediately.
 actor Letterbox {
     static let shared = Letterbox()
 
-    private struct Result: Codable {
+    struct CachedCrop: Codable, Sendable {
         let size: Int
         let modified: Date
+        let height: Int
         let inset: Int
+    }
+
+    struct VideoInfo: Sendable {
+        let stream: Int?
+        let height: Int
+        let duration: Double
+    }
+
+    struct QuickResult: Sendable {
+        let inset: Int
+        let height: Int
+        let verified: Bool
+    }
+
+    private var activeProbes = Set<String>()
+
+    static func cacheFile(for film: Film) -> URL {
+        cache.appendingPathComponent("bars6-\(film.key).json")
     }
 
     private func fileSignature(_ url: URL) -> (size: Int, modified: Date)? {
@@ -21,20 +40,91 @@ actor Letterbox {
         return (size, modified)
     }
 
-    private func saveCache(_ inset: Int, for url: URL, expected: (size: Int, modified: Date), cacheFile: URL) {
+    private func saveCache(_ inset: Int, height: Int, for url: URL, expected: (size: Int, modified: Date), cacheFile: URL) {
         guard let after = fileSignature(URL(fileURLWithPath: url.path)),
               after.size == expected.size, after.modified == expected.modified else { return }
-        let result = Result(size: expected.size, modified: expected.modified, inset: inset)
+        let result = CachedCrop(size: expected.size, modified: expected.modified, height: height, inset: inset)
         try? JSONEncoder().encode(result).write(to: cacheFile, options: .atomic)
     }
 
-    func cachedInset(for url: URL, stream: Int?, height: Int, cacheFile: URL) -> Int? {
-        guard height >= 120, height.isMultiple(of: 2),
-              let sig = fileSignature(url),
-              let data = try? Data(contentsOf: cacheFile),
-              let cached = try? JSONDecoder().decode(Result.self, from: data),
-              cached.size == sig.size, cached.modified == sig.modified else { return nil }
-        return cached.inset
+    /// Synchronous-friendly cache lookup used before mpv starts so bars are cropped on frame 1.
+    func cached(for film: Film) -> CachedCrop? {
+        let file = Self.cacheFile(for: film)
+        guard let sig = fileSignature(film.url),
+              let data = try? Data(contentsOf: file),
+              let stored = try? JSONDecoder().decode(CachedCrop.self, from: data),
+              stored.size == sig.size, stored.modified == sig.modified,
+              stored.height >= 120 else { return nil }
+        return stored
+    }
+
+    /// Probes video stream index, height, and duration via ffprobe so scanning works before playback.
+    func probeVideoInfo(_ url: URL) -> VideoInfo? {
+        struct Probe: Decodable {
+            struct Stream: Decodable { let index: Int?; let height: Int? }
+            struct Format: Decodable { let duration: String? }
+            let streams: [Stream]?
+            let format: Format?
+        }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
+        task.qualityOfService = .utility
+        task.arguments = ["-v", "error", "-select_streams", "v:0",
+                          "-show_entries", "stream=index,height:format=duration",
+                          "-of", "json", url.path]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0,
+              let decoded = try? JSONDecoder().decode(Probe.self, from: data),
+              let stream = decoded.streams?.first,
+              let height = stream.height, height >= 120, height.isMultiple(of: 2),
+              let durText = decoded.format?.duration,
+              let duration = Double(durText), duration.isFinite, duration > 0 else { return nil }
+        return VideoInfo(stream: stream.index, height: height, duration: duration)
+    }
+
+    /// Background full-movie pre-calculation invoked after library scans.
+    func precompute(for film: Film) async {
+        if cached(for: film) != nil { return }
+        guard !activeProbes.contains(film.key) else { return }
+        activeProbes.insert(film.key)
+        defer { activeProbes.remove(film.key) }
+
+        guard !Task.isCancelled,
+              let sig = fileSignature(film.url),
+              let info = probeVideoInfo(film.url) else { return }
+
+        if defaults.double(forKey: "duration." + film.key) <= 0 {
+            defaults.set(info.duration, forKey: "duration." + film.key)
+        }
+
+        let file = Self.cacheFile(for: film)
+        // Quick probe rejects unletterboxed movies in ~1 s without scanning the entire file.
+        if let quick = quickInset(for: film.url, stream: info.stream, height: info.height,
+                                  duration: info.duration, cacheFile: file), quick == 0 {
+            return
+        }
+        guard !Task.isCancelled else { return }
+        if let verified = scan(film.url, stream: info.stream, height: info.height, duration: info.duration) {
+            saveCache(verified, height: info.height, for: film.url, expected: sig, cacheFile: file)
+        }
+    }
+
+    /// Fast on-demand preparation when a brand-new movie is played before background scan finishes.
+    func quickPrepare(for film: Film) async -> QuickResult? {
+        if let stored = cached(for: film) {
+            return QuickResult(inset: stored.inset, height: stored.height, verified: true)
+        }
+        guard !Task.isCancelled,
+              let info = probeVideoInfo(film.url) else { return nil }
+        let file = Self.cacheFile(for: film)
+        guard let quick = quickInset(for: film.url, stream: info.stream, height: info.height,
+                                     duration: info.duration, cacheFile: file) else { return nil }
+        return QuickResult(inset: quick, height: info.height, verified: quick == 0)
     }
 
     /// Fast ~1 s seek probe across 18 timestamps spanning the full movie.
@@ -54,7 +144,7 @@ actor Letterbox {
             let timestamp = duration * fraction
             guard let edges = probeFrame(url, stream: stream, height: height, at: timestamp) else { continue }
             if min(edges.top, edges.bottom) < minimum {
-                saveCache(0, for: url, expected: sig, cacheFile: cacheFile)
+                saveCache(0, height: height, for: url, expected: sig, cacheFile: cacheFile)
                 return 0
             }
             topValues.append(edges.top)
@@ -71,14 +161,14 @@ actor Letterbox {
     }
 
     /// Full-movie keyframe verification. Caches the verified result for instant reuse on future plays.
-    func verifyInset(for url: URL, stream: Int?, height: Int, duration: Double, cacheFile: URL) -> Int {
-        if let cached = cachedInset(for: url, stream: stream, height: height, cacheFile: cacheFile) {
-            return cached
+    func verifyInset(for film: Film, stream: Int?, height: Int, duration: Double) -> Int {
+        if let stored = cached(for: film), stored.height == height {
+            return stored.inset
         }
         guard height >= 120, height.isMultiple(of: 2), duration > 0,
-              let sig = fileSignature(url),
-              let inset = scan(url, stream: stream, height: height, duration: duration) else { return 0 }
-        saveCache(inset, for: url, expected: sig, cacheFile: cacheFile)
+              let sig = fileSignature(film.url),
+              let inset = scan(film.url, stream: stream, height: height, duration: duration) else { return 0 }
+        saveCache(inset, height: height, for: film.url, expected: sig, cacheFile: Self.cacheFile(for: film))
         return inset
     }
 
@@ -122,7 +212,7 @@ actor Letterbox {
     private func scan(_ url: URL, stream: Int?, height: Int, duration: Double) -> Int? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
-        task.qualityOfService = .utility
+        task.qualityOfService = .background
         let map = stream.map { "0:\($0)" } ?? "0:v:0"
         let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=28:round=2:skip=0:reset=1,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-:direct=1"
         task.arguments = ["-nostdin", "-v", "error", "-an", "-sn", "-dn", "-threads", "4", "-noautorotate",

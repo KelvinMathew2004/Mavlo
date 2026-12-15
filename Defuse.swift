@@ -5,6 +5,132 @@ import UniformTypeIdentifiers
 let amber = Color.orange
 let ink = Color(red:0.045,green:0.054,blue:0.075)
 
+/// Rounded hollow play-triangle matching Defuse's tube logo geometry.
+struct PlayTriangleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let inset = min(rect.width, rect.height) * 0.14
+        let r = rect.insetBy(dx: inset, dy: inset)
+        // Optically center the right-pointing triangle
+        let p1 = CGPoint(x: r.minX + r.width * 0.08, y: r.minY)
+        let p2 = CGPoint(x: r.maxX, y: r.midY)
+        let p3 = CGPoint(x: r.minX + r.width * 0.08, y: r.maxY)
+        let start = CGPoint(x: p1.x, y: r.midY)
+        let radius = min(r.width, r.height) * 0.20
+
+        var path = Path()
+        path.move(to: start)
+        path.addArc(tangent1End: p1, tangent2End: p2, radius: radius)
+        path.addArc(tangent1End: p2, tangent2End: p3, radius: radius)
+        path.addArc(tangent1End: p3, tangent2End: p1, radius: radius)
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Fluid glowing amber liquid flowing inside a translucent glass play-triangle tube.
+struct DefuseLoader: View {
+    var size: CGFloat = 56
+
+    @ViewBuilder
+    private func fluidSegment(from start: CGFloat, length: CGFloat, lineWidth: CGFloat, gradient: AngularGradient) -> some View {
+        let s = start.truncatingRemainder(dividingBy: 1.0)
+        let normStart = s < 0 ? s + 1.0 : s
+        let end = normStart + length
+        let style = StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
+
+        if end <= 1.0 {
+            PlayTriangleShape()
+                .trim(from: normStart, to: end)
+                .stroke(gradient, style: style)
+        } else {
+            ZStack {
+                PlayTriangleShape()
+                    .trim(from: normStart, to: 1.0)
+                    .stroke(gradient, style: style)
+                PlayTriangleShape()
+                    .trim(from: 0.0, to: end - 1.0)
+                    .stroke(gradient, style: style)
+            }
+        }
+    }
+
+    var body: some View {
+        let tubeWidth = max(2.6, size * 0.15)
+        let fluidWidth = tubeWidth * 0.72
+        let highlightWidth = max(0.8, tubeWidth * 0.22)
+
+        TimelineView(.animation) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            let head = CGFloat((t * 0.52).truncatingRemainder(dividingBy: 1.0))
+            // Subtle breathing length so the liquid feels fluid rather than mechanical
+            let wave = CGFloat(0.06 * sin(t * 2.8))
+            let primaryLen: CGFloat = 0.44 + wave
+            let trailLen: CGFloat = 0.20 - wave * 0.5
+            let trailStart = head - 0.16
+
+            let fluidGradient = AngularGradient(
+                gradient: Gradient(colors: [
+                    Color(red: 1.0, green: 0.30, blue: 0.02),
+                    Color(red: 1.0, green: 0.56, blue: 0.05),
+                    Color(red: 1.0, green: 0.80, blue: 0.28),
+                    Color(red: 1.0, green: 0.45, blue: 0.03),
+                    Color(red: 1.0, green: 0.30, blue: 0.02)
+                ]),
+                center: .center,
+                angle: .degrees(Double(head) * 360.0)
+            )
+
+            ZStack {
+                // Soft translucent glass tube wall
+                PlayTriangleShape()
+                    .stroke(
+                        LinearGradient(
+                            colors: [.white.opacity(0.24), .white.opacity(0.07), .white.opacity(0.18)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        style: StrokeStyle(lineWidth: tubeWidth, lineCap: .round, lineJoin: .round)
+                    )
+                    .shadow(color: .black.opacity(0.45), radius: size * 0.08, y: size * 0.03)
+
+                // Subtle dark interior bore so liquid reads inside the tube
+                PlayTriangleShape()
+                    .stroke(Color.black.opacity(0.32),
+                            style: StrokeStyle(lineWidth: fluidWidth * 1.06, lineCap: .round, lineJoin: .round))
+
+                // Trailing ambient fluid glow inside the tube
+                fluidSegment(from: trailStart, length: trailLen, lineWidth: fluidWidth * 0.9, gradient: fluidGradient)
+                    .opacity(0.42)
+                    .blur(radius: max(0.8, size * 0.035))
+
+                // Main luminous fluid body
+                fluidSegment(from: head, length: primaryLen, lineWidth: fluidWidth, gradient: fluidGradient)
+                    .shadow(color: Color.orange.opacity(0.75), radius: max(2, size * 0.12))
+
+                // Hot fluid leading meniscus highlight
+                fluidSegment(from: head + primaryLen - 0.09, length: 0.085, lineWidth: fluidWidth * 0.55,
+                             gradient: AngularGradient(colors: [.white.opacity(0.85), Color(red: 1.0, green: 0.85, blue: 0.4)], center: .center))
+                    .blur(radius: max(0.4, size * 0.015))
+
+                // Outer glass rim & top-left specular refraction over the liquid
+                PlayTriangleShape()
+                    .stroke(
+                        LinearGradient(
+                            colors: [.white.opacity(0.55), .clear, .white.opacity(0.20)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        style: StrokeStyle(lineWidth: highlightWidth, lineCap: .round, lineJoin: .round)
+                    )
+                    .offset(x: -tubeWidth * 0.14, y: -tubeWidth * 0.16)
+                    .blendMode(.screen)
+            }
+            .frame(width: size, height: size)
+        }
+        .accessibilityLabel("Loading")
+    }
+}
+
 private enum ArtworkRequests {
     static let session: URLSession = {
         let config = URLSessionConfiguration.default
@@ -195,6 +321,9 @@ struct Home: View {
 
     private func heroMeta(for film: Film, match: Match?) -> String {
         var parts = [String]()
+        if let genres = match?.genreNames, !genres.isEmpty {
+            parts.append(genres.joined(separator: ", "))
+        }
         let rawDate = match?.release_date ?? match?.first_air_date ?? ""
         let prefix = String(rawDate.prefix(4))
         if prefix.count == 4, Int(prefix) != nil {
@@ -386,6 +515,7 @@ struct Preferences:View {
     @State var token = ""
     @State var omdb = ""
     @State var omdbStatus = ""
+    @State var omdbTesting = false
     @State var client = defaults.string(forKey:"client") ?? ""
     @Environment(\.webAuthenticationSession) private var authentication
     @State var error = ""
@@ -464,12 +594,19 @@ struct Preferences:View {
                         SecureField("OMDb API key", text: $omdb)
                         Button("Test") {
                             let key = omdb.trimmingCharacters(in: .whitespacesAndNewlines)
+                            omdbTesting = true
                             omdbStatus = "Testing…"
-                            Task { omdbStatus = await RatingLookup.testOMDb(key: key) }
-                        }.disabled(omdb.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Task {
+                                omdbStatus = await RatingLookup.testOMDb(key: key)
+                                omdbTesting = false
+                            }
+                        }.disabled(omdbTesting || omdb.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                     if !omdbStatus.isEmpty {
-                        Text(omdbStatus).font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            if omdbTesting { DefuseLoader(size: 16) }
+                            Text(omdbStatus).font(.caption).foregroundStyle(.secondary)
+                        }
                     } else if omdb.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text("Rotten Tomatoes and Metacritic require an activated OMDb API key (free at omdbapi.com).").font(.caption).foregroundStyle(.secondary)
                     }
@@ -530,7 +667,10 @@ struct Preferences:View {
             }
             .frame(minWidth: 950, minHeight: 680)
             .tint(.orange)
-            .onAppear { if library.films.isEmpty { library.scan() } }
+            .onAppear { library.scan() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                library.rescanIfNeeded()
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width:1350,height:850)

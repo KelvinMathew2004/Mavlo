@@ -248,9 +248,13 @@ final class Playback: ObservableObject {
     private var started = false
     private var scanStarted = false
     private var appliedInset = 0
+    private var preVerifiedCrop = false
     private var letterboxTask: Task<Void, Never>?
     private var rememberNextAudio = false
     @Published var cropped = false
+    @Published var preparing = true
+    @Published var prepareMessage = ""
+    @Published var ready = false
     private var finished = false
     private var savedAt = Date.distantPast
     private var syncedTrack: String?
@@ -318,6 +322,28 @@ final class Playback: ObservableObject {
     }
 
     func run() async {
+        // Check pre-calculated black-bar cache first so cropping applies on frame 1.
+        // If this film was just added and played immediately, run the fast ~1 s probe first.
+        var initialCrop: (inset: Int, height: Int)?
+        if !defaults.bool(forKey: "keepBlackBars") {
+            if let cached = await Letterbox.shared.cached(for: film) {
+                preVerifiedCrop = true
+                if cached.inset > 0, cached.inset <= cached.height / 4 {
+                    initialCrop = (cached.inset, cached.height)
+                }
+            } else {
+                prepareMessage = "Analyzing aspect ratio…"
+                if let quick = await Letterbox.shared.quickPrepare(for: film) {
+                    preVerifiedCrop = quick.verified
+                    if quick.inset > 0, quick.inset <= quick.height / 4 {
+                        initialCrop = (quick.inset, quick.height)
+                    }
+                }
+                prepareMessage = ""
+            }
+        }
+        guard !Task.isCancelled, !finished else { return }
+
         // Keep mpv's OpenGL text subtitle renderer hidden (sub-visibility=no) for text tracks and
         // draw sub-text natively in SwiftUI to avoid Apple Silicon OpenGL glyph-atlas corruption.
         let ambientBrightness = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
@@ -342,12 +368,18 @@ final class Playback: ObservableObject {
             "script-opts":String(format: "ambient-enabled=%@,ambient-brightness=%.3f,ambient-spread=%.3f",
                                  ambientEnabled ? "yes" : "no", ambientBrightness, ambientSpread)
         ]
+        if let initialCrop {
+            options["vf"] = "@letterbox:lavfi=[crop=iw:\(initialCrop.height - 2 * initialCrop.inset):0:\(initialCrop.inset)]"
+            appliedInset = initialCrop.inset
+            cropped = true
+        }
         if let savedAudio = defaults.string(forKey: "audio." + film.key), !savedAudio.isEmpty {
             options["aid"] = savedAudio
         }
         if offset > 0 && offset < 95 { options["start"] = "\(offset)%" }
         if subtitle == nil && defaults.bool(forKey:"hideSubs") { options["sid"] = "no" }
         guard !finished else { return }
+        preparing = false
         guard surface.start(film.id, options: options) else { close(error: true); return }
         while !Task.isCancelled && !finished {
             tick()
@@ -369,7 +401,9 @@ final class Playback: ObservableObject {
             case "playback-restart":
                 if !started {
                     started = true
+                    ready = true
                     readTime()
+                    readVideoAspect()
                     report("start", percent)
                 }
             case "eof": close(completed: true); return
@@ -599,31 +633,16 @@ final class Playback: ObservableObject {
 
     private func checkLetterbox() {
         guard !defaults.bool(forKey: "keepBlackBars") else { scanStarted = true; return }
+        if preVerifiedCrop { scanStarted = true; return }
         guard let height = Int(surface.read("video-dec-params/h")) ?? Int(surface.read("video-params/h")) else { return }
         let index = Int(surface.read("current-tracks/video/ff-index"))
         scanStarted = true
-        let url = film.url
-        let file = cache.appendingPathComponent("bars5-\(film.key)-\(index ?? 0)-\(height).json")
         let length = duration
+        let currentFilm = film
         letterboxTask?.cancel()
-        letterboxTask = Task(priority: .utility) { [weak self] in
-            if let cached = await Letterbox.shared.cachedInset(for: url, stream: index, height: height, cacheFile: file) {
-                guard let self, !Task.isCancelled, !finished,
-                      !defaults.bool(forKey: "keepBlackBars") else { return }
-                if cached > 0 { applyCrop(cached, height: height) }
-                return
-            }
-
-            if let quick = await Letterbox.shared.quickInset(for: url, stream: index, height: height,
-                                                             duration: length, cacheFile: file) {
-                guard let self, !Task.isCancelled, !finished,
-                      !defaults.bool(forKey: "keepBlackBars") else { return }
-                if quick == 0 { return }
-                applyCrop(quick, height: height)
-            }
-
-            let verified = await Letterbox.shared.verifyInset(for: url, stream: index, height: height,
-                                                              duration: length, cacheFile: file)
+        letterboxTask = Task(priority: .background) { [weak self] in
+            let verified = await Letterbox.shared.verifyInset(for: currentFilm, stream: index,
+                                                              height: height, duration: length)
             guard let self, !Task.isCancelled, !finished,
                   !defaults.bool(forKey: "keepBlackBars") else { return }
             if verified > 0 {
@@ -946,25 +965,26 @@ struct Screening: View {
                 Color.black.ignoresSafeArea()
                 MovieSurface(surface:player.surface).ignoresSafeArea().allowsHitTesting(false)
                 Color.clear.contentShape(Rectangle()).onTapGesture { player.surface.send(["cycle","pause"]) }
-                if player.subsVisible, !player.subText.isEmpty {
-                    VStack {
-                        Spacer()
-                        Text(player.subText)
-                            .font(.system(size: CGFloat(subSize), weight: .medium))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .shadow(color: .black.opacity(0.9), radius: 2, y: 1.5)
-                            .shadow(color: .black.opacity(0.65), radius: 6, y: 2)
-                            .padding(.horizontal, 56)
-                            .padding(.bottom, subBottomPadding)
-                    }.allowsHitTesting(false)
+                if player.preparing || !player.ready {
+                    VStack(spacing: 14) {
+                        DefuseLoader(size: 68)
+                        if !player.prepareMessage.isEmpty {
+                            Text(player.prepareMessage)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+                    }
+                    .allowsHitTesting(false)
                 }
                 if !player.subSyncStatus.isEmpty {
                     VStack {
-                        Text(player.subSyncStatus)
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 14).padding(.vertical, 8)
-                            .glassEffect(.regular, in: Capsule())
+                        HStack(spacing: 8) {
+                            if player.syncing { DefuseLoader(size: 18) }
+                            Text(player.subSyncStatus)
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .glassEffect(.regular, in: Capsule())
                         Spacer()
                     }.padding(.top, 28).allowsHitTesting(false)
                 }

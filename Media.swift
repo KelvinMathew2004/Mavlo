@@ -5,7 +5,7 @@ let defaults = UserDefaults.standard
 let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Defuse")
 let extensions = Set("mkv mp4 m4v mov avi ts mts m2ts webm mpg mpeg wmv flv vob ogv mxf 3gp divx".split(separator:" ").map(String.init))
 
-struct Film: Identifiable, Hashable {
+struct Film: Identifiable, Hashable, Sendable {
     let url: URL
     var id: String { url.path }
     let title: String
@@ -60,9 +60,32 @@ struct Match: Codable {
     var backdrop_path: String?
     var release_date: String?
     var first_air_date: String?
+    var genre_ids: [Int]?
+    var genres: [String]?
+    var details_checked: Bool?
     var logo_path: String?
     var logo_checked: Bool?
     var logo_version: Int?
+
+    /// Returns up to three human-readable genre names for the hero metadata line.
+    var genreNames: [String] {
+        if let genres, !genres.isEmpty {
+            return Array(genres.prefix(3))
+        }
+        guard let genre_ids, !genre_ids.isEmpty else { return [] }
+        return Array(genre_ids.compactMap { Self.genreMap[$0] }.prefix(3))
+    }
+
+    private static let genreMap: [Int: String] = [
+        28: "Action", 12: "Adventure", 16: "Animation", 35: "Comedy",
+        80: "Crime", 99: "Documentary", 18: "Drama", 10751: "Family",
+        14: "Fantasy", 36: "History", 27: "Horror", 10402: "Music",
+        9648: "Mystery", 10749: "Romance", 878: "Sci-Fi", 10770: "TV Movie",
+        53: "Thriller", 10752: "War", 37: "Western",
+        10759: "Action & Adventure", 10762: "Kids", 10763: "News",
+        10764: "Reality", 10765: "Sci-Fi & Fantasy", 10766: "Soap",
+        10767: "Talk", 10768: "War & Politics"
+    ]
 }
 
 actor Artwork {
@@ -133,19 +156,50 @@ actor Artwork {
         return (path, true)
     }
 
+    /// Fetches official genre names from TMDB details to backfill cached items.
+    private func fetchGenres(id: Int, movie: Bool, token: String) async -> (genres: [String]?, checked: Bool) {
+        struct Details: Decodable {
+            struct Genre: Decodable { let name: String }
+            let genres: [Genre]?
+        }
+        guard !token.isEmpty,
+              let url = URL(string: "https://api.themoviedb.org/3/\(movie ? "movie" : "tv")/\(id)")
+        else { return (nil, false) }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let details = try? JSONDecoder().decode(Details.self, from: data)
+        else { return (nil, false) }
+        let names = (details.genres ?? []).map { $0.name == "Science Fiction" ? "Sci-Fi" : $0.name }
+        return (names, true)
+    }
+
     func match(_ film: Film, token: String) async throws -> Match? {
         let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let movie = film.episode == nil
         let file = cache.appendingPathComponent(film.key + "-ratings.json")
         if let data = try? Data(contentsOf: file), var hit = try? JSONDecoder().decode(Match.self, from: data) {
+            var changed = false
             if hit.logo_version != 2, !token.isEmpty {
                 let result = await logo(id: hit.id, movie: movie, token: token)
                 if result.checked {
                     hit.logo_path = result.path
                     hit.logo_checked = true
                     hit.logo_version = 2
-                    try? JSONEncoder().encode(hit).write(to: file, options: .atomic)
+                    changed = true
                 }
+            }
+            if hit.genreNames.isEmpty, hit.details_checked != true, !token.isEmpty {
+                let result = await fetchGenres(id: hit.id, movie: movie, token: token)
+                if result.checked {
+                    hit.genres = result.genres
+                    hit.details_checked = true
+                    changed = true
+                }
+            }
+            if changed {
+                try? JSONEncoder().encode(hit).write(to: file, options: .atomic)
             }
             return hit
         }
@@ -165,6 +219,13 @@ actor Artwork {
             hit.logo_path = result.path
             hit.logo_checked = true
             hit.logo_version = 2
+        }
+        if hit.genreNames.isEmpty {
+            let details = await fetchGenres(id: hit.id, movie: movie, token: token)
+            if details.checked {
+                hit.genres = details.genres
+                hit.details_checked = true
+            }
         }
         try JSONEncoder().encode(hit).write(to:file,options:.atomic)
         return hit

@@ -187,6 +187,125 @@ enum RatingLookup {
     }
 }
 
+/// Renders score-specific Rotten Tomatoes critic badges:
+/// Certified Fresh (>= 75%), Fresh (60–74%), and Rotten (< 60%).
+private struct RottenTomatoesIcon: View {
+    let score: Int
+
+    private enum Tier { case rotten, fresh, certified }
+
+    private var tier: Tier {
+        if score >= 75 { return .certified }
+        if score >= 60 { return .fresh }
+        return .rotten
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let cx = w * 0.5
+            let cy = h * 0.54
+
+            switch tier {
+            case .rotten:
+                // Jagged green splat for Rotten (< 60%)
+                var splat = Path()
+                let lobes = 9
+                for i in 0..<(lobes * 2) {
+                    let angle = (Double(i) / Double(lobes * 2)) * .pi * 2 - .pi / 2
+                    let outer = (i % 2 == 0)
+                    let jitter = outer ? (i % 4 == 0 ? 0.46 : 0.39) : 0.23
+                    let rx = w * jitter
+                    let ry = h * jitter
+                    let pt = CGPoint(x: cx + cos(angle) * rx, y: h * 0.52 + sin(angle) * ry)
+                    if i == 0 { splat.move(to: pt) } else { splat.addLine(to: pt) }
+                }
+                splat.closeSubpath()
+                ctx.fill(splat, with: .radialGradient(
+                    Gradient(colors: [
+                        Color(red: 0.44, green: 0.90, blue: 0.28),
+                        Color(red: 0.16, green: 0.64, blue: 0.16)
+                    ]),
+                    center: CGPoint(x: w * 0.44, y: h * 0.42),
+                    startRadius: 1,
+                    endRadius: w * 0.48
+                ))
+                // Small detached splatter droplets
+                ctx.fill(Path(ellipseIn: CGRect(x: w * 0.78, y: h * 0.12, width: w * 0.13, height: h * 0.13)),
+                         with: .color(Color(red: 0.32, green: 0.78, blue: 0.22)))
+                ctx.fill(Path(ellipseIn: CGRect(x: w * 0.10, y: h * 0.74, width: w * 0.11, height: h * 0.11)),
+                         with: .color(Color(red: 0.26, green: 0.72, blue: 0.20)))
+
+            case .fresh, .certified:
+                let isCert = (tier == .certified)
+                if isCert {
+                    // Gold/amber Certified Fresh seal ring behind the tomato
+                    var seal = Path()
+                    let points = 16
+                    for i in 0..<(points * 2) {
+                        let angle = (Double(i) / Double(points * 2)) * .pi * 2 - .pi / 2
+                        let r = (i % 2 == 0) ? w * 0.49 : w * 0.42
+                        let pt = CGPoint(x: cx + cos(angle) * r, y: h * 0.50 + sin(angle) * r)
+                        if i == 0 { seal.move(to: pt) } else { seal.addLine(to: pt) }
+                    }
+                    seal.closeSubpath()
+                    ctx.fill(seal, with: .linearGradient(
+                        Gradient(colors: [
+                            Color(red: 1.0, green: 0.85, blue: 0.24),
+                            Color(red: 0.92, green: 0.62, blue: 0.06)
+                        ]),
+                        startPoint: CGPoint(x: 0, y: 0),
+                        endPoint: CGPoint(x: w, y: h)
+                    ))
+                    ctx.stroke(seal, with: .color(.white.opacity(0.35)), lineWidth: 0.6)
+                }
+
+                // Plump glossy red tomato body
+                let scale: CGFloat = isCert ? 0.68 : 0.82
+                let tw = w * scale
+                let th = h * scale * 0.88
+                let bodyRect = CGRect(x: cx - tw / 2, y: (isCert ? h * 0.54 : cy) - th / 2, width: tw, height: th)
+                let tomato = Path(ellipseIn: bodyRect)
+                ctx.fill(tomato, with: .radialGradient(
+                    Gradient(colors: [
+                        Color(red: 1.0, green: 0.34, blue: 0.24),
+                        Color(red: 0.90, green: 0.13, blue: 0.10),
+                        Color(red: 0.68, green: 0.06, blue: 0.06)
+                    ]),
+                    center: CGPoint(x: bodyRect.minX + tw * 0.36, y: bodyRect.minY + th * 0.32),
+                    startRadius: 1,
+                    endRadius: tw * 0.65
+                ))
+
+                // Specular highlight
+                let shine = Path(ellipseIn: CGRect(x: bodyRect.minX + tw * 0.20,
+                                                   y: bodyRect.minY + th * 0.18,
+                                                   width: tw * 0.24,
+                                                   height: th * 0.16))
+                ctx.fill(shine, with: .color(.white.opacity(0.45)))
+
+                // Green leaf crown & stem
+                let topY = bodyRect.minY + th * 0.08
+                var leaves = Path()
+                leaves.move(to: CGPoint(x: cx, y: topY - th * 0.20))
+                leaves.addLine(to: CGPoint(x: cx + tw * 0.06, y: topY - th * 0.02))
+                leaves.addLine(to: CGPoint(x: cx + tw * 0.28, y: topY - th * 0.06))
+                leaves.addLine(to: CGPoint(x: cx + tw * 0.10, y: topY + th * 0.08))
+                leaves.addLine(to: CGPoint(x: cx + tw * 0.18, y: topY + th * 0.20))
+                leaves.addLine(to: CGPoint(x: cx, y: topY + th * 0.10))
+                leaves.addLine(to: CGPoint(x: cx - tw * 0.18, y: topY + th * 0.20))
+                leaves.addLine(to: CGPoint(x: cx - tw * 0.10, y: topY + th * 0.08))
+                leaves.addLine(to: CGPoint(x: cx - tw * 0.28, y: topY - th * 0.06))
+                leaves.addLine(to: CGPoint(x: cx - tw * 0.06, y: topY - th * 0.02))
+                leaves.closeSubpath()
+                ctx.fill(leaves, with: .color(Color(red: 0.20, green: 0.76, blue: 0.24)))
+            }
+        }
+        .frame(width: 24, height: 24)
+    }
+}
+
 struct RatingStrip: View {
     let match: Match
     let movie: Bool
@@ -203,6 +322,18 @@ struct RatingStrip: View {
     private var scores: Ratings {
         if let fetched, fetched.key == key { return fetched.scores }
         return RatingLookup.cached(id: match.id, movie: movie)?.scores ?? Ratings()
+    }
+
+    private func parseTomatoScore(_ raw: String) -> Int? {
+        let digits = raw.filter(\.isNumber)
+        return Int(digits)
+    }
+
+    private func tomatoLabel(for score: Int?) -> String {
+        guard let score else { return "Rotten Tomatoes" }
+        if score >= 75 { return "Rotten Tomatoes · Certified Fresh" }
+        if score >= 60 { return "Rotten Tomatoes · Fresh" }
+        return "Rotten Tomatoes · Rotten"
     }
 
     private var tmdbURL: URL? {
@@ -238,11 +369,15 @@ struct RatingStrip: View {
     }
 
     @ViewBuilder
-    private func badge(_ icon: String, _ name: String, _ value: String, destination: URL?) -> some View {
+    private func badge(_ icon: String, _ name: String, _ value: String, destination: URL?, tomatoScore: Int? = nil) -> some View {
         let label = HStack(spacing: 5) {
-            Image(icon).resizable().scaledToFit()
-                .frame(width: icon == "imdb" ? 42 : 24, height: 24)
-                .clipShape(RoundedRectangle(cornerRadius: icon == "imdb" ? 0 : 6))
+            if icon == "rottentomatoes", let tomatoScore {
+                RottenTomatoesIcon(score: tomatoScore)
+            } else {
+                Image(icon).resizable().scaledToFit()
+                    .frame(width: icon == "imdb" ? 42 : 24, height: 24)
+                    .clipShape(RoundedRectangle(cornerRadius: icon == "imdb" ? 0 : 6))
+            }
             Text(value).monospacedDigit().bold()
         }
         .foregroundStyle(.white)
@@ -274,7 +409,8 @@ struct RatingStrip: View {
                 badge("trakt", "Trakt", String(format:"%.1f", value), destination: traktURL)
             }
             if let value = scores.tomatoes {
-                badge("rottentomatoes", "Rotten Tomatoes", value, destination: rtURL)
+                let numeric = parseTomatoScore(value)
+                badge("rottentomatoes", tomatoLabel(for: numeric), value, destination: rtURL, tomatoScore: numeric)
             }
             if let value = scores.metacritic {
                 badge("metacritic", "Metacritic", value, destination: metacriticURL)
