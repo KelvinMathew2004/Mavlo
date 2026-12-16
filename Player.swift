@@ -64,8 +64,6 @@ enum AutomaticDeviceEnvironment {
         var targetID = primaryID
         var mirroredToExternal = false
 
-        // When mirroring to an HDMI projector/TV (e.g. through an A/V receiver or soundbar),
-        // target the external display's EDID mode rather than the MacBook panel.
         if CGDisplayIsInMirrorSet(primaryID) != 0 {
             var online = [CGDirectDisplayID](repeating: 0, count: 16)
             var count: UInt32 = 0
@@ -105,7 +103,6 @@ enum AutomaticDeviceEnvironment {
         )
     }
 
-    /// Returns a compact label describing the current display and audio hardware for quick diagnostics.
     @MainActor
     static func summary(for windowScreen: NSScreen?) -> String {
         let disp = currentDisplay(for: windowScreen)
@@ -127,8 +124,8 @@ enum AutomaticDeviceEnvironment {
 final class Library: ObservableObject {
     @Published var films = [Film]()
     @Published var selected: Film?
-    @Published var info = [String:Match]()
-    @Published var progress = [String:Double]()
+    @Published var info = [String: Match]()
+    @Published var progress = [String: Double]()
     @Published var playback: Playback?
     var playing: Bool { playback != nil }
     @Published var message = ""
@@ -287,11 +284,11 @@ final class Library: ObservableObject {
             guard !Task.isCancelled else { return }
             let previous = selected
             films = library
-            progress = Dictionary(uniqueKeysWithValues: films.map { ($0.id,defaults.double(forKey:"resume." + $0.key)) })
+            progress = Dictionary(uniqueKeysWithValues: films.map { ($0.id, defaults.double(forKey: "resume." + $0.key)) })
             if let previous, library.contains(previous) {
                 select(previous)
             } else {
-                select(films.first { $0.id == defaults.string(forKey:"last") } ?? films.first)
+                select(films.first { $0.id == defaults.string(forKey: "last") } ?? films.first)
             }
             cleanupRemovedMedia(keeping: library, scannedPaths: paths)
             SpotlightIndexer.index(films: library, info: info)
@@ -300,21 +297,22 @@ final class Library: ObservableObject {
     }
 
     /// Wipes all cached artwork, metadata, letterbox crops, scrubbing thumbnails, downloaded subtitles,
-    /// and UserDefaults records for any movie or episode removed from the library.
+    /// per-movie audio/subtitle delays, and UserDefaults records for any movie or episode removed from the library.
     func purgeData(for filmKeys: [String], filmIDs: [String] = []) {
         guard !filmKeys.isEmpty else { return }
         let keySet = Set(filmKeys)
         let fm = FileManager.default
 
         for key in keySet {
-            for prefix in ["resume.", "duration.", "rating.", "watched.", "lastWatched.", "audio.", "sub.", "subdelay.", "subsynced.", "audiodelay."] {
+            for prefix in ["resume.", "duration.", "rating.", "watched.", "lastWatched.",
+                           "audio.", "sub.", "subdelay.", "subdelaymap.", "subsynced.", "audiodelay."] {
                 defaults.removeObject(forKey: prefix + key)
             }
             try? fm.removeItem(at: cache.appendingPathComponent(key + ".jpg"))
             try? fm.removeItem(at: cache.appendingPathComponent(key + "-ratings.json"))
-            try? fm.removeItem(at: cache.appendingPathComponent("bars8-\(key).json"))
-            try? fm.removeItem(at: cache.appendingPathComponent("bars7-\(key).json"))
-            try? fm.removeItem(at: cache.appendingPathComponent("bars6-\(key).json"))
+            for ver in ["bars9-", "bars8-", "bars7-", "bars6-"] {
+                try? fm.removeItem(at: cache.appendingPathComponent("\(ver)\(key).json"))
+            }
         }
 
         if let entries = try? fm.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil) {
@@ -477,31 +475,35 @@ final class Library: ObservableObject {
         }
     }
 
-    func select(_ film:Film?) {
+    func select(_ film: Film?) {
         selected = film
-        rating = film.map { defaults.integer(forKey:"rating." + $0.key) } ?? 0
+        rating = film.map { defaults.integer(forKey: "rating." + $0.key) } ?? 0
     }
+
     func isWatched(_ film: Film) -> Bool {
         defaults.bool(forKey: "watched." + film.key) || (progress[film.id] ?? 0) >= 80
     }
+
     func metadata(_ film: Film) async {
         guard info[film.id] == nil else { return }
         let token = Vault.read("tmdb")
 
         do {
-            let hit = try await Artwork.shared.match(film,token:token)
+            let hit = try await Artwork.shared.match(film, token: token)
             info[film.id] = hit
             if hit != nil { SpotlightIndexer.index(films: [film], info: info) }
+        } catch {
+            if !Task.isCancelled { message = "TMDB lookup failed. Check your read token and network." }
         }
-        catch { if !Task.isCancelled { message = "TMDB lookup failed. Check your read token and network." } }
     }
-    func rate(_ film: Film,_ value:Int) {
+
+    func rate(_ film: Film, _ value: Int) {
         rating = value
         if value <= 0 {
             defaults.removeObject(forKey: "rating." + film.key)
             return
         }
-        defaults.set(value,forKey:"rating." + film.key)
+        defaults.set(value, forKey: "rating." + film.key)
         if trakt.connected {
             if !isWatched(film) {
                 defaults.set(true, forKey: "watched." + film.key)
@@ -528,7 +530,7 @@ final class Library: ObservableObject {
             .first
     }
 
-    func play(_ film:Film, restart:Bool = false, subtitle:URL? = nil) {
+    func play(_ film: Film, restart: Bool = false, subtitle: URL? = nil) {
         guard !playing else { return }
         barPreloader?.cancel()
         refreshHardwareSummary()

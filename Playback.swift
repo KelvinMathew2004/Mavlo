@@ -19,6 +19,7 @@ struct CoreAudioDevice: Identifiable, Hashable, Sendable {
     let isDigitalVideoAudio: Bool
     let isBluetooth: Bool
     let isAirPods: Bool
+    let isHeadphones: Bool
     let midiChannels: Int
     let midiSampleRate: Double
     let supportsBitstream: Bool
@@ -42,7 +43,8 @@ struct CoreAudioDevice: Identifiable, Hashable, Sendable {
         let rateStr = midiSampleRate > 0
             ? String(format: "%.1f kHz", midiSampleRate / 1000.0).replacingOccurrences(of: ".0 ", with: " ")
             : ""
-        let parts = [transport, channelLabel, rateStr].filter { !$0.isEmpty }
+        let role = isAirPods ? "Spatial Ready" : (isHeadphones && !isBluetooth ? "Headphones" : transport)
+        let parts = [role, channelLabel, rateStr].filter { !$0.isEmpty }
         return parts.joined(separator: " · ")
     }
 
@@ -56,7 +58,8 @@ struct CoreAudioDevice: Identifiable, Hashable, Sendable {
 }
 
 /// Inspects macOS CoreAudio & Audio MIDI Setup automatically so Defuse adapts to any
-/// TV, projector, soundbar, AVR, USB DAC, AirPods, or Mac speakers with zero manual setup.
+/// TV, projector, soundbar, AVR, USB DAC, wired headphones/IEMs, AirPods, or Mac speakers
+/// with zero manual configuration.
 enum CoreAudioProbe {
     private static func cfStringProperty(_ id: AudioObjectID, selector: AudioObjectPropertySelector) -> String? {
         var addr = AudioObjectPropertyAddress(
@@ -71,10 +74,12 @@ enum CoreAudioProbe {
         return str as String
     }
 
-    private static func uint32Property(_ id: AudioObjectID, selector: AudioObjectPropertySelector) -> UInt32? {
+    private static func uint32Property(_ id: AudioObjectID,
+                                       selector: AudioObjectPropertySelector,
+                                       scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> UInt32? {
         var addr = AudioObjectPropertyAddress(
             mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         var value: UInt32 = 0
@@ -108,6 +113,18 @@ enum CoreAudioProbe {
         var size = UInt32(MemoryLayout<Float64>.size)
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &rate) == noErr, rate.isFinite else { return 0 }
         return rate
+    }
+
+    /// Detects whether a Built-In or external output is actively driving wired 3.5mm headphones / IEMs
+    /// (CoreAudio data source `'hdpn'` vs internal speakers `'ispk'`).
+    private static func isWiredHeadphoneJack(_ id: AudioDeviceID, name: String) -> Bool {
+        if let source = uint32Property(id, selector: kAudioDevicePropertyDataSource, scope: kAudioDevicePropertyScopeOutput) {
+            if source == 0x6864706e { return true } // 'hdpn' (External Headphones)
+            if source == 0x6973706b { return false } // 'ispk' (Internal Speakers)
+        }
+        let lower = name.lowercased()
+        let tokens = ["headphone", "earphone", "earbud", "iem", "airpods", "beats", "bose", "sennheiser", "wh-1000", "wf-1000", "buds"]
+        return tokens.contains { lower.contains($0) }
     }
 
     private static func bitstreamCapabilities(_ id: AudioDeviceID) -> (anyBitstream: Bool, trueHDAtmos: Bool, eac3Atmos: Bool) {
@@ -190,6 +207,7 @@ enum CoreAudioProbe {
         let caps = bitstreamCapabilities(id)
         let lower = name.lowercased()
         let isAirPods = tInfo.isBluetooth && (lower.contains("airpods") || lower.contains("beats"))
+        let isHeadphones = isAirPods || tInfo.isBluetooth || isWiredHeadphoneJack(id, name: name)
         return CoreAudioDevice(
             deviceID: id,
             uid: uid,
@@ -198,6 +216,7 @@ enum CoreAudioProbe {
             isDigitalVideoAudio: tInfo.isDigitalAV,
             isBluetooth: tInfo.isBluetooth,
             isAirPods: isAirPods,
+            isHeadphones: isHeadphones,
             midiChannels: channels,
             midiSampleRate: rate,
             supportsBitstream: caps.anyBitstream,
@@ -273,11 +292,13 @@ enum CoreAudioProbe {
     }
 }
 
-/// Observes live CoreAudio hardware / default output changes so switching between
-/// HDMI soundbar, AirPods, Mac speakers, or USB DAC adapts automatically mid-movie.
+/// Silently observes live CoreAudio output switches AND 3.5mm headphone jack plug/unplug events
+/// so playback adapts automatically mid-movie with zero UI interruptions.
 final class CoreAudioRouteMonitor {
     private var defaultBlock: AudioObjectPropertyListenerBlock?
     private var devicesBlock: AudioObjectPropertyListenerBlock?
+    private var dataSourceBlock: AudioObjectPropertyListenerBlock?
+    private var watchedDeviceID: AudioDeviceID = 0
     private let queue = DispatchQueue(label: "com.defuse.coreaudio.monitor", qos: .utility)
 
     func start(onChange: @escaping @Sendable () -> Void) {
@@ -293,12 +314,40 @@ final class CoreAudioRouteMonitor {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        let block1: AudioObjectPropertyListenerBlock = { _, _ in onChange() }
+        let block1: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.attachDataSourceListener(onChange: onChange)
+            onChange()
+        }
         let block2: AudioObjectPropertyListenerBlock = { _, _ in onChange() }
         defaultBlock = block1
         devicesBlock = block2
         AudioObjectAddPropertyListenerBlock(sys, &defaultAddr, queue, block1)
         AudioObjectAddPropertyListenerBlock(sys, &devicesAddr, queue, block2)
+        attachDataSourceListener(onChange: onChange)
+    }
+
+    private func attachDataSourceListener(onChange: @escaping @Sendable () -> Void) {
+        if watchedDeviceID != 0, let block = dataSourceBlock {
+            var oldAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDataSource,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(watchedDeviceID, &oldAddr, queue, block)
+            watchedDeviceID = 0
+            dataSourceBlock = nil
+        }
+        guard let dev = CoreAudioProbe.defaultOutputDevice() else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(dev.deviceID, &addr) else { return }
+        let block: AudioObjectPropertyListenerBlock = { _, _ in onChange() }
+        watchedDeviceID = dev.deviceID
+        dataSourceBlock = block
+        AudioObjectAddPropertyListenerBlock(dev.deviceID, &addr, queue, block)
     }
 
     func stop() {
@@ -320,6 +369,16 @@ final class CoreAudioRouteMonitor {
             )
             AudioObjectRemovePropertyListenerBlock(sys, &devicesAddr, queue, block2)
             devicesBlock = nil
+        }
+        if watchedDeviceID != 0, let block3 = dataSourceBlock {
+            var dsAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDataSource,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(watchedDeviceID, &dsAddr, queue, block3)
+            watchedDeviceID = 0
+            dataSourceBlock = nil
         }
     }
 
@@ -1567,7 +1626,6 @@ actor SpeakerSubtitleTracker {
 
     private func computeMAR(for obs: VNFaceObservation) -> (mar: Double, mouthNorm: CGPoint) {
         let bbox = obs.boundingBox
-        // Default mouth anchor (lower third of face) in Vision bottom-left coords -> converted to top-left below.
         var mouthLocal = CGPoint(x: 0.5, y: 0.25)
         var mar = 0.0
 
@@ -1588,7 +1646,6 @@ actor SpeakerSubtitleTracker {
                             innerH = max(0.0, iMax - iMin)
                         }
                     }
-                    // Weighted blend of inner opening and outer lip excursion normalized by mouth width.
                     mar = (innerH * 0.72 + outerH * 0.28) / width
                 }
             }
@@ -1608,12 +1665,9 @@ actor SpeakerSubtitleTracker {
         )
     }
 
-    /// Analyzes a downscaled 480x270 active-picture frame and returns the active speaker layout,
-    /// or `nil` when no on-screen character is actively speaking (e.g. narration / landscape / silent reaction).
     func process(image: CGImage) -> SpeakerLayout? {
         let now = CACurrentMediaTime()
         if lastUpdateTime > 0 && now - lastUpdateTime > 1.2 {
-            // Reset stale history after pauses or seeks.
             tracks.removeAll()
             activeSpeakerID = nil
         }
@@ -1628,7 +1682,6 @@ actor SpeakerSubtitleTracker {
         }
 
         let observations = (request.results ?? []).filter { obs in
-            // Ignore tiny distant background extras (< 3.5% frame height or < 0.15% area).
             obs.boundingBox.height >= 0.035 && (obs.boundingBox.width * obs.boundingBox.height) >= 0.0015
         }
 
@@ -1638,7 +1691,6 @@ actor SpeakerSubtitleTracker {
             return nil
         }
 
-        // Associate detected faces with existing tracklets via nearest normalized center.
         var matchedTrackIndices = Set<Int>()
         var updatedTracks = [FaceTrack]()
         var matchedAnyPrevious = false
@@ -1662,7 +1714,6 @@ actor SpeakerSubtitleTracker {
                 matchedAnyPrevious = true
                 matchedTrackIndices.insert(idx)
                 var tr = tracks[idx]
-                // Exponential smoothing on face box reduces 1-2px Vision landmark jitter.
                 let alpha: CGFloat = 0.42
                 tr.box = CGRect(
                     x: tr.box.origin.x + (box.origin.x - tr.box.origin.x) * alpha,
@@ -1679,12 +1730,10 @@ actor SpeakerSubtitleTracker {
                 tr.marHistory.append(mar)
                 if tr.marHistory.count > 8 { tr.marHistory.removeFirst() }
 
-                // Temporal MAR modulation (syllable lip open/close velocity + rolling spread).
                 let delta = abs(mar - prevMar)
                 let minMar = tr.marHistory.min() ?? mar
                 let maxMar = tr.marHistory.max() ?? mar
                 let spread = maxMar - minMar
-                // Only add a gentle openness hint when lips are actually modulating (ignores static smiles).
                 let modulation = delta * 2.4 + spread * 1.35 + (delta > 0.018 ? min(0.10, mar * 0.25) : 0.0)
                 tr.speechEnergy = tr.speechEnergy * 0.58 + modulation * 0.42
                 if tr.speechEnergy >= 0.045 {
@@ -1714,11 +1763,9 @@ actor SpeakerSubtitleTracker {
         }
 
         let allBoxes = tracks.map(\.box)
-        // Speaking threshold prevents pinning off-screen narration onto a silent character.
         let speakingThreshold = 0.045
         let activeCandidates = tracks.filter { $0.speechEnergy >= speakingThreshold }
 
-        // Prefer currently active speaker with hysteresis so dialogue doesn't flicker between faces.
         if let currentID = activeSpeakerID,
            let current = tracks.first(where: { $0.id == currentID }) {
             let stillRecentlySpeaking = current.speechEnergy >= speakingThreshold * 0.72 || (now - current.lastActiveTime) < 0.85
@@ -1748,7 +1795,6 @@ actor SpeakerSubtitleTracker {
             activeSpeakerID = nil
         }
 
-        // Pick the strongest actively speaking face.
         if let best = activeCandidates.max(by: { a, b in
             let scoreA = a.speechEnergy * (1.0 + min(0.35, Double(a.box.height)))
             let scoreB = b.speechEnergy * (1.0 + min(0.35, Double(b.box.height)))
@@ -1764,8 +1810,6 @@ actor SpeakerSubtitleTracker {
             )
         }
 
-        // Single prominent talking-head close-up: wait for mild lip motion (lower bar) before attaching,
-        // while keeping completely silent reaction shots cleanly at bottom-center.
         if tracks.count == 1, let sole = tracks.first, sole.box.height >= 0.22, sole.speechEnergy >= 0.028 {
             activeSpeakerID = sole.id
             return SpeakerLayout(
@@ -2063,14 +2107,23 @@ final class Playback: ObservableObject {
 
     private func swresampleOption(for device: CoreAudioDevice?) -> String {
         guard let device else { return "lfe_mix_level=0" }
-        // Built-in Mac speakers benefit from a slight center-channel clarity lift without LFE clipping;
-        // AirPods / headphones / multichannel HDMI stay pure neutral so Spatial Audio & Atmos stay untouched.
-        let isBuiltInStereo = !device.isDigitalVideoAudio && !device.isBluetooth && device.midiChannels <= 2
-        return isBuiltInStereo ? "lfe_mix_level=0,center_mix_level=0.85" : "lfe_mix_level=0"
+        // Built-in MacBook/Mac speakers benefit from a gentle center-channel dialogue clarity lift
+        // without LFE clipping; wired headphones/IEMs, AirPods, USB DACs, and HDMI stay pure neutral.
+        let isBuiltInSpeakers = !device.isDigitalVideoAudio && !device.isBluetooth && !device.isHeadphones && device.midiChannels <= 2
+        return isBuiltInSpeakers ? "lfe_mix_level=0,center_mix_level=0.85" : "lfe_mix_level=0"
     }
 
-    /// Re-adapts live playback automatically when the user plugs in or switches to AirPods,
-    /// an HDMI Dolby Atmos soundbar/AVR, Mac speakers, or a USB DAC mid-movie.
+    /// Chooses an appropriate target contrast floor so SDR projectors avoid dark-scene shadow crush
+    /// while OLED/XDR/EDR screens preserve true deep blacks.
+    private func targetContrastValue(for output: DisplaySync.OutputProfile) -> String {
+        if output.isExternal && output.potentialEDRHeadroom < 1.5 {
+            return "2000"
+        }
+        return "auto"
+    }
+
+    /// Silently re-adapts live playback under the hood when the user switches between
+    /// HDMI Dolby Atmos soundbar/AVR, AirPods, wired headphones/IEMs, Mac speakers, or a USB DAC.
     private func handleLiveAudioRouteChange() {
         routeChangeTask?.cancel()
         routeChangeTask = Task { [weak self] in
@@ -2083,9 +2136,10 @@ final class Playback: ObservableObject {
             }.value
             guard !Task.isCancelled, !finished else { return }
             let prevUID = resolvedAudioDevice?.uid
+            let prevHeadphones = resolvedAudioDevice?.isHeadphones
             let prevBit = bitstream
             resolvedAudioDevice = route.device
-            guard route.device?.uid != prevUID || route.bitstream != prevBit else { return }
+            guard route.device?.uid != prevUID || route.device?.isHeadphones != prevHeadphones || route.bitstream != prevBit else { return }
 
             let motionSmoothing = defaults.bool(forKey: "motionSmoothing")
             surface.send(["set", "audio-swresample-o", swresampleOption(for: route.device)])
@@ -2094,6 +2148,7 @@ final class Playback: ObservableObject {
             surface.send(["set", "video-sync", (!route.bitstream || motionSmoothing) ? "display-resample" : "audio"])
 
             if route.bitstream, let dev = route.device {
+                surface.send(["set", "audio-format", "no"])
                 let count = Int(surface.read("audio-device-list/count")) ?? 0
                 for i in 0..<count {
                     let prefix = "audio-device-list/\(i)/"
@@ -2107,14 +2162,11 @@ final class Playback: ObservableObject {
                 }
                 surface.send(["set", "audio-exclusive", "yes"])
                 surface.send(["set", "audio-spdif", "ac3,dts,eac3,truehd,dts-hd"])
-                showSyncStatus("Audio: \(dev.name) · \(dev.bitstreamSummary)")
             } else {
                 surface.send(["set", "audio-spdif", ""])
                 surface.send(["set", "audio-exclusive", "no"])
+                surface.send(["set", "audio-format", "float"])
                 surface.send(["set", "audio-device", "auto"])
-                if let dev = route.device {
-                    showSyncStatus("Audio: \(dev.name)\(dev.isAirPods ? " · Spatial Ready" : "")")
-                }
             }
             if showSpecs { refreshSpecs() }
         }
@@ -2201,14 +2253,14 @@ final class Playback: ObservableObject {
             "hwdec-codecs": "all", "hwdec-extra-frames": "8", "vd-lavc-threads": "0",
             "osc": "no", "config": "no",
             "keepaspect": "yes", "keepaspect-window": "no",
-            // Content-aware cinema vs. animation scaling, anti-ringing, 16-bit internal precision & auto deinterlacing
+            // Content-aware cinema vs. animation scaling, refined 0.6 anti-ringing, 16-bit precision & auto deinterlacing
             "deinterlace": "auto",
             "scale": isAnimation ? "ewa_lanczos" : "ewa_lanczossharp",
             "cscale": isAnimation ? "mitchell" : "ewa_lanczossharp",
             "dscale": "mitchell",
-            "scale-antiring": isAnimation ? "0.85" : "0.7",
-            "cscale-antiring": isAnimation ? "0.85" : "0.7",
-            "dscale-antiring": "0.7",
+            "scale-antiring": isAnimation ? "0.8" : "0.6",
+            "cscale-antiring": isAnimation ? "0.8" : "0.6",
+            "dscale-antiring": "0.6",
             "correct-downscaling": "yes", "linear-downscaling": "yes", "sigmoid-upscaling": "yes",
             "fbo-format": "rgba16hf", "dither-depth": "auto", "dither": "fruit", "temporal-dither": "yes",
             "video-output-levels": "auto", "gamma-auto": "no",
@@ -2216,9 +2268,10 @@ final class Playback: ObservableObject {
             "hr-seek": "yes",
             "interpolation": motionSmoothing ? "yes" : "no",
             "tscale": "oversample",
-            // Display-aware color management, studio white point & dynamic HDR10 tone mapping
+            // Display-aware color management, projector shadow floor & dynamic HDR10 tone mapping
             "icc-profile-auto": output.isExternal ? "no" : "yes",
             "icc-force-contrast": "no",
+            "target-contrast": targetContrastValue(for: output),
             "target-prim": output.isExternal
                 ? (output.supportsP3 ? "dci-p3" : "bt.709")
                 : (output.supportsP3 ? "display-p3" : "bt.709"),
@@ -2232,7 +2285,7 @@ final class Playback: ObservableObject {
             "hdr-scene-threshold-low": "1",
             "hdr-scene-threshold-high": "3",
             "gamut-mapping-mode": "perceptual",
-            // 4K UHD remux buffering, zero hidden Dolby DRC, comma-separated swresample & CoreAudio integration
+            // 4K UHD remux buffering, zero hidden Dolby DRC, neutral headphone / speaker downmix & CoreAudio integration
             "cache": "yes", "demuxer-max-bytes": "400MiB", "demuxer-max-back-bytes": "100MiB",
             "demuxer-readahead-secs": "30",
             "audio-channels": "auto-safe", "audio-normalize-downmix": "no",
@@ -2260,6 +2313,16 @@ final class Playback: ObservableObject {
             "secondary-sub-visibility": "no",
             "log-file": cache.appendingPathComponent("playback.log").path
         ]
+        // macOS 27 CoreAudio safety: force float PCM on non-bitstream outputs so mono/planar tracks never hit error -50.
+        if !route.bitstream {
+            options["audio-format"] = "float"
+        }
+        // Network resilience for Jellyfin / Emby / Plex / WebDAV / M3U / HTTP streams.
+        if film.isRemote {
+            options["demuxer-lavf-o"] = "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"
+            options["network-timeout"] = "15"
+            options["force-seekable"] = "yes"
+        }
         if let initialVideoCrop { options["video-crop"] = initialVideoCrop }
         if offset > 0 && offset < 95 { options["start"] = "\(offset)%" }
         if hideSubs { options["sid"] = "no" }
@@ -2426,6 +2489,7 @@ final class Playback: ObservableObject {
         subsVisible = true
         captions = chosen.id
         surface.send(["set", "sid", chosen.id])
+        applyStoredSubDelay(for: chosen.id)
         syncNativeSubVisibility()
         updateSpeakerTracking()
         showSyncStatus("What did they say? (Subtitles on for 12s)")
@@ -2443,6 +2507,7 @@ final class Playback: ObservableObject {
             } else {
                 captions = prevTrack
                 surface.send(["set", "sid", prevTrack])
+                applyStoredSubDelay(for: prevTrack)
             }
             syncNativeSubVisibility()
             updateSpeakerTracking()
@@ -2547,7 +2612,8 @@ final class Playback: ObservableObject {
         subsVisible = true
         surface.send(["sub-add", url.path, "select"])
         syncedTrack = nil
-        resetSubDelay()
+        subDelay = 0
+        surface.send(["set", "sub-delay", "0"])
         showSyncStatus("Loaded " + url.lastPathComponent)
     }
 
@@ -2597,7 +2663,8 @@ final class Playback: ObservableObject {
             subsVisible = true
             surface.send(["sub-add", file.path, "select"])
             syncedTrack = nil
-            resetSubDelay()
+            subDelay = 0
+            surface.send(["set", "sub-delay", "0"])
             showSyncStatus("Loaded \(sub.displayLang) subtitles")
         }
     }
@@ -2644,7 +2711,8 @@ final class Playback: ObservableObject {
             subsVisible = true
             surface.send(["sub-add", file.path, "select"])
             syncedTrack = nil
-            resetSubDelay()
+            subDelay = 0
+            surface.send(["set", "sub-delay", "0"])
             showSyncStatus("Auto-loaded \(best.displayLang) subtitles")
         }
     }
@@ -2759,8 +2827,6 @@ final class Playback: ObservableObject {
         let winScreen = surface.window?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
         let output = DisplaySync.resolveOutput(for: winScreen)
 
-        // macOS keeps live `edrHeadroom` near 1.0 until an EDR layer activates, so check `potentialEDRHeadroom`
-        // to engage Metal EDR on frame 1, then scale peak luminance using live headroom once active.
         let canEDR = hdrActive && (output.potentialEDRHeadroom >= 1.4 || output.edrHeadroom >= 1.4)
         let effectiveHeadroom = max(output.edrHeadroom, canEDR ? min(output.potentialEDRHeadroom, 2.0) : 1.0)
         let useHLGEDR = canEDR && isHLGStream
@@ -2780,6 +2846,7 @@ final class Playback: ObservableObject {
             surface.setHDRMetadata(minLuma: minLuma, maxLuma: maxLuma, isHLG: useHLGEDR)
             surface.setColorSpacePQ(usePQEDR, wideGamut: output.supportsP3)
             surface.setEDREnabled(canEDR)
+            surface.send(["set", "target-contrast", targetContrastValue(for: output)])
 
             // ITU-R BT.2408 203-nit SDR reference white scaled by display EDR headroom.
             let edrPeak = min(1600, max(250, Int((effectiveHeadroom * 203.0).rounded())))
@@ -2822,7 +2889,6 @@ final class Playback: ObservableObject {
                 dv5ShaderActive = true
                 dvProfile5Corrected = true
                 surface.send(["change-list", "glsl-shaders", "set", shader])
-                showSyncStatus("Dolby Vision Profile 5 color recovery active")
                 if showSpecs { refreshSpecs() }
             }
         }
@@ -2835,7 +2901,6 @@ final class Playback: ObservableObject {
         guard hasVideo else { return }
         hwdecFallbackTried = true
         surface.send(["set", "hwdec", "no"])
-        showSyncStatus("Switched to software decode for compatibility")
     }
 
     private func updateSleepAssertion(active: Bool) {
@@ -3093,6 +3158,51 @@ final class Playback: ObservableObject {
         return film.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
+    // MARK: - Persistent Per-Track Subtitle Delay Helpers
+
+    private func storedSubDelayMap() -> [String: Double] {
+        defaults.dictionary(forKey: "subdelaymap." + film.key) as? [String: Double] ?? [:]
+    }
+
+    private func saveSubDelay(_ value: Double, for trackID: String) {
+        guard !trackID.isEmpty, trackID != "no" else { return }
+        var map = storedSubDelayMap()
+        if abs(value) >= 0.01 {
+            map[trackID] = value
+            defaults.set(value, forKey: "subdelay." + film.key)
+        } else {
+            map.removeValue(forKey: trackID)
+            defaults.removeObject(forKey: "subdelay." + film.key)
+        }
+        if map.isEmpty {
+            defaults.removeObject(forKey: "subdelaymap." + film.key)
+        } else {
+            defaults.set(map, forKey: "subdelaymap." + film.key)
+        }
+    }
+
+    private func applyStoredSubDelay(for trackID: String) {
+        guard !trackID.isEmpty, trackID != "no" else {
+            subDelay = 0
+            surface.send(["set", "sub-delay", "0"])
+            return
+        }
+        let map = storedSubDelayMap()
+        let saved: Double
+        if let perTrack = map[trackID] {
+            saved = perTrack
+        } else {
+            let legacy = defaults.double(forKey: "subdelay." + film.key)
+            let legacySub = defaults.string(forKey: "sub." + film.key)
+            saved = (legacySub == nil || legacySub == trackID) ? legacy : 0
+        }
+        subDelay = abs(saved) >= 0.01 ? saved : 0
+        surface.send(["set", "sub-delay", String(format: "%.2f", subDelay)])
+        if abs(subDelay) >= 0.01 {
+            syncedTrack = trackID
+        }
+    }
+
     private func applyPreferredAudio() {
         guard !audioPreferenceApplied else { return }
         let audioTracks = tracks.filter { $0.kind == "audio" }
@@ -3185,12 +3295,7 @@ final class Playback: ObservableObject {
                 captions = forced.id
             }
         }
-        let savedSubDelay = defaults.double(forKey: "subdelay." + film.key)
-        if abs(savedSubDelay) >= 0.01 {
-            subDelay = savedSubDelay
-            surface.send(["set", "sub-delay", String(format: "%.2f", savedSubDelay)])
-            syncedTrack = captions
-        }
+        applyStoredSubDelay(for: captions)
     }
 
     private func readVideoAspect() {
@@ -3323,7 +3428,8 @@ final class Playback: ObservableObject {
             subsVisible = (id != "no" && !id.isEmpty)
             if !subsVisible { subtitleText = "" }
             syncedTrack = nil
-            resetSubDelay()
+            // Restore any previously saved delay for this specific subtitle track instead of wiping it.
+            applyStoredSubDelay(for: id)
             syncNativeSubVisibility()
             updateSpeakerTracking()
         }
@@ -3346,13 +3452,18 @@ final class Playback: ObservableObject {
 
     func adjustSubDelay(by delta: Double) {
         subDelay = ((subDelay + delta) * 100).rounded() / 100
-        defaults.set(subDelay, forKey: "subdelay." + film.key)
+        saveSubDelay(subDelay, for: captions)
+        // Lock manual timing adjustments so background auto-sync never overwrites them later.
+        if !captions.isEmpty && captions != "no" {
+            syncedTrack = captions
+            markTrackSyncCached(captions)
+        }
         surface.send(["set", "sub-delay", String(format: "%.2f", subDelay)])
     }
 
     func resetSubDelay() {
         subDelay = 0
-        defaults.removeObject(forKey: "subdelay." + film.key)
+        saveSubDelay(0, for: captions)
         surface.send(["set", "sub-delay", "0"])
     }
 
@@ -3365,8 +3476,8 @@ final class Playback: ObservableObject {
         }
     }
 
-    /// Persistent cache of subtitle tracks already verified by auto-sync for this film
-    /// so reopening a movie never repeats the background sync check.
+    /// Persistent cache of subtitle tracks already verified by auto-sync (or manually adjusted)
+    /// for this film so reopening a movie never repeats the background sync check.
     private func isTrackSyncCached(_ trackID: String) -> Bool {
         let cached = defaults.stringArray(forKey: "subsynced." + film.key) ?? []
         return cached.contains(trackID)
@@ -3437,7 +3548,7 @@ final class Playback: ObservableObject {
                 if abs(delay) >= 0.25 {
                     let rounded = (delay * 10).rounded() / 10
                     subDelay = rounded
-                    defaults.set(rounded, forKey: "subdelay." + film.key)
+                    saveSubDelay(rounded, for: trackID)
                     surface.send(["set", "sub-delay", String(format: "%.1f", rounded)])
                     showSyncStatus(String(format: "Subtitles synced (%+.1f s)", rounded))
                 } else if !automatic {
@@ -4393,8 +4504,6 @@ struct Screening: View {
         return min(desired, maxAllowed)
     }
 
-    /// Detects two-speaker dialogue cues (e.g. "- Are you ready?\n- Always.") so they stay centered
-    /// at the bottom rather than being misattributed to a single speaker's face.
     private func isMultiSpeakerDialogue(_ text: String) -> Bool {
         let lines = text
             .split(whereSeparator: \.isNewline)
@@ -4405,11 +4514,6 @@ struct Screening: View {
         return dashed.count >= 2 || (dashed.count >= 1 && lines.last?.first == "-")
     }
 
-    /// Evaluates an 8-candidate spatial grid around the active speaker (Hu et al. eye-tracking model):
-    /// - Caps line width to ~40% of picture width for tight, fast-to-read blocks near the speaker's mouth.
-    /// - Strictly rejects any candidate that overlaps ANY detected face (with forehead/chin safety padding).
-    /// - Strictly clamps inside screen margins, dual-subtitle top clearance, and HUD bottom clearance.
-    /// - Rewards temporal slot consistency so consecutive lines from the same speaker stay steady.
     private func evaluateSpeakerPlacement(layout: SpeakerLayout,
                                           size: CGSize,
                                           previousSlot: Int?,
@@ -4419,7 +4523,6 @@ struct Screening: View {
               !isMultiSpeakerDialogue(player.subtitleText) else { return nil }
 
         let vRect = videoRect(in: size)
-        // Compact ~40% picture width (Hu et al. eye-tracking study: reduces saccades & improves reading flow).
         let maxTextW = min(480, max(210, min(vRect.width * 0.42, size.width - 64)))
         let fontSize = CGFloat(subSize)
         let avgCharW = max(8, fontSize * 0.55)
@@ -4466,7 +4569,6 @@ struct Screening: View {
             y: vRect.minY + layout.mouthPoint.y * vRect.height
         )
 
-        // Expanded safety envelopes around EVERY face in the frame so subtitles never touch eyes, lips, or chins.
         let protectedFaces: [CGRect] = layout.allFaceBoxes.map { norm in
             let r = toViewRect(norm)
             return r.insetBy(dx: -max(12, r.width * 0.16), dy: -max(14, r.height * 0.18))
@@ -4499,16 +4601,15 @@ struct Screening: View {
         }
 
         let gap: CGFloat = 14
-        // 8-candidate grid around speaker (Hu et al.): lower-center, lower-sides, direct-sides, upper-sides, above.
         let rawCandidates: [(slot: Int, pt: CGPoint, baseBias: CGFloat)] = [
-            (0, CGPoint(x: speakerRect.midX, y: speakerGuard.maxY + gap + estH / 2), 0),                      // Below chin
-            (1, CGPoint(x: speakerGuard.maxX + gap + estW / 2, y: speakerGuard.maxY + estH * 0.25), 14),      // Lower-right
-            (2, CGPoint(x: speakerGuard.minX - gap - estW / 2, y: speakerGuard.maxY + estH * 0.25), 14),      // Lower-left
-            (3, CGPoint(x: speakerGuard.maxX + gap + estW / 2, y: mouthView.y), 24),                          // Right of mouth
-            (4, CGPoint(x: speakerGuard.minX - gap - estW / 2, y: mouthView.y), 24),                          // Left of mouth
-            (5, CGPoint(x: speakerGuard.maxX + gap + estW / 2, y: speakerGuard.minY + estH * 0.25), 42),      // Upper-right
-            (6, CGPoint(x: speakerGuard.minX - gap - estW / 2, y: speakerGuard.minY + estH * 0.25), 42),      // Upper-left
-            (7, CGPoint(x: speakerRect.midX, y: speakerGuard.minY - gap - estH / 2), 54)                      // Above head
+            (0, CGPoint(x: speakerRect.midX, y: speakerGuard.maxY + gap + estH / 2), 0),
+            (1, CGPoint(x: speakerGuard.maxX + gap + estW / 2, y: speakerGuard.maxY + estH * 0.25), 14),
+            (2, CGPoint(x: speakerGuard.minX - gap - estW / 2, y: speakerGuard.maxY + estH * 0.25), 14),
+            (3, CGPoint(x: speakerGuard.maxX + gap + estW / 2, y: mouthView.y), 24),
+            (4, CGPoint(x: speakerGuard.minX - gap - estW / 2, y: mouthView.y), 24),
+            (5, CGPoint(x: speakerGuard.maxX + gap + estW / 2, y: speakerGuard.minY + estH * 0.25), 42),
+            (6, CGPoint(x: speakerGuard.minX - gap - estW / 2, y: speakerGuard.minY + estH * 0.25), 42),
+            (7, CGPoint(x: speakerRect.midX, y: speakerGuard.minY - gap - estH / 2), 54)
         ]
 
         var bestChoice: (slot: Int, center: CGPoint, score: CGFloat)?
@@ -4516,12 +4617,9 @@ struct Screening: View {
             let clamped = clampCenter(cand.pt)
             guard !overlapsAnyFace(clamped) else { continue }
 
-            // Penalize if clamping pushed the candidate far from its ideal spot or far from the mouth.
             let clampShift = hypot(clamped.x - cand.pt.x, clamped.y - cand.pt.y)
             let mouthDist = hypot(clamped.x - mouthView.x, clamped.y - mouthView.y)
-            // Keep strong preference for staying on the same slot across consecutive lines from the same speaker.
             let consistencyBonus: CGFloat = (previousSpeakerID == layout.speakerID && previousSlot == cand.slot) ? -38 : 0
-            // Slight penalty if sitting too close to top edge when lower space is available.
             let highPenalty: CGFloat = clamped.y < size.height * 0.22 ? 22 : 0
             let totalCost = cand.baseBias + clampShift * 0.65 + mouthDist * 0.18 + highPenalty + consistencyBonus
 
@@ -4541,8 +4639,6 @@ struct Screening: View {
         )
     }
 
-    /// Updates the locked subtitle anchor when a new cue begins, a speaker changes, HUD visibility changes,
-    /// or a face enters the current subtitle rectangle—keeping text rock-steady while the viewer reads.
     private func refreshPinnedPlacement(forceRelock: Bool) {
         guard subPlacementMode == "speaker",
               !player.inPiP,
@@ -4574,7 +4670,6 @@ struct Screening: View {
                 layout.speakerBox.midX - existing.speakerCenter.x,
                 layout.speakerBox.midY - existing.speakerCenter.y
             )
-            // Keep subtitle completely stationary mid-sentence unless a face enters it or the speaker moves >11%.
             if !faceCollision && speakerDrift < 0.11 {
                 return
             }

@@ -1519,27 +1519,29 @@ struct Home: View {
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                if groupedVisible.count > 1 {
-                    Menu {
-                        Picker("Sort By", selection: $sortBy) {
-                            Text("Title (A–Z)").tag("title")
-                            Text("Recently Added").tag("recent")
-                            Text("Highest Rated").tag("rating")
-                            Text("Release Year").tag("year")
-                            Text("Shortest First").tag("duration")
+                if !library.films.isEmpty {
+                    if groupedVisible.count > 1 {
+                        Menu {
+                            Picker("Sort By", selection: $sortBy) {
+                                Text("Title (A–Z)").tag("title")
+                                Text("Recently Added").tag("recent")
+                                Text("Highest Rated").tag("rating")
+                                Text("Release Year").tag("year")
+                                Text("Shortest First").tag("duration")
+                            }
+                            .pickerStyle(.inline)
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
                         }
-                        .pickerStyle(.inline)
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down")
-                    }
-                    .help("Sort library")
+                        .help("Sort library")
 
-                    Button(action: pickSurprise) {
-                        Image(systemName: "shuffle")
+                        Button(action: pickSurprise) {
+                            Image(systemName: "shuffle")
+                        }
+                        .help("Pick a random unwatched title")
                     }
-                    .help("Pick a random unwatched title")
+                    DefuseSearchField(query: $search).frame(width: 170)
                 }
-                DefuseSearchField(query: $search).frame(width: 170)
             }
         }
         .preferredColorScheme(.dark)
@@ -1733,7 +1735,7 @@ struct Preferences: View {
             } footer: {
                 Text(activeRoute.bitstream
                     ? "Automatically sends bit-exact Dolby Atmos, TrueHD, and DTS-HD straight to your receiver or soundbar, bypassing Audio MIDI Setup limits."
-                    : "Plays full-range multichannel sound and automatically matches your Audio MIDI Setup hardware format on HDMI/USB receivers, or uses Spatial Audio on AirPods.")
+                    : "Plays full-range multichannel sound and automatically matches your Audio MIDI Setup hardware format on HDMI/USB receivers, or delivers clean neutral audio on AirPods & headphones.")
             }
 
             Section {

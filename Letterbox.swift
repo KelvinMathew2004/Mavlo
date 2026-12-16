@@ -30,8 +30,9 @@ actor Letterbox {
 
     private var activeProbes = Set<String>()
 
+    // Bumped to bars9- so older conservative limit=18 crops that left a 2px DCT hairline recompute cleanly.
     static func cacheFile(for film: Film) -> URL {
-        cache.appendingPathComponent("bars8-\(film.key).json")
+        cache.appendingPathComponent("bars9-\(film.key).json")
     }
 
     private func fileSignature(_ url: URL) -> (size: Int, modified: Date)? {
@@ -109,7 +110,6 @@ actor Letterbox {
         }
 
         let file = Self.cacheFile(for: film)
-        // Quick probe rejects unletterboxed movies in ~1 s without scanning the entire file.
         if let quick = quickInset(for: film.url, stream: info.stream, width: info.width, height: info.height,
                                   duration: info.duration, cacheFile: file), quick == 0 {
             return
@@ -164,7 +164,6 @@ actor Letterbox {
         let inset = min(topMin, bottomMin)
         guard inset >= minimum, inset <= height / 4 else { return 0 }
         guard abs(topMin - bottomMin) <= max(8, height / 90) else { return 0 }
-        // Conservative even-pixel inset so real movie content is never clipped.
         return inset - inset % 2
     }
 
@@ -186,8 +185,9 @@ actor Letterbox {
         task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
         task.qualityOfService = .utility
         let map = stream.map { "0:\($0)" } ?? "0:v:0"
-        // Strict luma limit=18 ensures dark scenes are never mistaken for black bars.
-        let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=18:round=2:skip=0:reset=1,metadata=mode=print:file=-:direct=1"
+        // Limited-range YUV black is Y=16; limit=24 absorbs H.264/HEVC compression ringing (Y=17..23)
+        // along the black-bar seam without touching genuine dark scene detail.
+        let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=24:round=2:skip=0:reset=1,metadata=mode=print:file=-:direct=1"
         task.arguments = ["-nostdin", "-v", "error", "-an", "-sn", "-dn", "-noautorotate",
                           "-ss", String(format: "%.2f", timestamp),
                           "-i", url.path, "-map", map, "-frames:v", "1",
@@ -223,7 +223,7 @@ actor Letterbox {
         task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
         task.qualityOfService = .background
         let map = stream.map { "0:\($0)" } ?? "0:v:0"
-        let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=18:round=2:skip=0:reset=1,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-:direct=1"
+        let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=24:round=2:skip=0:reset=1,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-:direct=1"
         task.arguments = ["-nostdin", "-v", "error", "-an", "-sn", "-dn", "-threads", "4", "-noautorotate",
                           "-skip_frame", "nokey",
                           "-i", url.path, "-map", map, "-filter_threads", "2",
@@ -290,7 +290,6 @@ actor Letterbox {
         let topHits = topValues.filter { $0 <= topMin + tolerance }.count
         let bottomHits = bottomValues.filter { $0 <= bottomMin + tolerance }.count
         guard topHits >= 3, bottomHits >= 3 else { return nil }
-        // Never overshoot the minimum verified bar height so real picture is guaranteed untouched.
         return inset - inset % 2
     }
 }

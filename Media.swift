@@ -3,7 +3,8 @@ import CryptoKit
 
 let defaults = UserDefaults.standard
 let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Defuse")
-let extensions = Set("mkv mp4 m4v mov avi ts mts m2ts webm mpg mpeg wmv flv vob ogv mxf 3gp divx".split(separator:" ").map(String.init))
+// Broad Infuse-class container coverage natively decoded by libmpv / FFmpeg (H.264, HEVC, AV1, VP9, VC-1, MPEG-2, etc.).
+let extensions = Set("mkv mp4 m4v mov avi ts mts m2ts webm mpg mpeg mpe m2v mp2 wmv asf flv f4v vob ogv ogm mxf 3gp divx rmvb wtv iso img strm".split(separator: " ").map(String.init))
 
 struct Film: Identifiable, Hashable, Sendable {
     let url: URL
@@ -22,7 +23,7 @@ struct Film: Identifiable, Hashable, Sendable {
         if let season, let episode { return "S\(season) E\(episode)" }
         return year
     }
-    var key: String { SHA256.hash(data: Data(id.utf8)).map { String(format:"%02x",$0) }.joined() }
+    var key: String { SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined() }
     var frame: URL { cache.appendingPathComponent(key + ".jpg") }
 
     private static func parseFilename(_ rawName: String) -> (title: String, year: String, season: Int?, episode: Int?) {
@@ -76,7 +77,7 @@ struct Film: Identifiable, Hashable, Sendable {
     static func scan(_ paths: [String]) -> [Film] {
         var urls = Set<URL>()
         for path in paths {
-            let root = URL(fileURLWithPath:path)
+            let root = URL(fileURLWithPath: path)
             if !root.hasDirectoryPath {
                 if extensions.contains(root.pathExtension.lowercased()) { urls.insert(root) }
                 continue
@@ -88,7 +89,7 @@ struct Film: Identifiable, Hashable, Sendable {
             )
             while let url = files?.nextObject() as? URL {
                 if extensions.contains(url.pathExtension.lowercased()),
-                   (try? url.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile) == true { urls.insert(url) }
+                   (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true { urls.insert(url) }
             }
         }
         return urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }.map(Film.init)
@@ -416,13 +417,13 @@ actor Artwork {
 
     func still(_ film: Film) -> Data? {
         guard !film.isRemote else { return nil }
-        if let data = try? Data(contentsOf:film.frame) { return data }
-        for time in ["75","2","0"] {
+        if let data = try? Data(contentsOf: film.frame) { return data }
+        for time in ["75", "2", "0"] {
             let task = Process()
-            task.executableURL = URL(fileURLWithPath:"/opt/homebrew/bin/ffmpeg")
-            task.arguments = ["-nostdin","-loglevel","error","-ss",time,"-i",film.id,"-frames:v","1","-vf","scale=1280:-2","-q:v","3","-y",film.frame.path]
+            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.arguments = ["-nostdin", "-loglevel", "error", "-ss", time, "-i", film.id, "-frames:v", "1", "-vf", "scale=1280:-2", "-q:v", "3", "-y", film.frame.path]
             do { try task.run(); task.waitUntilExit() } catch { return nil }
-            if let data = try? Data(contentsOf:film.frame), !data.isEmpty { return data }
+            if let data = try? Data(contentsOf: film.frame), !data.isEmpty { return data }
         }
         return nil
     }
@@ -542,16 +543,16 @@ actor Artwork {
             }
         }
         if hit == nil {
-            var url = URLComponents(string:"https://api.themoviedb.org/3/search/" + (movie ? "movie":"tv"))!
-            var items = [URLQueryItem(name:"query",value:film.title)]
-            if movie && !film.year.isEmpty { items.append(URLQueryItem(name:"year",value:film.year)) }
+            var url = URLComponents(string: "https://api.themoviedb.org/3/search/" + (movie ? "movie" : "tv"))!
+            var items = [URLQueryItem(name: "query", value: film.title)]
+            if movie && !film.year.isEmpty { items.append(URLQueryItem(name: "year", value: film.year)) }
             url.queryItems = items
             struct Results: Decodable { let results: [Match] }
-            var request = URLRequest(url:url.url!)
-            request.setValue("Bearer " + token, forHTTPHeaderField:"Authorization")
-            let (data,response) = try await URLSession.shared.data(for:request)
+            var request = URLRequest(url: url.url!)
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            let (data, response) = try await URLSession.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-            hit = try JSONDecoder().decode(Results.self,from:data).results.first
+            hit = try JSONDecoder().decode(Results.self, from: data).results.first
         }
         guard var hit else { return nil }
         let result = await logo(id: hit.id, movie: movie, token: token)
@@ -569,7 +570,7 @@ actor Artwork {
             hit.details_checked = true
             hit.credits_checked = true
         }
-        try JSONEncoder().encode(hit).write(to:file,options:.atomic)
+        try JSONEncoder().encode(hit).write(to: file, options: .atomic)
         return hit
     }
 }

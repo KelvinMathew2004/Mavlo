@@ -83,7 +83,7 @@ static NSString *const kMetalShadersSource =
  "                           texture2d<half> videoTex [[texture(0)]],\n"
  "                           sampler linearSamp [[sampler(0)]],\n"
  "                           constant AmbientUniforms &u [[buffer(0)]]) {\n"
- "    float2 uv = u.rect.xy + clamp(in.uv, float2(0.008), float2(0.992)) * u.rect.zw;\n"
+ "    float2 uv = u.rect.xy + clamp(in.uv, float2(0.012), float2(0.988)) * u.rect.zw;\n"
  "    float3 c = float3(videoTex.sample(linearSamp, uv).rgb);\n"
  "    return half4(half3(max(c, float3(0.0))), half(1.0));\n"
  "}\n"
@@ -115,20 +115,26 @@ static NSString *const kMetalShadersSource =
  "                           texture2d<half> blurFar  [[texture(2)]],\n"
  "                           sampler linearSamp [[sampler(0)]],\n"
  "                           constant AmbientUniforms &u [[buffer(0)]]) {\n"
- "    float2 rel = (in.uv - u.rect.xy) / max(u.rect.zw, float2(0.0001));\n"
+ "    float2 rectMin = u.rect.xy;\n"
+ "    float2 rectMax = u.rect.xy + u.rect.zw;\n"
+ "    float2 rel = (in.uv - rectMin) / max(u.rect.zw, float2(0.0001));\n"
  "    if (rel.x >= 0.0 && rel.x <= 1.0 && rel.y >= 0.0 && rel.y <= 1.0) {\n"
- "        float2 px = 1.5 / max(u.screenSize, float2(1.0));\n"
- "        float2 safeUV = clamp(in.uv, u.rect.xy + px, u.rect.xy + u.rect.zw - px);\n"
+ "        // Clamp 2 physical pixels inside the verified active video box so mpv's\n"
+ "        // viewport edge filter can never bleed a 1-2px dark hairline at the seam.\n"
+ "        float2 px = 2.0 / max(u.screenSize, float2(1.0));\n"
+ "        float2 safeUV = clamp(in.uv, rectMin + px, rectMax - px);\n"
  "        return half4(videoTex.sample(linearSamp, safeUV).rgb, half(1.0));\n"
  "    }\n"
- "    float padX = u.rect.x;\n"
- "    float padY = u.rect.y;\n"
- "    float dx = (padX > 0.0005)\n"
- "        ? ((in.uv.x < padX) ? (padX - in.uv.x) / padX : max(0.0, in.uv.x - (1.0 - padX)) / padX)\n"
- "        : 0.0;\n"
- "    float dy = (padY > 0.0005)\n"
- "        ? ((in.uv.y < padY) ? (padY - in.uv.y) / padY : max(0.0, in.uv.y - (1.0 - padY)) / padY)\n"
- "        : 0.0;\n"
+ "    float leftPad = rectMin.x;\n"
+ "    float rightPad = max(0.0, 1.0 - rectMax.x);\n"
+ "    float topPad = rectMin.y;\n"
+ "    float bottomPad = max(0.0, 1.0 - rectMax.y);\n"
+ "    float dx = 0.0;\n"
+ "    if (in.uv.x < rectMin.x && leftPad > 0.0005) dx = (rectMin.x - in.uv.x) / leftPad;\n"
+ "    else if (in.uv.x > rectMax.x && rightPad > 0.0005) dx = (in.uv.x - rectMax.x) / rightPad;\n"
+ "    float dy = 0.0;\n"
+ "    if (in.uv.y < rectMin.y && topPad > 0.0005) dy = (rectMin.y - in.uv.y) / topPad;\n"
+ "    else if (in.uv.y > rectMax.y && bottomPad > 0.0005) dy = (in.uv.y - rectMax.y) / bottomPad;\n"
  "    float dist = max(dx, dy);\n"
  "    float2 m = rel;\n"
  "    if (m.x < 0.0) m.x = -m.x * 0.55;\n"
@@ -700,6 +706,54 @@ enableBitstream:(BOOL)enableBitstream
     return 0.0;
 }
 
+/// Computes the exact pixel-accurate active video rectangle inside `ioSurface` using mpv's
+/// `osd-dimensions` margins, trimming 2 physical pixels inward on padded edges so zero
+/// dark hairline ever separates the cropped movie from the Metal ambient glow.
+- (void)computeActiveVideoRectForWidth:(int)width height:(int)height outRect:(float[4])outRect {
+    double osdW = 0.0, osdH = 0.0;
+    double ml = 0.0, mr = 0.0, mt = 0.0, mb = 0.0;
+    if (player &&
+        mpv_get_property(player, "osd-dimensions/w", MPV_FORMAT_DOUBLE, &osdW) >= 0 &&
+        mpv_get_property(player, "osd-dimensions/h", MPV_FORMAT_DOUBLE, &osdH) >= 0 &&
+        osdW > 0.0 && osdH > 0.0 &&
+        mpv_get_property(player, "osd-dimensions/ml", MPV_FORMAT_DOUBLE, &ml) >= 0 &&
+        mpv_get_property(player, "osd-dimensions/mr", MPV_FORMAT_DOUBLE, &mr) >= 0 &&
+        mpv_get_property(player, "osd-dimensions/mt", MPV_FORMAT_DOUBLE, &mt) >= 0 &&
+        mpv_get_property(player, "osd-dimensions/mb", MPV_FORMAT_DOUBLE, &mb) >= 0) {
+        double activeW = osdW - ml - mr;
+        double activeH = osdH - mt - mb;
+        if (activeW > 16.0 && activeH > 16.0) {
+            double trimX = (ml > 1.0 || mr > 1.0) ? 2.5 : 0.0;
+            double trimY = (mt > 1.0 || mb > 1.0) ? 2.5 : 0.0;
+            double x = fmax(0.0, (ml + trimX) / osdW);
+            double y = fmax(0.0, (mt + trimY) / osdH);
+            double r = fmin(1.0, (osdW - mr - trimX) / osdW);
+            double b = fmin(1.0, (osdH - mb - trimY) / osdH);
+            if (r > x + 0.05 && b > y + 0.05) {
+                outRect[0] = (float)x;
+                outRect[1] = (float)y;
+                outRect[2] = (float)(r - x);
+                outRect[3] = (float)(b - y);
+                return;
+            }
+        }
+    }
+
+    double va = [self videoAspect];
+    double wa = (double)width / (double)height;
+    float padX = 0.0f, padY = 0.0f;
+    if (va > 0.2) {
+        if (va > wa * 1.004) padY = (float)fmin(0.45, fmax(0.0, (1.0 - (wa / va)) * 0.5));
+        else if (wa > va * 1.004) padX = (float)fmin(0.45, fmax(0.0, (1.0 - (va / wa)) * 0.5));
+    }
+    float trimX = (padX > 0.001f) ? (2.5f / (float)width) : 0.0f;
+    float trimY = (padY > 0.001f) ? (2.5f / (float)height) : 0.0f;
+    outRect[0] = padX + trimX;
+    outRect[1] = padY + trimY;
+    outRect[2] = fmaxf(0.05f, 1.0f - 2.0f * (padX + trimX));
+    outRect[3] = fmaxf(0.05f, 1.0f - 2.0f * (padY + trimY));
+}
+
 - (void)scheduleRender {
     if (atomic_load(&shuttingDown)) return;
     bool expected = false;
@@ -750,8 +804,7 @@ enableBitstream:(BOOL)enableBitstream
 
     if (![self ensureIOSurfaceWidth:width height:height]) return;
 
-    // 1. Render crisp mpv frame into the zero-copy 16-bit half-float IOSurface on renderQueue
-    //    (mpv's initial OpenGL shader compilation happens here without stalling SwiftUI animations).
+    // 1. Render crisp mpv frame into the zero-copy 16-bit half-float IOSurface on renderQueue.
     CGLSetCurrentContext(cglContext);
     mpv_render_context_update(renderer);
     int flip = 0; // Top-down memory layout matches Metal texture coordinates directly.
@@ -762,7 +815,6 @@ enableBitstream:(BOOL)enableBitstream
         {0}
     };
     mpv_render_context_render(renderer, params);
-    // Ensure GL writes complete before Metal samples the shared IOSurface (prevents cross-queue flicker).
     glFinish();
     CGLSetCurrentContext(NULL);
 
@@ -775,16 +827,15 @@ enableBitstream:(BOOL)enableBitstream
         id<MTLCommandBuffer> cmdBuf = [commandQueue commandBuffer];
         if (!cmdBuf) return;
 
-        double va = [self videoAspect];
-        double wa = (double)width / (double)height;
-        float padX = 0.0f, padY = 0.0f;
-        if (va > 0.2) {
-            if (va > wa * 1.004) padY = (float)fmin(0.45, fmax(0.0, (1.0 - (wa / va)) * 0.5));
-            else if (wa > va * 1.004) padX = (float)fmin(0.45, fmax(0.0, (1.0 - (va / wa)) * 0.5));
-        }
+        float activeRect[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        [self computeActiveVideoRectForWidth:width height:height outRect:activeRect];
+        BOOL hasMargins = (activeRect[0] > 0.002f ||
+                           activeRect[1] > 0.002f ||
+                           (1.0f - (activeRect[0] + activeRect[2])) > 0.002f ||
+                           (1.0f - (activeRect[1] + activeRect[3])) > 0.002f);
 
         BOOL useAmbient = ambientEnabled &&
-                          (padX > 0.002f || padY > 0.002f) &&
+                          hasMargins &&
                           pipeExtract && pipeBlur && pipeCompose &&
                           blurA1 && blurA2 && blurB1 && blurB2;
 
@@ -798,10 +849,10 @@ enableBitstream:(BOOL)enableBitstream
                                      uniforms:NULL];
         } else {
             AmbientUniforms u = {0};
-            u.rect[0] = padX;
-            u.rect[1] = padY;
-            u.rect[2] = 1.0f - 2.0f * padX;
-            u.rect[3] = 1.0f - 2.0f * padY;
+            u.rect[0] = activeRect[0];
+            u.rect[1] = activeRect[1];
+            u.rect[2] = activeRect[2];
+            u.rect[3] = activeRect[3];
             u.screenSize[0] = (float)width;
             u.screenSize[1] = (float)height;
             u.brightness = ambientBrightness;
@@ -846,10 +897,10 @@ enableBitstream:(BOOL)enableBitstream
             (now - lastSnapshotTime >= 0.125) &&
             [self ensureSnapshotTexture]) {
             AmbientUniforms snapU = {0};
-            snapU.rect[0] = padX;
-            snapU.rect[1] = padY;
-            snapU.rect[2] = 1.0f - 2.0f * padX;
-            snapU.rect[3] = 1.0f - 2.0f * padY;
+            snapU.rect[0] = activeRect[0];
+            snapU.rect[1] = activeRect[1];
+            snapU.rect[2] = activeRect[2];
+            snapU.rect[3] = activeRect[3];
             [self encodePassWithCommandBuffer:cmdBuf
                                        target:snapshotTex
                                      pipeline:pipeSnapshot
