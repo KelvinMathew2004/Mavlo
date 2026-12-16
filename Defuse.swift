@@ -224,6 +224,167 @@ struct PlayTriangleShape: Shape {
     }
 }
 
+/// Animated rising liquid surface used to fill the Defuse logo on app launch.
+private struct LiquidWaveShape: Shape {
+    var progress: CGFloat
+    var phase: CGFloat
+    var amplitude: CGFloat
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(progress, phase) }
+        set {
+            progress = newValue.first
+            phase = newValue.second
+        }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let clamped = max(0, min(1.06, progress))
+        let baseY = rect.height * (1.0 - clamped)
+        let waveAmp = amplitude * (1.0 - min(1.0, max(0.0, (clamped - 0.85) / 0.20)))
+        var path = Path()
+        path.move(to: CGPoint(x: 0, y: rect.height))
+        path.addLine(to: CGPoint(x: 0, y: baseY))
+        let steps = 40
+        for i in 0...steps {
+            let x = rect.width * CGFloat(i) / CGFloat(steps)
+            let norm = x / max(1, rect.width)
+            let y = baseY
+                + sin(norm * .pi * 2.4 + phase) * waveAmp
+                + cos(norm * .pi * 4.2 - phase * 1.35) * (waveAmp * 0.42)
+            path.addLine(to: CGPoint(x: x, y: y))
+        }
+        path.addLine(to: CGPoint(x: rect.width, y: rect.height))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Cinematic launch screen: zooms into the glass Defuse logo while molten amber liquid fills it,
+/// then fades the background away to reveal the loaded library smoothly (preventing any empty-state flash).
+private struct LaunchSplashView: View {
+    let isReady: Bool
+    let onFinished: () -> Void
+
+    @State private var startDate = Date()
+    @State private var revealStarted = false
+    @State private var bgOpacity: Double = 1.0
+    @State private var logoScale: CGFloat = 0.84
+    @State private var logoOpacity: Double = 1.0
+
+    private func triggerRevealIfReady(elapsed: TimeInterval) {
+        guard !revealStarted, isReady, elapsed >= 0.78 else { return }
+        revealStarted = true
+        withAnimation(.easeInOut(duration: 0.44)) {
+            bgOpacity = 0.0
+        }
+        withAnimation(.easeIn(duration: 0.40)) {
+            logoScale = 1.28
+            logoOpacity = 0.0
+        }
+        Task {
+            try? await Task.sleep(for: .milliseconds(460))
+            onFinished()
+        }
+    }
+
+    var body: some View {
+        TimelineView(.animation) { timeline in
+            let elapsed = max(0, timeline.date.timeIntervalSince(startDate))
+            let rawFill = min(1.0, elapsed / 0.72)
+            let easedFill = 1.0 - pow(1.0 - rawFill, 2.3)
+            let fillLevel = CGFloat(easedFill * 1.05)
+            let phase = CGFloat(elapsed * 6.4)
+            let activeScale: CGFloat = revealStarted ? logoScale : (0.84 + 0.18 * CGFloat(easedFill))
+
+            ZStack {
+                ZStack {
+                    ink
+                    RadialGradient(
+                        colors: [
+                            Color(red: 1.0, green: 0.48, blue: 0.04).opacity(0.18 * Double(easedFill)),
+                            Color.clear
+                        ],
+                        center: .center,
+                        startRadius: 10,
+                        endRadius: 320
+                    )
+                }
+                .ignoresSafeArea()
+                .opacity(bgOpacity)
+
+                ZStack {
+                    // Subtle glass play-triangle body
+                    PlayTriangleShape()
+                        .fill(Color.white.opacity(0.05))
+                        .overlay(
+                            PlayTriangleShape()
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.32), .white.opacity(0.08), .white.opacity(0.22)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    style: StrokeStyle(lineWidth: 10, lineCap: .round, lineJoin: .round)
+                                )
+                        )
+
+                    // Rising glowing molten-amber liquid masked cleanly inside the play logo
+                    ZStack {
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.90, green: 0.28, blue: 0.01),
+                                Color(red: 1.00, green: 0.48, blue: 0.04),
+                                Color(red: 1.00, green: 0.74, blue: 0.24)
+                            ],
+                            startPoint: .bottom,
+                            endPoint: .top
+                        )
+                        .mask(
+                            LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 7.5)
+                        )
+
+                        // Soft secondary wave crest for depth
+                        Color.white.opacity(0.22)
+                            .mask(
+                                LiquidWaveShape(progress: max(0, fillLevel - 0.03), phase: -phase * 0.85 + 1.4, amplitude: 5.5)
+                            )
+                    }
+                    .mask(PlayTriangleShape())
+                    .shadow(color: amber.opacity(0.65 * Double(easedFill)), radius: 22)
+
+                    // Specular top-left glass reflection along the tube rim
+                    PlayTriangleShape()
+                        .stroke(
+                            LinearGradient(
+                                colors: [.white.opacity(0.68), .clear, .white.opacity(0.20)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
+                        )
+                        .offset(x: -1.5, y: -1.5)
+                        .blendMode(.screen)
+                }
+                .frame(width: 132, height: 132)
+                .scaleEffect(activeScale)
+                .opacity(logoOpacity)
+                .shadow(color: .black.opacity(0.55), radius: 24, y: 8)
+            }
+            .onChange(of: timeline.date) { _, _ in
+                triggerRevealIfReady(elapsed: elapsed)
+            }
+        }
+        .allowsHitTesting(!revealStarted)
+        .onChange(of: isReady) { _, ready in
+            if ready {
+                triggerRevealIfReady(elapsed: Date().timeIntervalSince(startDate))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 /// Fluid glowing amber liquid flowing inside a translucent glass play-triangle tube.
 struct DefuseLoader: View {
     var size: CGFloat = 56
@@ -553,10 +714,87 @@ private struct LibraryGroup: Identifiable, Equatable {
     let active: Film
 
     var badgeText: String? {
+        if active.isBluRayDisc { return "Blu-ray" }
         guard isShow else { return nil }
         let seasons = Set(episodes.compactMap(\.season)).count
         if seasons > 1 { return "\(seasons) Seasons" }
         return "\(episodes.count) \(episodes.count == 1 ? "Episode" : "Episodes")"
+    }
+}
+
+/// Blu-ray BDMV Disc Title Picker (Main Feature, Alternate Cuts, and Bonus Extras parsed from .mpls playlists).
+private struct BluRayDrawer: View {
+    @ObservedObject var library: Library
+    let film: Film
+    let discTitle: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(discTitle).font(.title2.bold())
+                    Text("\(film.bluRayTitles.count) Blu-ray playlists detected")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(film.bluRayTitles) { item in
+                        Button {
+                            dismiss()
+                            library.play(film, restart: !item.isMainFeature, bluRayTitle: item)
+                        } label: {
+                            HStack(spacing: 14) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color.white.opacity(item.isMainFeature ? 0.14 : 0.06))
+                                        .frame(width: 58, height: 38)
+                                    Image(systemName: item.isMainFeature ? "opticaldisc.fill" : "film")
+                                        .font(.headline)
+                                        .foregroundStyle(item.isMainFeature ? amber : .white.opacity(0.8))
+                                }
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                    let segs = item.streamPaths.count
+                                    let chs = item.chapters.count
+                                    Text("Playlist #\(item.id) · \(segs) \(segs == 1 ? "segment" : "segments")\(chs > 0 ? " · \(chs) chapters" : "")")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "play.circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(item.isMainFeature ? amber : .white.opacity(0.75))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .fill(Color.white.opacity(item.isMainFeature ? 0.10 : 0.04))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .strokeBorder(item.isMainFeature ? amber.opacity(0.55) : .white.opacity(0.08), lineWidth: 1)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 520, height: 420)
+        .preferredColorScheme(.dark)
+        .tint(.orange)
     }
 }
 
@@ -957,6 +1195,7 @@ struct Home: View {
     @ObservedObject var library: Library
     @State private var ratingOpen = false
     @State private var episodesOpen = false
+    @State private var bluRayOpen = false
     @State private var castOpen = false
     @State private var pendingDelete: [Film] = []
     @State private var pendingDeleteTitle = ""
@@ -1002,6 +1241,9 @@ struct Home: View {
             } else if token == "4k" || token == "uhd" {
                 if !film.url.lastPathComponent.lowercased().contains("2160") &&
                    !film.url.lastPathComponent.lowercased().contains("4k") { return false }
+                matchedSmart = true
+            } else if token == "bluray" || token == "blu-ray" || token == "bdmv" {
+                if !film.isBluRayDisc { return false }
                 matchedSmart = true
             } else if token == "top" || token == "best" || token == "rated" {
                 if (match?.vote_average ?? 0) < 7.5 { return false }
@@ -1142,6 +1384,7 @@ struct Home: View {
 
     private func heroMeta(for film: Film, match: Match?) -> String {
         var parts = [String]()
+        if film.isBluRayDisc { parts.append("Blu-ray Disc") }
         if let genres = match?.genreNames, !genres.isEmpty {
             parts.append(genres.joined(separator: ", "))
         }
@@ -1153,7 +1396,7 @@ struct Home: View {
             parts.append(film.year)
         }
         let stored = defaults.double(forKey: "duration." + film.key)
-        let seconds = durations[film.id] ?? (stored > 0 ? stored : nil)
+        let seconds = durations[film.id] ?? (stored > 0 ? stored : film.remoteDuration)
         if let seconds, let formatted = formatDuration(seconds) {
             parts.append(formatted)
         }
@@ -1272,6 +1515,21 @@ struct Home: View {
                     .buttonStyle(.glassProminent).buttonBorderShape(.capsule).tint(.orange)
                     .keyboardShortcut(.return, modifiers: [])
                 }
+                if film.isBluRayDisc && film.bluRayTitles.count > 1 {
+                    Button { bluRayOpen = true } label: {
+                        Label("Titles", systemImage: "opticaldisc")
+                            .frame(minHeight: 24)
+                    }
+                    .buttonStyle(.glass).buttonBorderShape(.capsule)
+                    .help("Choose Main Feature, Alternate Cuts, or Extras")
+                    .sheet(isPresented: $bluRayOpen) {
+                        BluRayDrawer(
+                            library: library,
+                            film: film,
+                            discTitle: match?.title ?? match?.name ?? film.title
+                        )
+                    }
+                }
                 if episodes.count > 1 {
                     Button { episodesOpen = true } label: {
                         Label("Episodes", systemImage: "list.bullet.rectangle")
@@ -1318,7 +1576,7 @@ struct Home: View {
                     }
                     if !film.isRemote {
                         Button {
-                            NSWorkspace.shared.activateFileViewerSelecting([film.url])
+                            NSWorkspace.shared.activateFileViewerSelecting([film.bdmvRoot ?? film.url])
                         } label: {
                             Label("Reveal in Finder", systemImage: "folder")
                         }
@@ -1402,7 +1660,10 @@ struct Home: View {
                     Text(library.message).foregroundStyle(amber).padding(.top, 64)
                 }
                 Spacer(minLength: 0)
-                if library.films.isEmpty {
+                if !library.initialScanDone {
+                    Color.clear
+                    Spacer()
+                } else if library.films.isEmpty {
                     Button("Add movies or folders", action: library.browse)
                         .buttonStyle(.borderedProminent).tint(amber).foregroundStyle(.black).controlSize(.large)
                     Spacer()
@@ -1452,7 +1713,7 @@ struct Home: View {
                                     }
                                     if !film.isRemote {
                                         Button {
-                                            NSWorkspace.shared.activateFileViewerSelecting([film.url])
+                                            NSWorkspace.shared.activateFileViewerSelecting([film.bdmvRoot ?? film.url])
                                         } label: {
                                             Label("Reveal in Finder", systemImage: "folder")
                                         }
@@ -1595,6 +1856,9 @@ struct Preferences: View {
     @AppStorage("disableAutoSyncSubs") var disableAutoSyncSubs = false
     @AppStorage("audioMode") var audioMode = "auto"
     @AppStorage("preferredAudioDevice") var preferredAudioDevice = "auto"
+    @AppStorage("enableSpatialAudio") var enableSpatialAudio = true
+    @AppStorage("enableDACIntegerMode") var enableDACIntegerMode = true
+    @AppStorage("enableCloudSync") var enableCloudSync = true
     @AppStorage("audioLanguage") var audioLanguage = "eng,en"
     @AppStorage("language") var language = "eng,en"
     @AppStorage("size") var size = 28
@@ -1654,6 +1918,20 @@ struct Preferences: View {
         )
     }
 
+    private var audioLanguageBinding: Binding<String> {
+        Binding(
+            get: { PreferredLanguage.normalizedTag(for: audioLanguage) },
+            set: { audioLanguage = $0 }
+        )
+    }
+
+    private var subtitleLanguageBinding: Binding<String> {
+        Binding(
+            get: { PreferredLanguage.normalizedTag(for: language) },
+            set: { language = $0 }
+        )
+    }
+
     private var pictureTab: some View {
         Form {
             Section {
@@ -1672,7 +1950,7 @@ struct Preferences: View {
             } header: {
                 Text("Cinema")
             } footer: {
-                Text("Automatically adapts color, HDR/EDR, and 24 fps cadence to any HDMI projector, TV (including mirrored displays), or MacBook Pro XDR screen. Motion smoothing stays off by default for pure director-intended film cadence.")
+                Text("Automatically adapts color, HDR10+ / Dolby Vision RPU scene metadata, EDR headroom, and 24 fps cadence to any HDMI projector, TV (including mirrored displays), or MacBook Pro XDR screen.")
             }
 
             Section("Widescreen & Ambient") {
@@ -1722,24 +2000,34 @@ struct Preferences: View {
                     }
                 }
                 if let dev = activeRoute.device {
-                    LabeledContent("Audio MIDI Setup") {
+                    LabeledContent("Active Output") {
                         Text(activeRoute.bitstream
                              ? "\(dev.name) · \(dev.bitstreamSummary)"
                              : "\(dev.name) · \(dev.midiSummary)")
                             .foregroundStyle(.secondary)
                     }
                 }
-                TextField("Preferred language", text: $audioLanguage)
+                Picker("Preferred language", selection: audioLanguageBinding) {
+                    ForEach(PreferredLanguage.all) { lang in
+                        Text(lang.name).tag(lang.codes)
+                    }
+                }
+                Toggle("AirPods Spatial Audio (5.1 / 7.1 / Atmos)", isOn: $enableSpatialAudio)
+                Toggle("Audiophile USB DAC Integer Mode", isOn: $enableDACIntegerMode)
             } header: {
                 Text("Audio")
             } footer: {
                 Text(activeRoute.bitstream
-                    ? "Automatically sends bit-exact Dolby Atmos, TrueHD, and DTS-HD straight to your receiver or soundbar, bypassing Audio MIDI Setup limits."
-                    : "Plays full-range multichannel sound and automatically matches your Audio MIDI Setup hardware format on HDMI/USB receivers, or delivers clean neutral audio on AirPods & headphones.")
+                    ? "Automatically sends bit-exact Dolby Atmos, TrueHD, and DTS-HD straight to your receiver or soundbar. AirPods automatically switch to native Spatial Audio and USB DACs engage bit-perfect Integer Hog Mode."
+                    : "Automatically switches between HDMI Atmos bitstream, native Apple Spatial Audio on AirPods, Integer Hog Mode on USB DACs, and pure neutral stereo on wired headphones.")
             }
 
             Section {
-                TextField("Preferred language", text: $language)
+                Picker("Preferred language", selection: subtitleLanguageBinding) {
+                    ForEach(PreferredLanguage.all) { lang in
+                        Text(lang.name).tag(lang.codes)
+                    }
+                }
                 Picker("Position", selection: $subPlacementMode) {
                     Text("Default").tag("screen")
                     Text("Picture").tag("picture")
@@ -1785,7 +2073,7 @@ struct Preferences: View {
             } footer: {
                 Text(
                     subPlacementMode == "speaker"
-                        ? "Uses on-device Apple Vision to detect mouth movement and position subtitles near the active speaker (falls back to bottom of screen when no speaker is visible)."
+                        ? "Uses on-device Apple Vision to detect mouth movement and position subtitles near the active speaker without covering faces or clipping off-screen."
                         : (subPlacementMode == "picture"
                             ? "Measures height from the bottom edge of the visible movie frame after black bars are removed."
                             : "Standard subtitle placement measured from the bottom of the screen. Switch anytime while watching.")
@@ -1797,6 +2085,23 @@ struct Preferences: View {
 
     private var accountsTab: some View {
         Form {
+            Section {
+                Toggle("Sync watch progress, ratings & delays", isOn: $enableCloudSync)
+                HStack {
+                    LabeledContent("Sync Engine") {
+                        Text(library.cloudSyncStatus.isEmpty ? "Checking…" : library.cloudSyncStatus)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Sync Now") { library.syncCloudNow() }
+                        .disabled(!enableCloudSync)
+                }
+            } header: {
+                Text("iCloud Sync")
+            } footer: {
+                Text("Uses CloudKit Private Database on Xcode-signed builds and automatically falls back to iCloud Drive on local builds.")
+            }
+
             Section {
                 SecureField("TMDB read token", text: $token)
                     .onSubmit { _ = save() }
@@ -1887,10 +2192,11 @@ struct Preferences: View {
     }
 
     private var libraryTab: some View {
-        Form {
-            Section("Watched Folders") {
+        let needsKey = newServerKind == .jellyfin || newServerKind == .emby || newServerKind == .plex
+        return Form {
+            Section("Watched Folders & Blu-ray Discs") {
                 if library.roots.isEmpty {
-                    Text("No folders added yet.").foregroundStyle(.secondary)
+                    Text("No folders added yet. Local movies, TV shows, and Blu-ray BDMV folders are supported.").foregroundStyle(.secondary)
                 } else {
                     ForEach(library.roots, id: \.self) { root in
                         HStack {
@@ -1913,13 +2219,14 @@ struct Preferences: View {
 
             Section {
                 if library.servers.isEmpty {
-                    Text("Connect Jellyfin, Emby, Plex, WebDAV, or an M3U playlist URL to stream your shows and movies seamlessly.")
+                    Text("Connect Jellyfin, Emby, Plex, SMB NAS shares, WebDAV, or an M3U playlist URL to stream your shows and movies seamlessly.")
                         .foregroundStyle(.secondary)
                         .font(.caption)
                 } else {
                     ForEach(library.servers) { server in
                         HStack {
-                            Image(systemName: "server.rack").foregroundStyle(.orange)
+                            Image(systemName: server.kind == .smb ? "externaldrive.connected.to.line.below" : "server.rack")
+                                .foregroundStyle(.orange)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(server.name.isEmpty ? server.kind.rawValue : server.name)
                                 Text("\(server.kind.rawValue) · \(server.baseURL)")
@@ -1941,15 +2248,18 @@ struct Preferences: View {
                     }
                 }
                 TextField(
-                    newServerKind == .m3u
-                        ? "Playlist URL (e.g. https://example.com/movies.m3u8)"
-                        : (newServerKind == .webdav ? "WebDAV URL (e.g. https://nas.local/movies)" : "Server URL (e.g. http://192.168.1.10:8096)"),
+                    newServerKind == .smb
+                        ? "SMB Share (e.g. smb://nas.local/Movies)"
+                        : (newServerKind == .m3u
+                            ? "Playlist URL (e.g. https://example.com/movies.m3u8)"
+                            : (newServerKind == .webdav ? "WebDAV URL (e.g. https://nas.local/movies)" : "Server URL (e.g. http://192.168.1.10:8096)")),
                     text: $newServerURL
                 )
                 SecureField(
                     newServerKind == .plex ? "Plex Token" :
+                    (newServerKind == .smb ? "Username:Password (optional for Guest)" :
                     (newServerKind == .webdav ? "Username:Password (optional)" :
-                    (newServerKind == .m3u ? "Bearer Token (optional)" : "API Key")),
+                    (newServerKind == .m3u ? "Bearer Token (optional)" : "API Key"))),
                     text: $newServerKey
                 )
                 TextField("Label (optional)", text: $newServerName)
@@ -1966,10 +2276,9 @@ struct Preferences: View {
                     newServerKey = ""
                 }
                 .disabled(newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                          ((newServerKind != .m3u && newServerKind != .webdav) &&
-                           newServerKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                          (needsKey && newServerKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             } header: {
-                Text("Media Servers & Playlists")
+                Text("Media Servers, SMB Shares & Playlists")
             }
 
             Section("Playback Shortcuts") {
@@ -2007,13 +2316,14 @@ struct Preferences: View {
             Tab("Accounts", systemImage: "person.crop.circle") { accountsTab }
             Tab("Library", systemImage: "folder") { libraryTab }
         }
-        .frame(width: 520, height: 470)
+        .frame(width: 530, height: 500)
         .tint(.orange)
         .onAppear {
             audioDevices = CoreAudioProbe.allOutputDevices()
             token = Vault.read("tmdb")
             omdb = Vault.read("omdb")
             client = defaults.string(forKey: "client") ?? ""
+            Task { library.cloudSyncStatus = await CloudSyncManager.shared.statusLabel() }
         }
         .onDisappear { _ = save() }
     }
@@ -2021,17 +2331,24 @@ struct Preferences: View {
 
 @main struct Defuse: App {
     @StateObject var library = Library()
+    @State private var showLaunchSplash = true
     @State private var streamPrompt = false
     @State private var streamURLText = ""
     @State private var streamTitleText = ""
     init() { try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true) }
     var body: some Scene {
         Window("Defuse", id: "main") {
-            Group {
+            ZStack {
                 if let playback = library.playback {
                     Screening(player: playback)
                 } else {
                     Home(library: library)
+                }
+                if showLaunchSplash {
+                    LaunchSplashView(isReady: library.initialScanDone) {
+                        showLaunchSplash = false
+                    }
+                    .zIndex(100)
                 }
             }
             .frame(minWidth: 950, minHeight: 680)

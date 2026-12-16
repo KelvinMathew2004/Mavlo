@@ -123,6 +123,7 @@ enum AutomaticDeviceEnvironment {
 @MainActor
 final class Library: ObservableObject {
     @Published var films = [Film]()
+    @Published var initialScanDone = false
     @Published var selected: Film?
     @Published var info = [String: Match]()
     @Published var progress = [String: Double]()
@@ -131,6 +132,7 @@ final class Library: ObservableObject {
     @Published var message = ""
     @Published var rating = 0
     @Published var hardwareSummary = ""
+    @Published var cloudSyncStatus = ""
     let trakt = Trakt()
     @Published var generation = 0
     @Published private(set) var roots = defaults.stringArray(forKey: "roots") ?? []
@@ -181,6 +183,17 @@ final class Library: ObservableObject {
         for url in urls {
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
             if isDir {
+                if BluRayParser.bdmvDirectory(in: url) != nil {
+                    let titles = BluRayParser.parseDisc(at: url)
+                    if !titles.isEmpty {
+                        let discRoot = url.lastPathComponent.uppercased() == "BDMV" ? url.deletingLastPathComponent() : url
+                        let film = Film(bluRayRoot: discRoot, titles: titles)
+                        if !films.contains(film) { films.insert(film, at: 0) }
+                        if playback != nil { playback?.close() }
+                        play(film)
+                        return
+                    }
+                }
                 if !roots.contains(url.path) {
                     roots.append(url.path)
                     remember(url)
@@ -239,6 +252,56 @@ final class Library: ObservableObject {
         scan()
     }
 
+    func syncCloudNow() {
+        let currentFilms = films
+        Task {
+            for film in currentFilms {
+                pushCloudState(for: film)
+            }
+            await syncFromCloud(library: currentFilms)
+        }
+    }
+
+    private func pushCloudState(for film: Film) {
+        guard defaults.object(forKey: "enableCloudSync") as? Bool ?? true else { return }
+        let rec = CloudFilmRecord(
+            progress: progress[film.id] ?? defaults.double(forKey: "resume." + film.key),
+            watched: isWatched(film),
+            rating: defaults.integer(forKey: "rating." + film.key),
+            audioDelay: defaults.double(forKey: "audiodelay." + film.key),
+            subDelay: defaults.double(forKey: "subdelay." + film.key),
+            updatedAt: Date().timeIntervalSinceReferenceDate
+        )
+        defaults.set(rec.updatedAt, forKey: "cloudUpdated." + film.key)
+        let key = film.key
+        Task(priority: .utility) {
+            await CloudSyncManager.shared.push(filmKey: key, record: rec)
+        }
+    }
+
+    private func syncFromCloud(library: [Film]) async {
+        cloudSyncStatus = await CloudSyncManager.shared.statusLabel()
+        guard defaults.object(forKey: "enableCloudSync") as? Bool ?? true, !library.isEmpty else { return }
+        let remote = await CloudSyncManager.shared.pullAll(filmKeys: library.map(\.key))
+        guard !Task.isCancelled else { return }
+        for film in library {
+            guard let rec = remote[film.key] else { continue }
+            let localUpdated = defaults.double(forKey: "cloudUpdated." + film.key)
+            if rec.updatedAt > localUpdated + 1.0 {
+                progress[film.id] = rec.progress
+                defaults.set(rec.progress, forKey: "resume." + film.key)
+                defaults.set(rec.watched, forKey: "watched." + film.key)
+                if rec.rating > 0 { defaults.set(rec.rating, forKey: "rating." + film.key) }
+                if abs(rec.audioDelay) >= 0.005 { defaults.set(rec.audioDelay, forKey: "audiodelay." + film.key) }
+                if abs(rec.subDelay) >= 0.01 { defaults.set(rec.subDelay, forKey: "subdelay." + film.key) }
+                defaults.set(rec.updatedAt, forKey: "cloudUpdated." + film.key)
+                if selected == film {
+                    rating = rec.rating
+                }
+            }
+        }
+    }
+
     func scan() {
         lastScan = Date()
         refreshHardwareSummary()
@@ -280,7 +343,8 @@ final class Library: ObservableObject {
                     remote.append(contentsOf: fetched)
                 }
             }
-            let library = local + remote
+            var seenIDs = Set<String>()
+            let library = (local + remote).filter { seenIDs.insert($0.id).inserted }
             guard !Task.isCancelled else { return }
             let previous = selected
             films = library
@@ -290,7 +354,13 @@ final class Library: ObservableObject {
             } else {
                 select(films.first { $0.id == defaults.string(forKey: "last") } ?? films.first)
             }
+            // Preload hero metadata for the initially selected title right away so the splash reveals crisp artwork.
+            if let activeSelection = selected {
+                await metadata(activeSelection)
+            }
+            initialScanDone = true
             cleanupRemovedMedia(keeping: library, scannedPaths: paths)
+            await syncFromCloud(library: library)
             SpotlightIndexer.index(films: library, info: info)
             precomputeLetterbox()
         }
@@ -304,7 +374,7 @@ final class Library: ObservableObject {
         let fm = FileManager.default
 
         for key in keySet {
-            for prefix in ["resume.", "duration.", "rating.", "watched.", "lastWatched.",
+            for prefix in ["resume.", "duration.", "rating.", "watched.", "lastWatched.", "cloudUpdated.",
                            "audio.", "sub.", "subdelay.", "subdelaymap.", "subsynced.", "audiodelay."] {
                 defaults.removeObject(forKey: prefix + key)
             }
@@ -378,7 +448,7 @@ final class Library: ObservableObject {
         }
     }
 
-    /// Moves one or more local movies/episodes to the macOS Trash and wipes all associated Defuse data.
+    /// Moves one or more local movies/episodes/BDMV folders to macOS Trash and wipes all associated Defuse data.
     func deleteFilms(_ targets: [Film]) {
         guard !targets.isEmpty else { return }
         let fm = FileManager.default
@@ -386,9 +456,10 @@ final class Library: ObservableObject {
 
         for film in targets {
             if playback?.film == film { playback?.close() }
-            if film.url.isFileURL && fm.fileExists(atPath: film.url.path) {
+            let targetURL = film.bdmvRoot ?? film.url
+            if targetURL.isFileURL && fm.fileExists(atPath: targetURL.path) {
                 do {
-                    try fm.trashItem(at: film.url, resultingItemURL: nil)
+                    try fm.trashItem(at: targetURL, resultingItemURL: nil)
                     trashed.append(film)
                 } catch {
                     message = "Could not move \"\(film.title)\" to Trash: \(error.localizedDescription)"
@@ -412,6 +483,7 @@ final class Library: ObservableObject {
         defaults.removeObject(forKey: "resume." + film.key)
         defaults.removeObject(forKey: "watched." + film.key)
         defaults.removeObject(forKey: "lastWatched." + film.key)
+        pushCloudState(for: film)
     }
 
     func toggleWatched(for film: Film) {
@@ -425,6 +497,7 @@ final class Library: ObservableObject {
             if trakt.connected {
                 trakt.send(film, info[film.id], event: "stop", progress: 100)
             }
+            pushCloudState(for: film)
         }
     }
 
@@ -501,6 +574,7 @@ final class Library: ObservableObject {
         rating = value
         if value <= 0 {
             defaults.removeObject(forKey: "rating." + film.key)
+            pushCloudState(for: film)
             return
         }
         defaults.set(value, forKey: "rating." + film.key)
@@ -511,6 +585,7 @@ final class Library: ObservableObject {
             }
             trakt.send(film, info[film.id], event: "rating", rating: value)
         }
+        pushCloudState(for: film)
     }
 
     /// Finds the next sequential TV episode in the library for seamless binge playback.
@@ -530,7 +605,7 @@ final class Library: ObservableObject {
             .first
     }
 
-    func play(_ film: Film, restart: Bool = false, subtitle: URL? = nil) {
+    func play(_ film: Film, restart: Bool = false, subtitle: URL? = nil, bluRayTitle: BluRayTitle? = nil) {
         guard !playing else { return }
         barPreloader?.cancel()
         refreshHardwareSummary()
@@ -546,6 +621,7 @@ final class Library: ObservableObject {
             nextEpisode: upNext,
             offset: offset,
             subtitle: subtitle,
+            bluRayTitle: bluRayTitle,
             onPlayNext: { [weak self] next in
                 guard let self else { return }
                 Task { @MainActor in
@@ -565,6 +641,7 @@ final class Library: ObservableObject {
                 }
                 if event != "progress" {
                     trakt.send(film, info[film.id], event: event, progress: value)
+                    self.pushCloudState(for: film)
                 }
             }
             if ["stop", "error", "cancel"].contains(event) {

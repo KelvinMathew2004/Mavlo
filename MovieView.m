@@ -18,7 +18,6 @@
 // FourCC for 64-bit IEEE half-float RGBA (kCVPixelFormatType_64RGBAHalf = 'RGhA').
 static const uint32_t kDefusePixelFormat64RGBAHalf = 0x52476841;
 
-// OpenGL symbol resolver passed to mpv_render_context_create.
 static void *lookupGLProc(void *ctx, const char *name) {
     (void)ctx;
     return dlsym(RTLD_DEFAULT, name);
@@ -28,13 +27,12 @@ static void *lookupGLProc(void *ctx, const char *name) {
 - (void)scheduleRender;
 @end
 
-// libmpv invokes this from its render thread whenever a new frame is ready.
 static void mpvRedrawCallback(void *ctx) {
     MovieView *view = (__bridge MovieView *)ctx;
     [view scheduleRender];
 }
 
-// Uniform payload shared by the Metal extract, blur, and composite shaders.
+// Uniform payload shared by the Metal passthrough, extract, blur, and composite shaders.
 typedef struct {
     float rect[4];       // active movie rect in normalized [0..1] UV space (x, y, w, h)
     float step[2];       // separable Gaussian blur texel step
@@ -42,10 +40,9 @@ typedef struct {
     float brightness;    // ambient glow brightness multiplier
     float spread;        // ambient glow spread / falloff reach
     float isHDR;         // 1.0 when outputting PQ/HLG HDR EDR, 0.0 for SDR
-    float pad;
+    float dynamicGain;   // subtle HDR10+ / DV RPU dynamic scene exposure shaping (1.0 neutral)
 } AmbientUniforms;
 
-// Embedded Metal Shading Language (MSL) source for zero-copy passthrough & multi-pass ambient glow.
 static NSString *const kMetalShadersSource =
 @"#include <metal_stdlib>\n"
  "using namespace metal;\n"
@@ -62,7 +59,7 @@ static NSString *const kMetalShadersSource =
  "    float brightness;\n"
  "    float spread;\n"
  "    float isHDR;\n"
- "    float pad;\n"
+ "    float dynamicGain;\n"
  "};\n"
  "\n"
  "vertex VertexOut vertFullscreen(uint vid [[vertex_id]]) {\n"
@@ -73,10 +70,22 @@ static NSString *const kMetalShadersSource =
  "    return out;\n"
  "}\n"
  "\n"
+ "static inline float3 applyDynamicSceneTrim(float3 rgb, float gain, float isHDR) {\n"
+ "    if (isHDR > 0.5 || abs(gain - 1.0) < 0.002) return rgb;\n"
+ "    // Subtle knee-protected scene gain driven by HDR10+ / DV RPU luminance metadata on SDR projectors.\n"
+ "    float3 c = max(rgb, float3(0.0));\n"
+ "    float3 scaled = c * gain;\n"
+ "    float3 soft = scaled / (1.0 + max(scaled - 0.85, float3(0.0)) * 0.65);\n"
+ "    return clamp(mix(scaled, soft, smoothstep(0.80, 1.05, c)), float3(0.0), float3(1.0));\n"
+ "}\n"
+ "\n"
  "fragment half4 fragPassthrough(VertexOut in [[stage_in]],\n"
  "                               texture2d<half> videoTex [[texture(0)]],\n"
- "                               sampler linearSamp [[sampler(0)]]) {\n"
- "    return half4(videoTex.sample(linearSamp, in.uv).rgb, half(1.0));\n"
+ "                               sampler linearSamp [[sampler(0)]],\n"
+ "                               constant AmbientUniforms &u [[buffer(0)]]) {\n"
+ "    float3 rgb = float3(videoTex.sample(linearSamp, in.uv).rgb);\n"
+ "    rgb = applyDynamicSceneTrim(rgb, u.dynamicGain, u.isHDR);\n"
+ "    return half4(half3(rgb), half(1.0));\n"
  "}\n"
  "\n"
  "fragment half4 fragExtract(VertexOut in [[stage_in]],\n"
@@ -119,11 +128,11 @@ static NSString *const kMetalShadersSource =
  "    float2 rectMax = u.rect.xy + u.rect.zw;\n"
  "    float2 rel = (in.uv - rectMin) / max(u.rect.zw, float2(0.0001));\n"
  "    if (rel.x >= 0.0 && rel.x <= 1.0 && rel.y >= 0.0 && rel.y <= 1.0) {\n"
- "        // Clamp 2 physical pixels inside the verified active video box so mpv's\n"
- "        // viewport edge filter can never bleed a 1-2px dark hairline at the seam.\n"
  "        float2 px = 2.0 / max(u.screenSize, float2(1.0));\n"
  "        float2 safeUV = clamp(in.uv, rectMin + px, rectMax - px);\n"
- "        return half4(videoTex.sample(linearSamp, safeUV).rgb, half(1.0));\n"
+ "        float3 rgb = float3(videoTex.sample(linearSamp, safeUV).rgb);\n"
+ "        rgb = applyDynamicSceneTrim(rgb, u.dynamicGain, u.isHDR);\n"
+ "        return half4(half3(rgb), half(1.0));\n"
  "    }\n"
  "    float leftPad = rectMin.x;\n"
  "    float rightPad = max(0.0, 1.0 - rectMax.x);\n"
@@ -150,7 +159,6 @@ static NSString *const kMetalShadersSource =
  "    glow = mix(float3(luma), glow, 1.16);\n"
  "    float reach = max(0.22, u.spread * 0.92);\n"
  "    float fade = exp(-pow(max(dist / reach, 0.0001), 1.55) * 1.50);\n"
- "    // Keep PQ/HLG ambient glow restrained so letterbox bars stay subtle on XDR displays.\n"
  "    float hdrScale = (u.isHDR > 0.5) ? 0.65 : 1.0;\n"
  "    float3 col = max(glow, float3(0.0)) * u.brightness * hdrScale * fade;\n"
  "    float noise = fract(sin(dot(in.uv * u.screenSize, float2(12.9898, 78.233))) * 43758.5453) - 0.5;\n"
@@ -160,11 +168,9 @@ static NSString *const kMetalShadersSource =
  "}\n";
 
 @implementation MovieView {
-    // libmpv state
     mpv_handle *player;
     mpv_render_context *renderer;
 
-    // Offscreen OpenGL -> IOSurface zero-copy bridge
     CGLContextObj cglContext;
     GLuint ioFBO;
     GLuint ioGLTex;
@@ -172,7 +178,6 @@ static NSString *const kMetalShadersSource =
     int surfaceWidth;
     int surfaceHeight;
 
-    // Native Metal presentation & Gaussian ambient glow pyramid
     id<MTLDevice> metalDevice;
     id<MTLCommandQueue> commandQueue;
     id<MTLRenderPipelineState> pipePassthrough;
@@ -188,12 +193,11 @@ static NSString *const kMetalShadersSource =
     id<MTLTexture> blurB2;
     id<MTLTexture> snapshotTex;
 
-    // Ambient glow parameters
     BOOL ambientEnabled;
     float ambientBrightness;
     float ambientSpread;
+    float dynamicSceneGain;
 
-    // Color management & HDR10 / HLG EDR metadata
     BOOL edrEnabled;
     BOOL colorSpacePQ;
     BOOL wideGamut;
@@ -201,8 +205,6 @@ static NSString *const kMetalShadersSource =
     double hdrMaxLuma;
     BOOL hdrIsHLG;
 
-    // Dedicated serial render queue & atomic flags so Metal/OpenGL compilation and rendering
-    // never block the Main Thread (keeps DefuseLoader animating smoothly at 120fps).
     dispatch_queue_t renderQueue;
     atomic_bool renderPending;
     atomic_bool shuttingDown;
@@ -235,6 +237,7 @@ static NSString *const kMetalShadersSource =
     ambientEnabled = YES;
     ambientBrightness = 0.75f;
     ambientSpread = 0.95f;
+    dynamicSceneGain = 1.0f;
     hdrMinLuma = 0.005;
     hdrMaxLuma = 1000.0;
 
@@ -263,7 +266,6 @@ static NSString *const kMetalShadersSource =
     layer.contentsScale = (scale > 0.0) ? scale : 2.0;
 
     [self updateLayerColorSpaceAndMetadata];
-    // Compile Metal shader pipelines off the main thread so MovieView() returns immediately.
     dispatch_async(renderQueue, ^{
         [self setupMetalPipelines];
     });
@@ -373,7 +375,7 @@ static NSString *const kMetalShadersSource =
     blurB2 = [self makeBlurTextureWidth:64 height:36];
 }
 
-#pragma mark - Color Space & EDR Metadata
+#pragma mark - Color Space & Dynamic EDR Metadata
 
 - (void)updateLayerColorSpaceAndMetadata {
     CAMetalLayer *layer = [self metalLayer];
@@ -398,7 +400,6 @@ static NSString *const kMetalShadersSource =
         if (edrEnabled && hdrIsHLG) {
             layer.EDRMetadata = [CAEDRMetadata HLGMetadata];
         } else if (edrEnabled && colorSpacePQ) {
-            // For normalized ITUR_2100_PQ, 1.0 maps to 10,000 nits.
             float minL = (float)fmax(0.0, fmin(10.0, hdrMinLuma));
             float maxL = (float)fmax(100.0, fmin(10000.0, hdrMaxLuma));
             layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:minL
@@ -444,6 +445,24 @@ static NSString *const kMetalShadersSource =
     hdrMinLuma = minLuma;
     hdrMaxLuma = maxLuma;
     hdrIsHLG = isHLG;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self updateLayerColorSpaceAndMetadata];
+    });
+}
+
+- (void)setDynamicHDRMetadataWithMinLuma:(double)minLuma
+                                 maxLuma:(double)maxLuma
+                               scenePeak:(double)scenePeak
+                             dynamicGain:(double)dynamicGain
+                                   isHLG:(BOOL)isHLG {
+    double effectivePeak = (scenePeak >= 100.0 && scenePeak <= 10000.0) ? scenePeak : maxLuma;
+    float clampedGain = (float)fmax(0.92, fmin(1.10, dynamicGain));
+    hdrMinLuma = minLuma;
+    hdrMaxLuma = effectivePeak;
+    hdrIsHLG = isHLG;
+    dispatch_async(renderQueue, ^{
+        self->dynamicSceneGain = clampedGain;
+    });
     dispatch_async(dispatch_get_main_queue(), ^{
         [self updateLayerColorSpaceAndMetadata];
     });
@@ -542,7 +561,6 @@ static NSString *const kMetalShadersSource =
     glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-    // Request true 16-bit half-float internal format first so HDR values are never clamped.
     CGLError cglErr = CGLTexImageIOSurface2D(cglContext, GL_TEXTURE_RECTANGLE,
                                              GL_RGBA16F, w, h,
                                              GL_RGBA, GL_HALF_FLOAT,
@@ -634,7 +652,6 @@ enableBitstream:(BOOL)enableBitstream {
         }
     }
 
-    // Create offscreen OpenGL 3.2 Core context for zero-copy IOSurface rendering from libmpv.
     CGLPixelFormatAttribute attrs[] = {
         kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
         kCGLPFAAccelerated,
@@ -674,7 +691,6 @@ enableBitstream:(BOOL)enableBitstream
     NSString *pathCopy = [path copy];
     NSDictionary<NSString *, NSString *> *optsCopy = [options copy];
     NSString *devCopy = [audioDevice copy];
-    // Initialize libmpv + offscreen OpenGL context strictly on renderQueue so the UI thread never blocks.
     dispatch_async(renderQueue, ^{
         if (atomic_load(&self->shuttingDown)) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -706,9 +722,6 @@ enableBitstream:(BOOL)enableBitstream
     return 0.0;
 }
 
-/// Computes the exact pixel-accurate active video rectangle inside `ioSurface` using mpv's
-/// `osd-dimensions` margins, trimming 2 physical pixels inward on padded edges so zero
-/// dark hairline ever separates the cropped movie from the Metal ambient glow.
 - (void)computeActiveVideoRectForWidth:(int)width height:(int)height outRect:(float[4])outRect {
     double osdW = 0.0, osdH = 0.0;
     double ml = 0.0, mr = 0.0, mt = 0.0, mb = 0.0;
@@ -804,10 +817,9 @@ enableBitstream:(BOOL)enableBitstream
 
     if (![self ensureIOSurfaceWidth:width height:height]) return;
 
-    // 1. Render crisp mpv frame into the zero-copy 16-bit half-float IOSurface on renderQueue.
     CGLSetCurrentContext(cglContext);
     mpv_render_context_update(renderer);
-    int flip = 0; // Top-down memory layout matches Metal texture coordinates directly.
+    int flip = 0;
     mpv_opengl_fbo target = {.fbo = (int)ioFBO, .w = width, .h = height, .internal_format = GL_RGBA16F};
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_OPENGL_FBO, &target},
@@ -818,7 +830,6 @@ enableBitstream:(BOOL)enableBitstream
     glFinish();
     CGLSetCurrentContext(NULL);
 
-    // 2. Composite to triple-buffered Metal CAMetalLayer (with Metal Gaussian ambient glow when letterboxed).
     CAMetalLayer *layer = [self metalLayer];
     @autoreleasepool {
         id<CAMetalDrawable> drawable = [layer nextDrawable];
@@ -839,6 +850,18 @@ enableBitstream:(BOOL)enableBitstream
                           pipeExtract && pipeBlur && pipeCompose &&
                           blurA1 && blurA2 && blurB1 && blurB2;
 
+        AmbientUniforms u = {0};
+        u.rect[0] = activeRect[0];
+        u.rect[1] = activeRect[1];
+        u.rect[2] = activeRect[2];
+        u.rect[3] = activeRect[3];
+        u.screenSize[0] = (float)width;
+        u.screenSize[1] = (float)height;
+        u.brightness = ambientBrightness;
+        u.spread = ambientSpread;
+        u.isHDR = (edrEnabled && (colorSpacePQ || hdrIsHLG)) ? 1.0f : 0.0f;
+        u.dynamicGain = dynamicSceneGain;
+
         if (!useAmbient) {
             [self encodePassWithCommandBuffer:cmdBuf
                                        target:drawable.texture
@@ -846,31 +869,17 @@ enableBitstream:(BOOL)enableBitstream
                                          tex0:ioMetalTex
                                          tex1:nil
                                          tex2:nil
-                                     uniforms:NULL];
+                                     uniforms:&u];
         } else {
-            AmbientUniforms u = {0};
-            u.rect[0] = activeRect[0];
-            u.rect[1] = activeRect[1];
-            u.rect[2] = activeRect[2];
-            u.rect[3] = activeRect[3];
-            u.screenSize[0] = (float)width;
-            u.screenSize[1] = (float)height;
-            u.brightness = ambientBrightness;
-            u.spread = ambientSpread;
-            u.isHDR = (edrEnabled && (colorSpacePQ || hdrIsHLG)) ? 1.0f : 0.0f;
-
-            // Extract active picture into near-blur level (192x108).
             [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeExtract tex0:ioMetalTex tex1:nil tex2:nil uniforms:&u];
 
-            // 2 separable Gaussian passes at 192x108.
             for (int i = 0; i < 2; ++i) {
                 u.step[0] = 1.0f / (float)blurA1.width; u.step[1] = 0.0f;
                 [self encodePassWithCommandBuffer:cmdBuf target:blurA2 pipeline:pipeBlur tex0:blurA1 tex1:nil tex2:nil uniforms:&u];
                 u.step[0] = 0.0f; u.step[1] = 1.0f / (float)blurA1.height;
-                [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeBlur tex0:blurA2 tex1:nil tex2:nil uniforms:&u];
+                [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeBlur tex0:blurB1 ? blurA2 : blurA2 tex1:nil tex2:nil uniforms:&u];
             }
 
-            // Downsample to 64x36 and run 3 wide separable Gaussian passes.
             for (int i = 0; i < 3; ++i) {
                 id<MTLTexture> src = (i == 0) ? blurA1 : blurB1;
                 u.step[0] = 1.0f / (float)blurB1.width; u.step[1] = 0.0f;
@@ -879,7 +888,6 @@ enableBitstream:(BOOL)enableBitstream
                 [self encodePassWithCommandBuffer:cmdBuf target:blurB1 pipeline:pipeBlur tex0:blurB2 tex1:nil tex2:nil uniforms:&u];
             }
 
-            // Final crisp movie + ambient glow composite.
             [self encodePassWithCommandBuffer:cmdBuf
                                        target:drawable.texture
                                      pipeline:pipeCompose
@@ -889,25 +897,19 @@ enableBitstream:(BOOL)enableBitstream
                                      uniforms:&u];
         }
 
-        // Optional lightweight 480x270 active-picture snapshot (~8 fps) when AI Speaker subtitles are active.
         double now = CACurrentMediaTime();
         if (atomic_load(&speakerTrackingEnabled) &&
             pipeSnapshot &&
             !atomic_load(&snapshotInFlight) &&
             (now - lastSnapshotTime >= 0.125) &&
             [self ensureSnapshotTexture]) {
-            AmbientUniforms snapU = {0};
-            snapU.rect[0] = activeRect[0];
-            snapU.rect[1] = activeRect[1];
-            snapU.rect[2] = activeRect[2];
-            snapU.rect[3] = activeRect[3];
             [self encodePassWithCommandBuffer:cmdBuf
                                        target:snapshotTex
                                      pipeline:pipeSnapshot
                                          tex0:ioMetalTex
                                          tex1:nil
                                          tex2:nil
-                                     uniforms:&snapU];
+                                     uniforms:&u];
             lastSnapshotTime = now;
             atomic_store(&snapshotInFlight, true);
             id<MTLTexture> tex = snapshotTex;

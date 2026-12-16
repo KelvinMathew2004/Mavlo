@@ -8,8 +8,9 @@ let extensions = Set("mkv mp4 m4v mov avi ts mts m2ts webm mpg mpeg mpe m2v mp2 
 
 struct Film: Identifiable, Hashable, Sendable {
     let url: URL
-    var id: String { url.isFileURL ? url.path : url.absoluteString }
+    var id: String { bdmvRoot?.path ?? (url.isFileURL ? url.path : url.absoluteString) }
     var isRemote: Bool { !url.isFileURL }
+    var isBluRayDisc: Bool { bdmvRoot != nil }
     let title: String
     let year: String
     let season: Int?
@@ -18,6 +19,8 @@ struct Film: Identifiable, Hashable, Sendable {
     let remoteTMDBID: Int?
     let remoteDuration: Double?
     let sourceName: String?
+    let bdmvRoot: URL?
+    let bluRayTitles: [BluRayTitle]
 
     var label: String {
         if let season, let episode { return "S\(season) E\(episode)" }
@@ -33,7 +36,7 @@ struct Film: Identifiable, Hashable, Sendable {
         let episode = ep.flatMap { Int($0.2) }
         let date = raw.matches(of: /\b(?:19|20)\d\d\b/).first { $0.range.lowerBound != raw.startIndex }
         let year = date.map { String($0.0) } ?? ""
-        let quality = raw.firstMatch(of: /(?i)\b(?:2160p|1080p|720p|480p|bluray|web-dl|webrip|hdtv|x265|x264)\b/)
+        let quality = raw.firstMatch(of: /(?i)\b(?:2160p|1080p|720p|480p|bluray|blu-ray|bdmv|remux|web-dl|webrip|hdtv|x265|x264)\b/)
         let end = [ep?.range.lowerBound, date?.range.lowerBound, quality?.range.lowerBound].compactMap { $0 }.min() ?? raw.endIndex
         let clean = raw[..<end].trimmingCharacters(in: CharacterSet(charactersIn: " -(["))
         return (clean.isEmpty ? raw : clean, year, season, episode)
@@ -51,6 +54,29 @@ struct Film: Identifiable, Hashable, Sendable {
         remoteTMDBID = nil
         remoteDuration = nil
         sourceName = nil
+        bdmvRoot = nil
+        bluRayTitles = []
+    }
+
+    /// Creates a single clean movie entry for a parsed Blu-ray `BDMV` disc folder.
+    init(bluRayRoot: URL, titles: [BluRayTitle]) {
+        let primaryStream = titles.first?.streamPaths.first.map { URL(fileURLWithPath: $0) } ?? bluRayRoot
+        url = primaryStream
+        let folderName = bluRayRoot.lastPathComponent.uppercased() == "BDMV"
+            ? bluRayRoot.deletingLastPathComponent().lastPathComponent
+            : bluRayRoot.lastPathComponent
+        let parsed = Self.parseFilename(folderName)
+        title = parsed.title
+        year = parsed.year
+        season = nil
+        episode = nil
+        let vals = try? bluRayRoot.resourceValues(forKeys: [.addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey])
+        addedDate = vals?.addedToDirectoryDate ?? vals?.creationDate ?? vals?.contentModificationDate ?? .distantPast
+        remoteTMDBID = nil
+        remoteDuration = titles.first?.duration
+        sourceName = "Blu-ray"
+        bdmvRoot = bluRayRoot
+        bluRayTitles = titles
     }
 
     init(remoteURL: URL, title: String, year: String = "", season: Int? = nil, episode: Int? = nil,
@@ -72,27 +98,66 @@ struct Film: Identifiable, Hashable, Sendable {
         self.remoteTMDBID = tmdbID
         self.remoteDuration = duration
         self.sourceName = sourceName
+        self.bdmvRoot = nil
+        self.bluRayTitles = []
     }
 
     static func scan(_ paths: [String]) -> [Film] {
-        var urls = Set<URL>()
+        var regularFiles = Set<URL>()
+        var discs = [Film]()
+        var seenDiscRoots = Set<String>()
+
         for path in paths {
             let root = URL(fileURLWithPath: path)
-            if !root.hasDirectoryPath {
-                if extensions.contains(root.pathExtension.lowercased()) { urls.insert(root) }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDir) else { continue }
+            if !isDir.boolValue {
+                if extensions.contains(root.pathExtension.lowercased()) { regularFiles.insert(root) }
                 continue
             }
-            let files = FileManager.default.enumerator(
+
+            // Check if the added folder itself is a Blu-ray BDMV disc.
+            if BluRayParser.bdmvDirectory(in: root) != nil {
+                let titles = BluRayParser.parseDisc(at: root)
+                if !titles.isEmpty && seenDiscRoots.insert(root.path).inserted {
+                    discs.append(Film(bluRayRoot: root, titles: titles))
+                }
+                continue
+            }
+
+            let enumerator = FileManager.default.enumerator(
                 at: root,
-                includingPropertiesForKeys: [.isRegularFileKey, .addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey],
+                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey],
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             )
-            while let url = files?.nextObject() as? URL {
-                if extensions.contains(url.pathExtension.lowercased()),
-                   (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true { urls.insert(url) }
+            while let url = enumerator?.nextObject() as? URL {
+                let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+                if vals?.isDirectory == true {
+                    if BluRayParser.bdmvDirectory(in: url) != nil {
+                        let discRoot = url.lastPathComponent.uppercased() == "BDMV" ? url.deletingLastPathComponent() : url
+                        if seenDiscRoots.insert(discRoot.path).inserted {
+                            let titles = BluRayParser.parseDisc(at: discRoot)
+                            if !titles.isEmpty {
+                                discs.append(Film(bluRayRoot: discRoot, titles: titles))
+                            }
+                        }
+                        enumerator?.skipDescendants()
+                        continue
+                    }
+                } else if vals?.isRegularFile == true,
+                          extensions.contains(url.pathExtension.lowercased()) {
+                    // Never list raw stream chunks belonging to an already-parsed BDMV disc.
+                    if !url.path.contains("/BDMV/STREAM/") {
+                        regularFiles.insert(url)
+                    }
+                }
             }
         }
-        return urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }.map(Film.init)
+
+        let fileFilms = regularFiles
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            .map(Film.init)
+        return (discs + fileFilms).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 }
 
@@ -101,6 +166,7 @@ struct MediaServer: Identifiable, Codable, Hashable, Sendable {
         case jellyfin = "Jellyfin"
         case emby = "Emby"
         case plex = "Plex"
+        case smb = "SMB Share"
         case webdav = "WebDAV"
         case m3u = "M3U Playlist"
     }
@@ -111,7 +177,7 @@ struct MediaServer: Identifiable, Codable, Hashable, Sendable {
     var apiKey: String
 }
 
-/// Imports movies and TV episodes from Jellyfin, Emby, Plex, WebDAV shares, or M3U playlists
+/// Imports movies and TV episodes from Jellyfin, Emby, Plex, SMB network shares, WebDAV, or M3U playlists
 /// so they appear and stream in Defuse identically to local files.
 actor MediaServerClient {
     static let shared = MediaServerClient()
@@ -129,11 +195,22 @@ actor MediaServerClient {
             return try await fetchJellyfinOrEmby(server)
         case .plex:
             return try await fetchPlex(server)
+        case .smb:
+            return await fetchSMB(server)
         case .webdav:
             return try await fetchWebDAV(server)
         case .m3u:
             return try await fetchM3U(server)
         }
+    }
+
+    private func fetchSMB(_ server: MediaServer) async -> [Film] {
+        guard let mounted = await SMBMountHelper.mount(rawURL: server.baseURL, credentials: server.apiKey) else {
+            return []
+        }
+        return await Task.detached(priority: .utility) {
+            Film.scan([mounted.path])
+        }.value
     }
 
     private func fetchJellyfinOrEmby(_ server: MediaServer) async throws -> [Film] {
@@ -401,7 +478,7 @@ actor Artwork {
         task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
         task.qualityOfService = .utility
         task.arguments = ["-v", "error", "-show_entries", "format=duration",
-                          "-of", "default=noprint_wrappers=1:nokey=1", film.id]
+                          "-of", "default=noprint_wrappers=1:nokey=1", film.url.path]
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
@@ -421,7 +498,7 @@ actor Artwork {
         for time in ["75", "2", "0"] {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
-            task.arguments = ["-nostdin", "-loglevel", "error", "-ss", time, "-i", film.id, "-frames:v", "1", "-vf", "scale=1280:-2", "-q:v", "3", "-y", film.frame.path]
+            task.arguments = ["-nostdin", "-loglevel", "error", "-ss", time, "-i", film.url.path, "-frames:v", "1", "-vf", "scale=1280:-2", "-q:v", "3", "-y", film.frame.path]
             do { try task.run(); task.waitUntilExit() } catch { return nil }
             if let data = try? Data(contentsOf: film.frame), !data.isEmpty { return data }
         }

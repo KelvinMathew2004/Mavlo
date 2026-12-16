@@ -5,8 +5,8 @@ NS_ASSUME_NONNULL_BEGIN
 /**
  * Native Metal-backed video surface for Defuse.
  * Bridges libmpv's 16-bit half-float output via a zero-copy IOSurface into a
- * triple-buffered CAMetalLayer with real CAEDRMetadata (HDR10 PQ / HLG) and
- * GPU-accelerated Gaussian ambient glow.
+ * triple-buffered CAMetalLayer with real CAEDRMetadata (HDR10 / HDR10+ / DV RPU / HLG)
+ * and GPU-accelerated Gaussian ambient glow.
  */
 @interface MovieView : NSView
 
@@ -40,6 +40,14 @@ enableBitstream:(BOOL)enableBitstream
                           maxLuma:(double)maxLuma
                             isHLG:(BOOL)isHLG
     NS_SWIFT_NAME(setHDRMetadata(minLuma:maxLuma:isHLG:));
+
+/// Updates live scene-adaptive HDR10+ / Dolby Vision RPU luminance metadata & subtle Metal tone shaping.
+- (void)setDynamicHDRMetadataWithMinLuma:(double)minLuma
+                                 maxLuma:(double)maxLuma
+                               scenePeak:(double)scenePeak
+                             dynamicGain:(double)dynamicGain
+                                   isHLG:(BOOL)isHLG
+    NS_SWIFT_NAME(setDynamicHDRMetadata(minLuma:maxLuma:scenePeak:dynamicGain:isHLG:));
 
 /// Enables or disables lightweight downscaled frame capture for on-device Vision speaker tracking.
 - (void)setSpeakerTrackingEnabled:(BOOL)enabled;

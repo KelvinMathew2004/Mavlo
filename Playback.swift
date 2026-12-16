@@ -1831,6 +1831,7 @@ final class Playback: ObservableObject {
     let film: Film
     let match: Match?
     let nextEpisode: Film?
+    let bluRayTitle: BluRayTitle?
     private let offset: Double
     private let subtitle: URL?
     private let onPlayNext: ((Film) -> Void)?
@@ -1841,6 +1842,8 @@ final class Playback: ObservableObject {
     private let pipController = PiPController()
     private let routeMonitor = CoreAudioRouteMonitor()
     private let speakerTracker = SpeakerSubtitleTracker()
+    private let spatialAudio = SpatialAudioEngine()
+    private let dacController = AudiophileDACController()
     private var sleepActivity: NSObjectProtocol?
     private var started = false
     private var letterboxStarted = false
@@ -1867,6 +1870,12 @@ final class Playback: ObservableObject {
     private var shazamTask: Task<Void, Never>?
     private var speakerTask: Task<Void, Never>?
     private var routeChangeTask: Task<Void, Never>?
+    private var dynamicHDRTask: Task<Void, Never>?
+    private var dacTask: Task<Void, Never>?
+    private var dynamicHDRProfile: DynamicHDRProfile?
+    private var dynamicHDRTimeline: [DynamicHDRScenePoint] = []
+    private var lastDynamicSceneIndex = -1
+    private var lastSpatialTrackID = ""
     private var debandChecked = false
     private var segmentsLoaded = false
     private var autoSubChecked = false
@@ -1882,6 +1891,7 @@ final class Playback: ObservableObject {
     @Published var cropInset = 0
     @Published var cropHeight = 0
     @Published var paused = false
+    @Published var muted = false
     @Published var time = 0.0
     @Published var duration = 0.0
     @Published var volume = 100.0
@@ -1899,6 +1909,8 @@ final class Playback: ObservableObject {
     @Published var activePQEDR = false
     @Published var activeHLGEDR = false
     @Published var activeEDRMultiplier = 1.0
+    @Published var spatialAudioMode: SpatialAudioEngine.Mode = .none
+    @Published var dacStatus = ""
     @Published var shazamBusy = false
     @Published var identifiedSong: IdentifiedSong?
     @Published var tracks: [Track] = []
@@ -1928,11 +1940,38 @@ final class Playback: ObservableObject {
 
     static let speedPresets: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
+    private var activeBluRayTitle: BluRayTitle? {
+        bluRayTitle ?? film.bluRayTitles.first
+    }
+
+    private var primaryMediaPath: String {
+        if let firstStream = activeBluRayTitle?.streamPaths.first {
+            return firstStream
+        }
+        return film.url.isFileURL ? film.url.path : film.id
+    }
+
+    private var playbackTargetPath: String {
+        if let bd = activeBluRayTitle, !bd.streamPaths.isEmpty {
+            if bd.streamPaths.count == 1 { return bd.streamPaths[0] }
+            let clips = bd.streamPaths.map { path -> String in
+                "%\(path.utf8.count)%\(path)"
+            }
+            return "edl://" + clips.joined(separator: ";")
+        }
+        return film.id
+    }
+
+    private var spatialAudioActive: Bool {
+        spatialAudioMode != .none
+    }
+
     init(film: Film,
          match: Match? = nil,
          nextEpisode: Film? = nil,
          offset: Double,
          subtitle: URL?,
+         bluRayTitle: BluRayTitle? = nil,
          onPlayNext: ((Film) -> Void)? = nil,
          report: @escaping (String, Double) -> Void) {
         self.film = film
@@ -1940,6 +1979,7 @@ final class Playback: ObservableObject {
         self.nextEpisode = nextEpisode
         self.offset = offset
         self.subtitle = subtitle
+        self.bluRayTitle = bluRayTitle
         self.onPlayNext = onPlayNext
         self.report = report
     }
@@ -1967,7 +2007,9 @@ final class Playback: ObservableObject {
 
     private func preferredLanguages(forKey key: String) -> [String] {
         let raw = defaults.string(forKey: key) ?? "eng,en"
-        let tokens = raw
+        let normalized = PreferredLanguage.normalizedTag(for: raw)
+        if normalized == "auto" { return [] }
+        let tokens = normalized
             .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == " " })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
@@ -2168,8 +2210,170 @@ final class Playback: ObservableObject {
                 surface.send(["set", "audio-format", "float"])
                 surface.send(["set", "audio-device", "auto"])
             }
+            updateSpatialAudioState(forceRestart: true)
+            updateAudiophileDAC()
             if showSpecs { refreshSpecs() }
         }
+    }
+
+    /// Automatically routes multichannel 5.1/7.1 and DD+ Atmos audio on AirPods & Beats through
+    /// Apple's zero-click `AVSampleBufferAudioRenderer` Spatial Audio pipeline while silently
+    /// muting mpv's stereo downmix, falling back cleanly whenever AirPods disconnect or speed != 1x.
+    private func updateSpatialAudioState(forceRestart: Bool = false) {
+        let enabled = defaults.object(forKey: "enableSpatialAudio") as? Bool ?? true
+        let isAirPods = resolvedAudioDevice?.isAirPods == true
+        let canUse = enabled && !bitstream && isAirPods && film.url.isFileURL
+            && !film.isBluRayDisc && abs(speed - 1.0) < 0.01 && !finished && started
+
+        var audioFFIndex: Int?
+        var sourceChannels = 0
+        var codec = ""
+        var selectedID = ""
+
+        if canUse {
+            for i in 0..<(Int(surface.read("track-list/count")) ?? 0) {
+                let prefix = "track-list/\(i)/"
+                if surface.read(prefix + "type") == "audio", surface.read(prefix + "selected") == "yes" {
+                    selectedID = surface.read(prefix + "id")
+                    audioFFIndex = Int(surface.read(prefix + "ff-index"))
+                    sourceChannels = Int(surface.read(prefix + "demux-channel-count")) ?? 0
+                    codec = surface.read(prefix + "codec")
+                    break
+                }
+            }
+        }
+
+        guard canUse, sourceChannels >= 6 else {
+            if spatialAudioActive {
+                spatialAudio.stop()
+                spatialAudioMode = .none
+                lastSpatialTrackID = ""
+                surface.send(["set", "mute", muted ? "yes" : "no"])
+                if showSpecs { refreshSpecs() }
+            }
+            return
+        }
+
+        if spatialAudioActive && !forceRestart && selectedID == lastSpatialTrackID {
+            return
+        }
+
+        let startAt = max(0.0, time - audioDelay)
+        let gain: Float = muted ? 0.0 : Float(volume / 100.0)
+        let mode = spatialAudio.start(
+            mediaPath: primaryMediaPath,
+            audioFFIndex: audioFFIndex,
+            sourceChannels: sourceChannels,
+            codec: codec,
+            startSeconds: startAt,
+            paused: paused,
+            volume: gain
+        )
+        spatialAudioMode = mode
+        lastSpatialTrackID = selectedID
+        if mode != .none {
+            surface.send(["set", "mute", "yes"])
+        } else {
+            surface.send(["set", "mute", muted ? "yes" : "no"])
+        }
+        if showSpecs { refreshSpecs() }
+    }
+
+    /// Engages bit-perfect CoreAudio Integer + Hog Mode automatically when playing to an external
+    /// USB or Thunderbolt audiophile DAC, and releases cleanly on unplug or playback close.
+    private func updateAudiophileDAC() {
+        dacTask?.cancel()
+        let enabled = defaults.object(forKey: "enableDACIntegerMode") as? Bool ?? true
+        guard enabled, !bitstream, !spatialAudioActive, !finished,
+              let dev = resolvedAudioDevice,
+              (dev.transport == "USB" || dev.transport == "Thunderbolt") else {
+            dacController.release()
+            if !dacStatus.isEmpty {
+                dacStatus = ""
+                if showSpecs { refreshSpecs() }
+            }
+            return
+        }
+
+        let sourceRate = Double(surface.read("audio-params/samplerate"))
+            ?? Double(surface.read("audio-out-params/samplerate"))
+            ?? 48000.0
+        let controller = dacController
+        let devID = dev.deviceID
+        dacTask = Task.detached(priority: .utility) { [weak self] in
+            let result = controller.engage(deviceID: devID, preferredSampleRate: sourceRate)
+            await MainActor.run {
+                guard let self, !self.finished else { return }
+                self.dacStatus = result.engaged ? result.summary : ""
+                if self.showSpecs { self.refreshSpecs() }
+            }
+        }
+    }
+
+    /// Probes HDR10+ (SMPTE ST 2094-40) and Dolby Vision Profile 5/7/8 RPU side-data off the main
+    /// thread and builds a lightweight scene luminance timeline to drive live `CAEDRMetadata` and Metal gain.
+    private func startDynamicHDRAnalysis() {
+        guard film.url.isFileURL else { return }
+        dynamicHDRTask?.cancel()
+        dynamicHDRProfile = nil
+        dynamicHDRTimeline = []
+        lastDynamicSceneIndex = -1
+        let path = primaryMediaPath
+        dynamicHDRTask = Task(priority: .utility) { [weak self] in
+            guard let profile = await DynamicHDRAnalyzer.shared.inspectStaticMetadata(mediaPath: path) else { return }
+            guard let self, !Task.isCancelled, !self.finished else { return }
+            self.dynamicHDRProfile = profile
+            if self.showSpecs { self.refreshSpecs() }
+
+            guard profile.hasHDR10Plus || profile.hasDV_RPU else { return }
+            var dur = self.duration
+            if dur <= 30 {
+                try? await Task.sleep(for: .milliseconds(700))
+                dur = self.duration
+            }
+            guard dur > 30, !Task.isCancelled, !self.finished else { return }
+            let timeline = await DynamicHDRAnalyzer.shared.extractSceneTimeline(
+                mediaPath: path,
+                duration: dur,
+                baseMaxLuma: profile.maxLuma
+            )
+            guard !Task.isCancelled, !self.finished else { return }
+            self.dynamicHDRTimeline = timeline
+            self.lastDynamicSceneIndex = -1
+            self.updateDynamicHDRForCurrentTime()
+        }
+    }
+
+    private func updateDynamicHDRForCurrentTime() {
+        guard isHDR, let profile = dynamicHDRProfile, !dynamicHDRTimeline.isEmpty else { return }
+        var matchIdx = 0
+        for i in 0..<dynamicHDRTimeline.count {
+            if dynamicHDRTimeline[i].time <= time {
+                matchIdx = i
+            } else {
+                break
+            }
+        }
+        guard matchIdx != lastDynamicSceneIndex else { return }
+        lastDynamicSceneIndex = matchIdx
+        let pt = dynamicHDRTimeline[matchIdx]
+
+        let gain: Double
+        if activePQEDR || activeHLGEDR {
+            gain = 1.0
+        } else {
+            // Subtle knee-protected scene adaptation for SDR projectors using real scene luminance.
+            if pt.avgNits < 65 { gain = 1.05 }
+            else if pt.maxNits > 1800 { gain = 0.96 }
+            else { gain = 1.0 }
+        }
+        surface.setDynamicHDRMetadata(
+            minLuma: profile.minLuma,
+            maxLuma: profile.maxLuma,
+            scenePeak: pt.maxNits,
+            dynamicGain: gain,
+            isHLG: activeHLGEDR
+        )
     }
 
     func run() async {
@@ -2307,12 +2511,12 @@ final class Playback: ObservableObject {
             "sub-margin-y": String(max(0, subHeight)), "sub-align-y": "bottom",
             "sub-file-paths": "Subs:Subtitles:subs:subtitles",
             "sub-font-size": String(subSize),
-            "alang": alang,
-            "slang": slang,
             "sub-visibility": "no",
             "secondary-sub-visibility": "no",
             "log-file": cache.appendingPathComponent("playback.log").path
         ]
+        if !alang.isEmpty { options["alang"] = alang }
+        if !slang.isEmpty { options["slang"] = slang }
         // macOS 27 CoreAudio safety: force float PCM on non-bitstream outputs so mono/planar tracks never hit error -50.
         if !route.bitstream {
             options["audio-format"] = "float"
@@ -2329,8 +2533,9 @@ final class Playback: ObservableObject {
         guard !finished else { return }
 
         let targetName = (preferredDevice != "auto" || route.bitstream) ? route.device?.name : nil
+        let targetPath = playbackTargetPath
         let startedOK = await withCheckedContinuation { cont in
-            surface.start(film.id, options: options, audioDevice: targetName, enableBitstream: route.bitstream) { ok in
+            surface.start(targetPath, options: options, audioDevice: targetName, enableBitstream: route.bitstream) { ok in
                 cont.resume(returning: ok)
             }
         }
@@ -2366,15 +2571,50 @@ final class Playback: ObservableObject {
         pendingSeek = (clamped, Date().addingTimeInterval(0.9))
         time = clamped
         surface.send(["seek", String(clamped), "absolute"])
+        if spatialAudioActive {
+            spatialAudio.seek(to: max(0, clamped - audioDelay))
+        }
         let tracker = speakerTracker
         Task { await tracker.reset() }
+    }
+
+    func stepChapter(_ delta: Int) {
+        if !chapterMarks.isEmpty {
+            let currentIdx = chapterMarks.lastIndex { $0.time <= time + 1.5 } ?? 0
+            let nextIdx = max(0, min(chapterMarks.count - 1, currentIdx + delta))
+            seek(to: chapterMarks[nextIdx].time)
+        } else {
+            surface.send(["add", "chapter", String(delta)])
+        }
     }
 
     func setSpeed(_ value: Double) {
         let clamped = max(0.5, min(2.5, (value * 20).rounded() / 20))
         speed = clamped
         surface.send(["set", "speed", String(clamped)])
+        updateSpatialAudioState()
         showSyncStatus(String(format: "Speed %.2g×", clamped))
+    }
+
+    func setVolume(_ value: Double) {
+        guard !bitstream else { return }
+        let clamped = min(100, max(0, value))
+        volume = clamped
+        if spatialAudioActive {
+            spatialAudio.setVolume(muted ? 0.0 : Float(clamped / 100.0))
+        } else {
+            surface.send(["set", "volume", String(clamped)])
+        }
+    }
+
+    func toggleMute() {
+        guard !bitstream else { return }
+        muted.toggle()
+        if spatialAudioActive {
+            spatialAudio.setVolume(muted ? 0.0 : Float(volume / 100.0))
+        } else {
+            surface.send(["set", "mute", muted ? "yes" : "no"])
+        }
     }
 
     func setAudioProfile(_ profile: String) {
@@ -2390,6 +2630,28 @@ final class Playback: ObservableObject {
         default:
             surface.send(["set", "af", ""])
             showSyncStatus("Audio: Cinema")
+        }
+    }
+
+    func setAudioDelay(_ value: Double) {
+        audioDelay = (value * 1000).rounded() / 1000
+        defaults.set(audioDelay, forKey: "audiodelay." + film.key)
+        surface.send(["set", "audio-delay", String(format: "%.3f", audioDelay)])
+        if spatialAudioActive {
+            spatialAudio.seek(to: max(0, time - audioDelay))
+        }
+    }
+
+    func adjustAudioDelay(by delta: Double) {
+        setAudioDelay(audioDelay + delta)
+    }
+
+    func resetAudioDelay() {
+        audioDelay = 0
+        defaults.removeObject(forKey: "audiodelay." + film.key)
+        surface.send(["set", "audio-delay", "0"])
+        if spatialAudioActive {
+            spatialAudio.seek(to: max(0, time))
         }
     }
 
@@ -2734,7 +2996,7 @@ final class Playback: ObservableObject {
                 break
             }
         }
-        let path = film.id
+        let path = primaryMediaPath
         let at = time
         shazamTask = Task(priority: .userInitiated) { [weak self] in
             let res = await SongIdentifier.shared.identify(mediaPath: path, audioFFIndex: audioFFIndex, at: at)
@@ -2778,6 +3040,7 @@ final class Playback: ObservableObject {
         let gamma = surface.read("video-params/gamma").lowercased()
         let matrix = surface.read("video-params/colormatrix").lowercased()
         let hdr: String = {
+            if let dyn = dynamicHDRProfile?.badgeLabel { return dyn }
             if matrix == "dolbyvision" { return dvProfile5Corrected ? "Dolby Vision P5 · Corrected" : "Dolby Vision P5" }
             if surface.read("video-params/dolby-vision") == "yes" { return "Dolby Vision" }
             if gamma == "pq" { return "HDR10" }
@@ -2796,6 +3059,12 @@ final class Playback: ObservableObject {
                 if outRate >= 700_000 { return "HDMI Bitstream · TrueHD Atmos 768kHz" }
                 if outRate >= 170_000 { return "HDMI Bitstream · DD+ Atmos 192kHz" }
                 return "HDMI Bitstream · 48kHz"
+            }
+            if spatialAudioMode != .none {
+                return spatialAudioMode.rawValue
+            }
+            if !dacStatus.isEmpty {
+                return "USB DAC · \(dacStatus)"
             }
             if let dev = resolvedAudioDevice {
                 return "PCM (\(dev.midiSummary))"
@@ -2977,10 +3246,32 @@ final class Playback: ObservableObject {
                 maybeAutoFetchMissingSubtitles()
                 readVideoAspect()
                 checkDolbyVisionProfile5()
+                startDynamicHDRAnalysis()
                 updateSpeakerTracking()
             case "tracks-changed", "track-switched":
                 refreshTracks()
                 syncNativeSubVisibility()
+                updateSpeakerTracking()
+                updateSpatialAudioState(forceRestart: true)
+                updateAudiophileDAC()
+                maybeAutoSync()
+                if showSpecs { refreshSpecs() }
+            case "video-reconfig":
+                readVideoAspect()
+                checkDolbyVisionProfile5()
+                if showSpecs { refreshSpecs() }
+            case "playback-restart":
+                if !started {
+                    started = true
+                    readTime()
+                    updateSleepAssertion(active: true)
+                    report("start", percent)
+                }
+                if !ready { ready = true }
+                readVideoAspect()
+                checkDolbyVisionProfile5()
+                updateSpatialAudioState()
+                updateAudiophileDAC()
                 updateSpeakerTracking()
                 maybeAutoSync()
                 if showSpecs { refreshSpecs() }
@@ -3036,10 +3327,17 @@ final class Playback: ObservableObject {
             paused = isPaused
             updateSleepAssertion(active: !paused)
             updateSpeakerTracking()
+            if spatialAudioActive {
+                spatialAudio.setPaused(paused, at: max(0, time - audioDelay))
+            }
             nowPlaying.update(time: time, duration: duration, paused: paused)
             pipController.update(paused: paused, aspect: videoAspect)
             report(paused ? "pause" : "start", percent)
         }
+        if spatialAudioActive {
+            spatialAudio.syncToVideoTime(max(0, time - audioDelay), paused: paused)
+        }
+        updateDynamicHDRForCurrentTime()
         if Date().timeIntervalSince(savedAt) >= 3 {
             savedAt = Date()
             nowPlaying.update(time: time, duration: duration, paused: paused)
@@ -3108,6 +3406,11 @@ final class Playback: ObservableObject {
             let t = Double(surface.read("chapter-list/\(i)/time")) ?? 0
             let title = surface.read("chapter-list/\(i)/title")
             marks.append(ChapterMark(id: i, title: title, time: t))
+        }
+        if marks.isEmpty, let bdChapters = activeBluRayTitle?.chapters, !bdChapters.isEmpty {
+            marks = bdChapters.enumerated().map { idx, t in
+                ChapterMark(id: idx, title: "Chapter \(idx + 1)", time: t)
+            }
         }
         chapterMarks = marks
         chapters = !marks.isEmpty
@@ -3232,6 +3535,7 @@ final class Playback: ObservableObject {
         }
 
         let prefs = preferredLanguages(forKey: "audioLanguage")
+        guard !prefs.isEmpty else { return }
         func matches(_ track: Track) -> Bool {
             let lang = track.lang.lowercased()
             let title = track.rawTitle.lowercased()
@@ -3413,6 +3717,8 @@ final class Playback: ObservableObject {
                !lang.isEmpty {
                 defaults.set(lang, forKey: "showAudioLang." + showKey)
             }
+            updateSpatialAudioState(forceRestart: true)
+            updateAudiophileDAC()
             if showSpecs { refreshSpecs() }
         } else {
             captions = id
@@ -3439,8 +3745,7 @@ final class Playback: ObservableObject {
         guard !bitstream else { return }
         let next = min(100, max(0, (volume + delta).rounded()))
         guard abs(next - volume) >= 1 else { return }
-        volume = next
-        surface.send(["set", "volume", String(next)])
+        setVolume(next)
         showSyncStatus("Volume \(Int(next))%")
     }
 
@@ -3533,7 +3838,7 @@ final class Playback: ObservableObject {
             syncing = true
             syncStatus = "Syncing subtitles to dialogue…"
         }
-        let mediaPath = film.id
+        let mediaPath = primaryMediaPath
         let total = duration
 
         syncTask = Task(priority: .utility) { [weak self] in
@@ -3573,6 +3878,12 @@ final class Playback: ObservableObject {
         finished = true
         routeMonitor.stop()
         routeChangeTask?.cancel()
+        dynamicHDRTask?.cancel()
+        dacTask?.cancel()
+        spatialAudio.stop()
+        spatialAudioMode = .none
+        dacController.release()
+        dacStatus = ""
         speakerTask?.cancel()
         surface.setSpeakerTrackingEnabled(false)
         pipController.exit()
@@ -3980,11 +4291,7 @@ struct Screening: View {
                     LiquidSlider(
                         value: Binding(
                             get: { player.audioDelay },
-                            set: { val in
-                                player.audioDelay = (val * 1000).rounded() / 1000
-                                defaults.set(player.audioDelay, forKey: "audiodelay." + player.film.key)
-                                player.surface.send(["set", "audio-delay", String(format: "%.3f", player.audioDelay)])
-                            }
+                            set: { val in player.setAudioDelay(val) }
                         ),
                         range: -0.50...0.50,
                         step: 0.025,
@@ -4375,9 +4682,13 @@ struct Screening: View {
         return VStack(spacing: 12) {
             ZStack {
                 HStack(spacing: 10) {
-                    command("speaker.wave.2.fill", "Mute", ["cycle", "mute"]).disabled(player.bitstream)
+                    Button { player.toggleMute() } label: {
+                        Image(systemName: player.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .frame(width: 28, height: 28)
+                    }
+                    .help("Mute").accessibilityLabel("Mute").disabled(player.bitstream)
                     LiquidSlider(value: $player.volume, range: 0...100, trackHeight: 5, disabled: player.bitstream) { value in
-                        player.surface.send(["set", "volume", String(value)])
+                        player.setVolume(value)
                     }
                     .frame(width: 84)
                     audioPopoverButton
@@ -4386,414 +4697,18 @@ struct Screening: View {
                 }
 
                 HStack(spacing: 10) {
-                    if player.chapters { command("backward.end.fill", "Previous chapter", ["add", "chapter", "-1"]) }
+                    if player.chapters {
+                        Button { player.stepChapter(-1) } label: {
+                            Image(systemName: "backward.end.fill").frame(width: 28, height: 28)
+                        }.help("Previous chapter")
+                    }
                     command("gobackward.10", "Back 10 seconds", ["seek", "-10"])
                     command(player.paused ? "play.fill" : "pause.fill", "Play or pause", ["cycle", "pause"]).font(.title)
                     command("goforward.10", "Forward 10 seconds", ["seek", "10"])
-                    if player.chapters { command("forward.end.fill", "Next chapter", ["add", "chapter", "1"]) }
-                }
-
-                HStack(spacing: 10) {
-                    Spacer(minLength: 0)
-                    ambientPopoverButton
-                    Button { player.toggleFillFrame() } label: {
-                        Image(systemName: player.fillFrame ? "arrow.down.right.and.arrow.up.left" : "aspectratio")
-                            .frame(width: 28, height: 28)
-                    }.help("Zoom to Fill (E)")
-                    Button { player.togglePiP() } label: {
-                        Image(systemName: player.inPiP ? "pip.exit" : "pip.enter")
-                            .frame(width: 28, height: 28)
-                    }.help("Picture in Picture (P)")
-                    Button {
-                        player.surface.window?.toggleFullScreen(nil)
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    }.help("Full screen")
-                }
-            }.font(.title3).buttonStyle(.plain)
-
-            HStack(spacing: 14) {
-                Text(clock(displayTime))
-                LiquidScrubber(value: player.time,
-                               duration: max(1, player.duration),
-                               chapters: player.chapterMarks,
-                               loopA: player.loopA,
-                               loopB: player.loopB,
-                               drag: $drag,
-                               hoverPreview: $hoverPreview) { target in
-                    player.seek(to: target)
-                }
-                Text("−" + clock(remaining))
-            }.monospacedDigit()
-        }
-        .padding(.horizontal, 20).padding(.vertical, 13).frame(maxWidth: 690)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26))
-        .overlay(alignment: .top) {
-            if let preview = hoverPreview, player.duration > 1 {
-                GeometryReader { geo in
-                    let pad: CGFloat = 68
-                    let span = max(1, geo.size.width - pad * 2)
-                    let rawX = pad + span * preview.fraction
-                    let clampedX = min(max(104, rawX), max(104, geo.size.width - 104))
-                    ScrubPreviewCard(
-                        film: player.film,
-                        time: preview.time,
-                        cropInset: player.cropInset,
-                        cropHeight: player.cropHeight,
-                        chapter: chapterName(at: preview.time)
-                    )
-                    .position(x: clampedX, y: -76)
-                }
-                .allowsHitTesting(false)
-                .zIndex(20)
-            }
-        }
-        .onHover { hovering in
-            controlsHovered = hovering
-            if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-        }
-    }
-
-    private func updateNextCountdown() {
-        let shouldCount = player.showNextEpisodePill && autoplayNextEpisode && !nextCountdownDismissed && !player.paused
-        if shouldCount && countdownTask == nil {
-            nextCountdown = 0
-            countdownTask = Task {
-                let total = 8.0
-                let step = 0.1
-                var elapsed = 0.0
-                while !Task.isCancelled && elapsed < total {
-                    try? await Task.sleep(for: .milliseconds(100))
-                    guard !Task.isCancelled else { return }
-                    if player.paused { continue }
-                    elapsed += step
-                    nextCountdown = min(1.0, elapsed / total)
-                }
-                guard !Task.isCancelled, !nextCountdownDismissed, let next = player.nextEpisode else { return }
-                player.playNextEpisode(next)
-            }
-        } else if !shouldCount {
-            countdownTask?.cancel()
-            countdownTask = nil
-            nextCountdown = 0
-        }
-    }
-
-    // MARK: - Subtitle Placement & Research-Backed Speaker Anchoring
-
-    private func videoRect(in size: CGSize) -> CGRect {
-        guard size.width > 0, size.height > 0 else { return .zero }
-        let containerAspect = size.width / size.height
-        let va = max(0.2, player.videoAspect)
-        if va > containerAspect {
-            let h = size.width / va
-            return CGRect(x: 0, y: (size.height - h) / 2.0, width: size.width, height: h)
-        } else {
-            let w = size.height * va
-            return CGRect(x: (size.width - w) / 2.0, y: 0, width: w, height: size.height)
-        }
-    }
-
-    private func computeSubtitleBottom(containerHeight: CGFloat, videoFrame: CGRect) -> CGFloat {
-        let bottomInset = max(0, containerHeight - videoFrame.maxY)
-        let baseBottom: CGFloat = subPlacementMode == "picture"
-            ? max(16, bottomInset + CGFloat(subHeight))
-            : max(16, CGFloat(subHeightScreen))
-        let desired = isHUDShown ? max(baseBottom, 126 + CGFloat(activeSubHeight)) : baseBottom
-        let maxAllowed = max(16, containerHeight - 110)
-        return min(desired, maxAllowed)
-    }
-
-    private func isMultiSpeakerDialogue(_ text: String) -> Bool {
-        let lines = text
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        guard lines.count >= 2 else { return false }
-        let dashed = lines.filter { $0.hasPrefix("-") || $0.hasPrefix("–") || $0.hasPrefix("—") }
-        return dashed.count >= 2 || (dashed.count >= 1 && lines.last?.first == "-")
-    }
-
-    private func evaluateSpeakerPlacement(layout: SpeakerLayout,
-                                          size: CGSize,
-                                          previousSlot: Int?,
-                                          previousSpeakerID: Int?) -> PinnedSpeakerPlacement? {
-        guard size.width > 200, size.height > 150,
-              !player.subtitleText.isEmpty,
-              !isMultiSpeakerDialogue(player.subtitleText) else { return nil }
-
-        let vRect = videoRect(in: size)
-        let maxTextW = min(480, max(210, min(vRect.width * 0.42, size.width - 64)))
-        let fontSize = CGFloat(subSize)
-        let avgCharW = max(8, fontSize * 0.55)
-        let padX: CGFloat = subBackdrop ? 32 : 8
-        let charsPerLine = max(10, Int(floor((maxTextW - padX) / avgCharW)))
-
-        let paragraphs = player.subtitleText.split(separator: "\n", omittingEmptySubsequences: false)
-        var lineCount = 0
-        var longestChars = 0
-        for p in paragraphs {
-            let len = p.count
-            let wrapped = max(1, Int(ceil(Double(max(1, len)) / Double(charsPerLine))))
-            lineCount += wrapped
-            longestChars = max(longestChars, min(len, charsPerLine))
-        }
-        lineCount = max(1, min(6, lineCount))
-        let estW = min(maxTextW, max(116, CGFloat(longestChars) * avgCharW + (subBackdrop ? 38 : 18)))
-        let estH = CGFloat(lineCount) * (fontSize * 1.28) + (subBackdrop ? 18 : 10)
-
-        let sideMargin: CGFloat = 28
-        let topMargin: CGFloat = player.secondarySubtitleText.isEmpty ? 34 : max(34, vRect.minY + 90)
-        let bottomMargin: CGFloat = isHUDShown
-            ? (134 + CGFloat(subHeightScreen))
-            : max(22, CGFloat(subHeightScreen))
-
-        let safeMinX = sideMargin
-        let safeMaxX = max(safeMinX + estW, size.width - sideMargin)
-        let safeMinY = topMargin
-        let safeMaxY = max(safeMinY + estH, size.height - bottomMargin)
-        let safeRect = CGRect(x: safeMinX, y: safeMinY, width: safeMaxX - safeMinX, height: safeMaxY - safeMinY)
-
-        func toViewRect(_ norm: CGRect) -> CGRect {
-            CGRect(
-                x: vRect.minX + norm.origin.x * vRect.width,
-                y: vRect.minY + norm.origin.y * vRect.height,
-                width: norm.width * vRect.width,
-                height: norm.height * vRect.height
-            )
-        }
-
-        let speakerRect = toViewRect(layout.speakerBox)
-        let mouthView = CGPoint(
-            x: vRect.minX + layout.mouthPoint.x * vRect.width,
-            y: vRect.minY + layout.mouthPoint.y * vRect.height
-        )
-
-        let protectedFaces: [CGRect] = layout.allFaceBoxes.map { norm in
-            let r = toViewRect(norm)
-            return r.insetBy(dx: -max(12, r.width * 0.16), dy: -max(14, r.height * 0.18))
-        }
-        let speakerGuard = speakerRect.insetBy(
-            dx: -max(12, speakerRect.width * 0.16),
-            dy: -max(14, speakerRect.height * 0.18)
-        )
-
-        func clampCenter(_ raw: CGPoint) -> CGPoint {
-            let minCX = safeRect.minX + estW / 2
-            let maxCX = max(minCX, safeRect.maxX - estW / 2)
-            let minCY = safeRect.minY + estH / 2
-            let maxCY = max(minCY, safeRect.maxY - estH / 2)
-            return CGPoint(
-                x: min(maxCX, max(minCX, raw.x)),
-                y: min(maxCY, max(minCY, raw.y))
-            )
-        }
-
-        func overlapsAnyFace(_ center: CGPoint) -> Bool {
-            let subRect = CGRect(x: center.x - estW / 2, y: center.y - estH / 2, width: estW, height: estH)
-            for face in protectedFaces {
-                let hit = subRect.intersection(face)
-                if !hit.isNull && hit.width > 1 && hit.height > 1 {
-                    return true
-                }
-            }
-            return false
-        }
-
-        let gap: CGFloat = 14
-        let rawCandidates: [(slot: Int, pt: CGPoint, baseBias: CGFloat)] = [
-            (0, CGPoint(x: speakerRect.midX, y: speakerGuard.maxY + gap + estH / 2), 0),
-            (1, CGPoint(x: speakerGuard.maxX + gap + estW / 2, y: speakerGuard.maxY + estH * 0.25), 14),
-            (2, CGPoint(x: speakerGuard.minX - gap - estW / 2, y: speakerGuard.maxY + estH * 0.25), 14),
-            (3, CGPoint(x: speakerGuard.maxX + gap + estW / 2, y: mouthView.y), 24),
-            (4, CGPoint(x: speakerGuard.minX - gap - estW / 2, y: mouthView.y), 24),
-            (5, CGPoint(x: speakerGuard.maxX + gap + estW / 2, y: speakerGuard.minY + estH * 0.25), 42),
-            (6, CGPoint(x: speakerGuard.minX - gap - estW / 2, y: speakerGuard.minY + estH * 0.25), 42),
-            (7, CGPoint(x: speakerRect.midX, y: speakerGuard.minY - gap - estH / 2), 54)
-        ]
-
-        var bestChoice: (slot: Int, center: CGPoint, score: CGFloat)?
-        for cand in rawCandidates {
-            let clamped = clampCenter(cand.pt)
-            guard !overlapsAnyFace(clamped) else { continue }
-
-            let clampShift = hypot(clamped.x - cand.pt.x, clamped.y - cand.pt.y)
-            let mouthDist = hypot(clamped.x - mouthView.x, clamped.y - mouthView.y)
-            let consistencyBonus: CGFloat = (previousSpeakerID == layout.speakerID && previousSlot == cand.slot) ? -38 : 0
-            let highPenalty: CGFloat = clamped.y < size.height * 0.22 ? 22 : 0
-            let totalCost = cand.baseBias + clampShift * 0.65 + mouthDist * 0.18 + highPenalty + consistencyBonus
-
-            if bestChoice == nil || totalCost < bestChoice!.score {
-                bestChoice = (cand.slot, clamped, totalCost)
-            }
-        }
-
-        guard let chosen = bestChoice else { return nil }
-        return PinnedSpeakerPlacement(
-            center: chosen.center,
-            maxWidth: maxTextW,
-            estSize: CGSize(width: estW, height: estH),
-            slot: chosen.slot,
-            speakerID: layout.speakerID,
-            speakerCenter: CGPoint(x: layout.speakerBox.midX, y: layout.speakerBox.midY)
-        )
-    }
-
-    private func refreshPinnedPlacement(forceRelock: Bool) {
-        guard subPlacementMode == "speaker",
-              !player.inPiP,
-              !player.subtitleText.isEmpty,
-              let layout = player.speakerLayout else {
-            pinnedPlacement = nil
-            return
-        }
-
-        if !forceRelock, let existing = pinnedPlacement, !layout.isSceneCut, existing.speakerID == layout.speakerID {
-            let vRect = videoRect(in: containerSize)
-            let subRect = CGRect(
-                x: existing.center.x - existing.estSize.width / 2,
-                y: existing.center.y - existing.estSize.height / 2,
-                width: existing.estSize.width,
-                height: existing.estSize.height
-            )
-            let faceCollision = layout.allFaceBoxes.contains { norm in
-                let r = CGRect(
-                    x: vRect.minX + norm.origin.x * vRect.width,
-                    y: vRect.minY + norm.origin.y * vRect.height,
-                    width: norm.width * vRect.width,
-                    height: norm.height * vRect.height
-                ).insetBy(dx: -10, dy: -12)
-                let hit = subRect.intersection(r)
-                return !hit.isNull && hit.width > 2 && hit.height > 2
-            }
-            let speakerDrift = hypot(
-                layout.speakerBox.midX - existing.speakerCenter.x,
-                layout.speakerBox.midY - existing.speakerCenter.y
-            )
-            if !faceCollision && speakerDrift < 0.11 {
-                return
-            }
-        }
-
-        pinnedPlacement = evaluateSpeakerPlacement(
-            layout: layout,
-            size: containerSize,
-            previousSlot: pinnedPlacement?.slot,
-            previousSpeakerID: pinnedPlacement?.speakerID
-        )
-    }
-
-    // MARK: - Modular Overlay Views (Fast Swift Type-Checking)
-
-    private var pipOverlay: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "pip.fill")
-                .font(.system(size: 38))
-                .foregroundStyle(.white.opacity(0.6))
-            Text("Playing in Picture in Picture")
-                .font(.headline)
-                .foregroundStyle(.white.opacity(0.8))
-            Button("Return to Window") { player.togglePiP() }
-                .buttonStyle(.glass)
-                .controlSize(.large)
-        }
-    }
-
-    private var loadingOverlay: some View {
-        VStack(spacing: 16) {
-            DefuseLoader(size: 62)
-            if let msg = player.preparingMessage, !msg.isEmpty {
-                Text(msg)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.75))
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func primarySubtitleOverlay(subtitleBottom: CGFloat, subColor: Color) -> some View {
-        let styledText = Text(player.subtitleText)
-            .font(.system(size: CGFloat(subSize), weight: .medium, design: .default))
-            .foregroundStyle(subColor)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, subBackdrop ? 16 : 0)
-            .padding(.vertical, subBackdrop ? 6 : 0)
-            .background(subBackdrop ? Color.black.opacity(0.66) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-            .shadow(color: .black.opacity(0.92), radius: 2, x: 0, y: 1.5)
-            .shadow(color: .black.opacity(0.75), radius: 6, x: 0, y: 2)
-
-        if subPlacementMode == "speaker", let placed = pinnedPlacement {
-            styledText
-                .frame(maxWidth: placed.maxWidth)
-                .position(x: placed.center.x, y: placed.center.y)
-                .animation(.smooth(duration: 0.28), value: placed.center)
-                .allowsHitTesting(false)
-        } else {
-            VStack {
-                Spacer()
-                styledText
-                    .padding(.horizontal, 48)
-                    .padding(.bottom, subtitleBottom)
-                    .animation(.smooth(duration: 0.24), value: subtitleBottom)
-            }
-            .allowsHitTesting(false)
-        }
-    }
-
-    private func secondarySubtitleOverlay(topInset: CGFloat, subColor: Color) -> some View {
-        VStack {
-            Text(player.secondarySubtitleText)
-                .font(.system(size: max(18, CGFloat(subSize) * 0.84), weight: .medium, design: .default))
-                .foregroundStyle(subColor.opacity(0.94))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, subBackdrop ? 14 : 0)
-                .padding(.vertical, subBackdrop ? 5 : 0)
-                .background(subBackdrop ? Color.black.opacity(0.62) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                .shadow(color: .black.opacity(0.92), radius: 2, x: 0, y: 1.5)
-                .shadow(color: .black.opacity(0.75), radius: 6, x: 0, y: 2)
-                .padding(.horizontal, 48)
-                .padding(.top, max(16, topInset + 18))
-            Spacer()
-        }
-        .allowsHitTesting(false)
-    }
-
-    private func skipAndNextOverlay(bottomInset: CGFloat) -> some View {
-        VStack {
-            Spacer()
-            HStack {
-                Spacer()
-                VStack(alignment: .trailing, spacing: 10) {
-                    if let seg = player.activeSegment {
-                        let segLen = max(1.0, seg.end - seg.start)
-                        let segProg = min(1.0, max(0.08, (player.time - seg.start) / segLen))
-                        LiquidActionPill(
-                            label: seg.kind.rawValue,
-                            systemImage: "forward.end.fill",
-                            progress: segProg
-                        ) {
-                            player.skipActiveSegment()
-                        } onDismiss: {
-                            player.dismissedSegments.insert(seg.id)
-                        }
-                    }
-                    if player.showNextEpisodePill && !nextCountdownDismissed, let next = player.nextEpisode {
-                        let secondsLeft = max(1, Int(((1.0 - nextCountdown) * 8.0).rounded(.up)))
-                        let title = autoplayNextEpisode && nextCountdown > 0
-                            ? "Next · \(next.label) (\(secondsLeft)s)"
-                            : "Next · \(next.label)"
-                        LiquidActionPill(
-                            label: title,
-                            systemImage: "play.fill",
-                            progress: autoplayNextEpisode ? nextCountdown : 1.0
-                        ) {
-                            countdownTask?.cancel()
-                            player.playNextEpisode(next)
-                        } onDismiss: {
-                            nextCountdownDismissed = true
-                            countdownTask?.cancel()
-                            countdownTask = nil
-                        }
+                    if player.chapters {
+                        Button { player.stepChapter(1) } label: {
+                            Image(systemName: "forward.end.fill").frame(width: 28, height: 28)
+                        }.help("Next chapter")
                     }
                 }
                 .padding(.trailing, 28)
@@ -4890,6 +4805,15 @@ struct Screening: View {
                             controlsHovered = hovering
                             if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
                         }
+                        AirPlayRouteButton()
+                            .frame(width: 24, height: 24)
+                            .padding(8)
+                            .glassEffect(.regular, in: Circle())
+                            .help("AirPlay Output")
+                            .onHover { hovering in
+                                controlsHovered = hovering
+                                if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
+                            }
                         Button { player.toggleSpecs() } label: {
                             Image(systemName: player.showSpecs ? "info.circle.fill" : "info.circle")
                                 .frame(width: 24, height: 24)
