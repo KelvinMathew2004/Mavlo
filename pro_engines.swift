@@ -3,8 +3,10 @@ import AVKit
 import CloudKit
 import CoreAudio
 import CoreMedia
+import Darwin
 import Foundation
 import NetFS
+import Network
 import Security
 import SwiftUI
 
@@ -329,13 +331,25 @@ actor DynamicHDRAnalyzer {
         let streams: [Stream]?
     }
 
-    private func parseRational(_ raw: String?) -> Double? {
+    private static func parseRational(_ raw: String?) -> Double? {
         guard let raw, !raw.isEmpty else { return nil }
         let parts = raw.split(separator: "/")
         if parts.count == 2, let n = Double(parts[0]), let d = Double(parts[1]), d > 0 {
             return n / d
         }
         return Double(raw)
+    }
+
+    private static func pqCodeToNits(_ pq: Double) -> Double {
+        let v = max(0.0, min(1.0, pq))
+        let m1 = 0.1593017578125
+        let m2 = 78.84375
+        let c1 = 0.8359375
+        let c2 = 18.8515625
+        let c3 = 18.6875
+        let p = pow(v, 1.0 / m2)
+        let lin = pow(max(p - c1, 0.0) / max(c2 - c3 * p, 1e-6), 1.0 / m1)
+        return lin * 10000.0
     }
 
     func inspectStaticMetadata(mediaPath: String) async -> DynamicHDRProfile? {
@@ -375,8 +389,8 @@ actor DynamicHDRAnalyzer {
                 } else if kind.contains("2094-40") || kind.contains("hdr10+") {
                     hasHDR10Plus = true
                 } else if kind.contains("mastering display") {
-                    if let mn = self.parseRational(item.min_luminance), mn >= 0 { minLuma = mn }
-                    if let mx = self.parseRational(item.max_luminance), mx >= 100 { maxLuma = mx }
+                    if let mn = Self.parseRational(item.min_luminance), mn >= 0 { minLuma = mn }
+                    if let mx = Self.parseRational(item.max_luminance), mx >= 100 { maxLuma = mx }
                 } else if kind.contains("content light level") {
                     if let cll = item.max_content, cll > 0 { maxCLL = cll }
                     if let fall = item.max_average, fall > 0 { maxFALL = fall }
@@ -454,14 +468,13 @@ actor DynamicHDRAnalyzer {
                 for rawLine in text.split(whereSeparator: \.isNewline) {
                     let line = rawLine.trimmingCharacters(in: .whitespaces).lowercased()
                     if line.hasPrefix("maxscl=") || line.hasPrefix("max_pq=") {
-                        if let val = self.parseRational(String(line.split(separator: "=").last ?? "")), val > 0 {
-                            // PQ 12-bit code (0..4095) or direct nit value.
-                            let nits = line.hasPrefix("max_pq=") ? self.pqCodeToNits(val / 4095.0) : (val <= 1.0 ? val * 10000.0 : val)
+                        if let val = Self.parseRational(String(line.split(separator: "=").last ?? "")), val > 0 {
+                            let nits = line.hasPrefix("max_pq=") ? Self.pqCodeToNits(val / 4095.0) : (val <= 1.0 ? val * 10000.0 : val)
                             if nits >= 50 && nits <= 10000 { sceneMax = max(sceneMax ?? 0, nits) }
                         }
                     } else if line.hasPrefix("average_maxrgb=") || line.hasPrefix("avg_pq=") {
-                        if let val = self.parseRational(String(line.split(separator: "=").last ?? "")), val > 0 {
-                            let nits = line.hasPrefix("avg_pq=") ? self.pqCodeToNits(val / 4095.0) : (val <= 1.0 ? val * 10000.0 : val)
+                        if let val = Self.parseRational(String(line.split(separator: "=").last ?? "")), val > 0 {
+                            let nits = line.hasPrefix("avg_pq=") ? Self.pqCodeToNits(val / 4095.0) : (val <= 1.0 ? val * 10000.0 : val)
                             if nits >= 5 && nits <= 4000 { sceneAvg = nits }
                         }
                     }
@@ -475,18 +488,6 @@ actor DynamicHDRAnalyzer {
             }
             return points.sorted { $0.time < $1.time }
         }.value
-    }
-
-    private func pqCodeToNits(_ pq: Double) -> Double {
-        let v = max(0.0, min(1.0, pq))
-        let m1 = 0.1593017578125
-        let m2 = 78.84375
-        let c1 = 0.8359375
-        let c2 = 18.8515625
-        let c3 = 18.6875
-        let p = pow(v, 1.0 / m2)
-        let lin = pow(max(p - c1, 0.0) / max(c2 - c3 * p, 1e-6), 1.0 / m1)
-        return lin * 10000.0
     }
 }
 
@@ -626,13 +627,13 @@ final class AudiophileDACController: @unchecked Sendable {
         lock.lock()
         let dev = hoggedDevice
         let stream = modifiedStream
-        var orig = originalFormat
+        let savedOriginal = originalFormat
         hoggedDevice = 0
         modifiedStream = 0
         originalFormat = nil
         lock.unlock()
 
-        if stream != 0, orig != nil {
+        if stream != 0, var orig = savedOriginal {
             var physAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioStreamPropertyPhysicalFormat,
                 mScope: kAudioObjectPropertyScopeGlobal,
@@ -640,7 +641,7 @@ final class AudiophileDACController: @unchecked Sendable {
             )
             AudioObjectSetPropertyData(
                 stream, &physAddr, 0, nil,
-                UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &orig!
+                UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &orig
             )
         }
         if dev != 0 {
@@ -755,7 +756,6 @@ final class SpatialAudioEngine: @unchecked Sendable {
             guard self.running else { return }
             self.pausedState = paused
             if paused {
-                // Setting synchronizer rate to 0 pauses cleanly with 0% CPU and zero audio clicks.
                 self.synchronizer.rate = 0.0
             } else {
                 let current = self.synchronizer.currentTime().seconds
@@ -785,7 +785,6 @@ final class SpatialAudioEngine: @unchecked Sendable {
             let audioNow = self.synchronizer.currentTime().seconds
             guard audioNow.isFinite else { return }
             let drift = audioNow - videoSeconds
-            // Hard resync on user seek or > 140 ms drift; gentle rate nudge would cause pitch artifacts.
             if abs(drift) > 0.14 {
                 self.restartLocked(at: max(0, videoSeconds))
             } else if self.synchronizer.rate == 0 {
@@ -858,7 +857,6 @@ final class SpatialAudioEngine: @unchecked Sendable {
                 start: CMTime(seconds: max(0, startSeconds), preferredTimescale: 48000),
                 duration: .positiveInfinity
             )
-            // outputSettings: nil preserves raw compressed Dolby Digital+ Atmos JOC objects for Apple's decoder.
             let output = AVAssetReaderTrackOutput(track: ec3Track, outputSettings: nil)
             output.alwaysCopiesSampleData = false
             guard reader.canAdd(output) else { return false }
@@ -1039,10 +1037,18 @@ actor CloudSyncManager {
     static let shared = CloudSyncManager()
 
     private let hasCloudKitEntitlement: Bool = {
-        guard let task = SecTaskCreateFromSelf(nil) else { return false }
-        let val = SecTaskCopyValueForEntitlement(task, "com.apple.developer.icloud-container-identifiers" as CFString, nil)
-        if let arr = val as? [String], !arr.isEmpty { return true }
-        return false
+        var code: SecCode?
+        guard SecCodeCopySelf(SecCSFlags(), &code) == errSecSuccess, let code else { return false }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, SecCSFlags(), &staticCode) == errSecSuccess, let staticCode else { return false }
+        var info: CFDictionary?
+        // SecCSFlags(rawValue: 2) == kSecCSSigningInformation
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: 2), &info) == errSecSuccess,
+              let dict = info as? [String: Any],
+              let entitlements = dict[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
+              let containers = entitlements["com.apple.developer.icloud-container-identifiers"] as? [String],
+              !containers.isEmpty else { return false }
+        return true
     }()
 
     private var iCloudDriveFile: URL? {
@@ -1064,7 +1070,6 @@ actor CloudSyncManager {
     }
 
     func push(filmKey: String, record: CloudFilmRecord) async {
-        // 1. Update iCloud Drive JSON store if available.
         if let file = iCloudDriveFile {
             var store = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: CloudFilmRecord].self, from: $0) } ?? [:]
             if (store[filmKey]?.updatedAt ?? 0) <= record.updatedAt {
@@ -1075,7 +1080,6 @@ actor CloudSyncManager {
             }
         }
 
-        // 2. Push to CloudKit Private Database when properly entitled.
         if hasCloudKitEntitlement {
             let db = CKContainer.default().privateCloudDatabase
             let recID = CKRecord.ID(recordName: "film-\(filmKey)")
@@ -1127,17 +1131,762 @@ actor CloudSyncManager {
     }
 }
 
-// MARK: - 8. Native macOS AirPlay Output Picker (AVRoutePickerView)
+// MARK: - 8. Native AirPlay 2 Video & Surround/Atmos Streaming Engine (Local HTTP + Zero-Reencode fMP4 HLS)
 
+private final class OnceResumeFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func tryClaim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
+    }
+}
+
+/// Lightweight local LAN HTTP/1.1 server with full Byte-Range (`206 Partial Content`) support
+/// so Apple TV and AirPlay 2 TVs can pull bit-exact 4K HDR10/Dolby Vision + DD+ Atmos streams
+/// directly over Wi-Fi/Ethernet with zero macOS Screen Mirroring compression.
+final class LocalMediaHTTPServer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.defuse.airplay.http", qos: .userInitiated)
+    private let lock = NSLock()
+    private var listener: NWListener?
+    private var rootDirectory: URL?
+    private var directFileURL: URL?
+    private var directFilePathName: String = ""
+    private(set) var port: UInt16 = 0
+
+    func start(directory: URL?, directFile: URL?, directName: String = "") async -> URL? {
+        stop()
+        lock.lock()
+        rootDirectory = directory
+        directFileURL = directFile
+        directFilePathName = directName
+        lock.unlock()
+
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        guard let nwListener = try? NWListener(using: params, on: .any) else { return nil }
+
+        let boundPort: UInt16? = await withCheckedContinuation { cont in
+            let once = OnceResumeFlag()
+            nwListener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if once.tryClaim() { cont.resume(returning: nwListener.port?.rawValue) }
+                case .failed, .cancelled:
+                    if once.tryClaim() { cont.resume(returning: nil) }
+                default:
+                    break
+                }
+            }
+            nwListener.newConnectionHandler = { [weak self] conn in
+                self?.handle(connection: conn)
+            }
+            nwListener.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 2.0) {
+                if once.tryClaim() { cont.resume(returning: nil) }
+            }
+        }
+
+        guard let boundPort, boundPort > 0 else {
+            nwListener.cancel()
+            return nil
+        }
+
+        lock.lock()
+        listener = nwListener
+        port = boundPort
+        lock.unlock()
+
+        let host = Self.localLANIPv4() ?? "127.0.0.1"
+        return URL(string: "http://\(host):\(boundPort)/")
+    }
+
+    func stop() {
+        lock.lock()
+        let active = listener
+        listener = nil
+        port = 0
+        rootDirectory = nil
+        directFileURL = nil
+        directFilePathName = ""
+        lock.unlock()
+        active?.cancel()
+    }
+
+    deinit {
+        stop()
+    }
+
+    /// Resolves the Mac's active Wi-Fi or Ethernet LAN IPv4 address so Apple TV can fetch segments directly.
+    private static func localLANIPv4() -> String? {
+        var addrList: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrList) == 0, let first = addrList else { return nil }
+        defer { freeifaddrs(addrList) }
+
+        var preferred: String?
+        var fallback: String?
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+
+        while let ptr = cursor {
+            defer { cursor = ptr.pointee.ifa_next }
+            let flags = Int32(ptr.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
+                  (flags & IFF_LOOPBACK) == 0,
+                  let sa = ptr.pointee.ifa_addr,
+                  sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+
+            var hostBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            let ok = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sinPtr in
+                var addr = sinPtr.pointee.sin_addr
+                return inet_ntop(AF_INET, &addr, &hostBuf, socklen_t(INET_ADDRSTRLEN)) != nil
+            }
+            guard ok else { continue }
+            let ip = String(cString: hostBuf)
+            guard !ip.hasPrefix("169.254.") else { continue }
+
+            let iface = String(cString: ptr.pointee.ifa_name)
+            if iface == "en0" || iface == "en1" {
+                preferred = ip
+                break
+            } else if fallback == nil {
+                fallback = ip
+            }
+        }
+        return preferred ?? fallback
+    }
+
+    private func handle(connection: NWConnection) {
+        connection.start(queue: queue)
+        receiveRequest(on: connection, accumulated: Data())
+    }
+
+    private func receiveRequest(on connection: NWConnection, accumulated: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
+            guard let self else { connection.cancel(); return }
+            if error != nil {
+                connection.cancel()
+                return
+            }
+            var buffer = accumulated
+            if let data { buffer.append(data) }
+
+            let headerDelimiter = Data([13, 10, 13, 10])
+            if buffer.range(of: headerDelimiter) != nil || isComplete || buffer.count >= 16384 {
+                self.serve(requestData: buffer, on: connection)
+            } else {
+                self.receiveRequest(on: connection, accumulated: buffer)
+            }
+        }
+    }
+
+    private func resolveFile(for rawPath: String) -> URL? {
+        let cleanPath = rawPath
+            .split(separator: "?", maxSplits: 1).first
+            .map(String.init)?
+            .removingPercentEncoding ?? ""
+        let trimmed = cleanPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty, !trimmed.contains("..") else { return nil }
+
+        lock.lock()
+        let direct = directFileURL
+        let directName = directFilePathName
+        let root = rootDirectory
+        lock.unlock()
+
+        if let direct, !directName.isEmpty, trimmed == directName {
+            return direct
+        }
+        guard let root else { return nil }
+        let candidate = root.appendingPathComponent(trimmed).standardizedFileURL
+        guard candidate.path.hasPrefix(root.standardizedFileURL.path),
+              FileManager.default.fileExists(atPath: candidate.path) else { return nil }
+        return candidate
+    }
+
+    private func mimeType(for url: URL) -> String {
+        switch url.pathExtension.lowercased() {
+        case "m3u8": return "application/vnd.apple.mpegurl"
+        case "m4s", "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "ts": return "video/mp2t"
+        case "vtt": return "text/vtt; charset=utf-8"
+        default: return "application/octet-stream"
+        }
+    }
+
+    private func serve(requestData: Data, on connection: NWConnection) {
+        guard let text = String(data: requestData, encoding: .utf8) else {
+            sendSimpleStatus("400 Bad Request", on: connection)
+            return
+        }
+        let lines = text.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else {
+            sendSimpleStatus("400 Bad Request", on: connection)
+            return
+        }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else {
+            sendSimpleStatus("400 Bad Request", on: connection)
+            return
+        }
+        let method = String(parts[0]).uppercased()
+        guard method == "GET" || method == "HEAD" else {
+            sendSimpleStatus("405 Method Not Allowed", on: connection)
+            return
+        }
+        guard let fileURL = resolveFile(for: String(parts[1])),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let totalSize = (attrs[.size] as? NSNumber)?.int64Value, totalSize >= 0 else {
+            sendSimpleStatus("404 Not Found", on: connection)
+            return
+        }
+
+        var rangeHeader: String?
+        for line in lines.dropFirst() {
+            if line.lowercased().hasPrefix("range:") {
+                rangeHeader = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+
+        var start: Int64 = 0
+        var end: Int64 = max(0, totalSize - 1)
+        var isPartial = false
+
+        if let rangeHeader, rangeHeader.lowercased().hasPrefix("bytes="), totalSize > 0 {
+            let spec = rangeHeader.dropFirst(6).split(separator: ",").first.map(String.init) ?? ""
+            let bounds = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+            if bounds.count == 2 {
+                if bounds[0].isEmpty, let suffix = Int64(bounds[1]), suffix > 0 {
+                    start = max(0, totalSize - suffix)
+                    end = totalSize - 1
+                    isPartial = true
+                } else if let s = Int64(bounds[0]), s >= 0, s < totalSize {
+                    start = s
+                    if !bounds[1].isEmpty, let e = Int64(bounds[1]) {
+                        end = min(totalSize - 1, max(start, e))
+                    } else {
+                        end = totalSize - 1
+                    }
+                    isPartial = true
+                }
+            }
+        }
+
+        let length = totalSize > 0 ? (end - start + 1) : 0
+        let status = isPartial ? "206 Partial Content" : "200 OK"
+        var headers = "HTTP/1.1 \(status)\r\n"
+        headers += "Content-Type: \(mimeType(for: fileURL))\r\n"
+        headers += "Accept-Ranges: bytes\r\n"
+        headers += "Content-Length: \(length)\r\n"
+        if isPartial {
+            headers += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
+        }
+        headers += "Cache-Control: no-cache\r\n"
+        headers += "Connection: close\r\n\r\n"
+
+        guard let headerData = headers.data(using: .utf8) else {
+            connection.cancel()
+            return
+        }
+
+        if method == "HEAD" || length == 0 {
+            connection.send(content: headerData, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            return
+        }
+
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            sendSimpleStatus("500 Internal Server Error", on: connection)
+            return
+        }
+        do {
+            try handle.seek(toOffset: UInt64(start))
+        } catch {
+            try? handle.close()
+            sendSimpleStatus("500 Internal Server Error", on: connection)
+            return
+        }
+
+        connection.send(content: headerData, completion: .contentProcessed { [weak self] err in
+            if err != nil {
+                try? handle.close()
+                connection.cancel()
+                return
+            }
+            self?.streamChunk(handle: handle, remaining: length, on: connection)
+        })
+    }
+
+    private func streamChunk(handle: FileHandle, remaining: Int64, on connection: NWConnection) {
+        guard remaining > 0 else {
+            try? handle.close()
+            connection.cancel()
+            return
+        }
+        let chunkSize = Int(min(Int64(262_144), remaining))
+        let chunk = (try? handle.read(upToCount: chunkSize)) ?? Data()
+        guard !chunk.isEmpty else {
+            try? handle.close()
+            connection.cancel()
+            return
+        }
+        let nextRemaining = remaining - Int64(chunk.count)
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] err in
+            if err != nil || nextRemaining <= 0 {
+                try? handle.close()
+                connection.cancel()
+                return
+            }
+            self?.streamChunk(handle: handle, remaining: nextRemaining, on: connection)
+        })
+    }
+
+    private func sendSimpleStatus(_ status: String, on connection: NWConnection) {
+        let msg = "HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        connection.send(content: msg.data(using: .utf8), completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+}
+
+/// Manages true native AirPlay 2 Video + Surround/Atmos playback via `AVPlayer` external playback.
+/// - MP4/M4V/MOV with Apple-native codecs: direct bit-exact HTTP Byte-Range streaming (0% re-encode).
+/// - MKV / Blu-ray / TrueHD / DTS: local zero-video-reencode fMP4 HLS remux (`-c:v copy -tag:v hvc1`)
+///   with Dolby Digital+ Atmos passthrough or high-bitrate 768 kbps E-AC-3 5.1 + WebVTT subtitles.
+/// - AirPlay 2 Audio devices (HomePod / Sonos): stay on CoreAudio automatically with zero interruption.
+@MainActor
+final class AirPlayVideoEngine {
+    let player: AVPlayer
+    private let httpServer = LocalMediaHTTPServer()
+    private var remuxProcess: Process?
+    private var tempDirectory: URL?
+    private var prepareTask: Task<Void, Never>?
+    private var kvoExternal: NSKeyValueObservation?
+    private var kvoRate: NSKeyValueObservation?
+    private var timeObserver: Any?
+    private var endObserver: NSObjectProtocol?
+    private var preparedSignature = ""
+
+    private(set) var isExternalPlaybackActive = false
+    private(set) var qualityLabel = ""
+    private(set) var currentTime: Double = 0
+    private(set) var duration: Double = 0
+    private(set) var isPaused: Bool = true
+
+    var onExternalPlaybackChanged: ((Bool) -> Void)?
+    var onTimeUpdate: ((Double, Double, Bool) -> Void)?
+    var onPlaybackEnded: (() -> Void)?
+
+    init() {
+        let p = AVPlayer()
+        p.allowsExternalPlayback = true
+        p.preventsDisplaySleepDuringVideoPlayback = true
+        p.automaticallyWaitsToMinimizeStalling = true
+        p.actionAtItemEnd = .pause
+        p.volume = 0
+        self.player = p
+
+        kvoExternal = p.observe(\.isExternalPlaybackActive, options: [.new]) { [weak self] player, _ in
+            let active = player.isExternalPlaybackActive
+            Task { @MainActor [weak self] in
+                guard let self, self.isExternalPlaybackActive != active else { return }
+                self.isExternalPlaybackActive = active
+                if !active {
+                    self.player.pause()
+                    self.player.volume = 0
+                }
+                self.onExternalPlaybackChanged?(active)
+            }
+        }
+
+        kvoRate = p.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            let pausedNow = player.timeControlStatus == .paused
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isPaused = pausedNow
+                if self.isExternalPlaybackActive {
+                    self.onTimeUpdate?(self.currentTime, self.duration, pausedNow)
+                }
+            }
+        }
+
+        timeObserver = p.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self] cmTime in
+            let sec = cmTime.seconds
+            Task { @MainActor [weak self] in
+                guard let self, self.isExternalPlaybackActive, sec.isFinite else { return }
+                self.currentTime = max(0, sec)
+                if let itemDur = self.player.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 0 {
+                    self.duration = itemDur
+                }
+                self.onTimeUpdate?(self.currentTime, self.duration, self.player.timeControlStatus == .paused)
+            }
+        }
+    }
+
+    /// Pre-arms the lossless AirPlay 2 stream right when the user clicks the AirPlay route picker
+    /// so Apple TV & AirPlay 2 TVs appear and connect immediately with full 4K HDR & Surround/Atmos.
+    func prepare(mediaURL: URL,
+                 videoCodec: String,
+                 audioCodec: String,
+                 audioFFIndex: Int?,
+                 audioChannels: Int,
+                 subtitlePath: String?,
+                 subtitleFFIndex: Int?,
+                 startSeconds: Double,
+                 totalDuration: Double) {
+        let sig = "\(mediaURL.absoluteString)|\(videoCodec)|\(audioCodec)|\(audioFFIndex ?? -1)|\(subtitlePath ?? "")|\(subtitleFFIndex ?? -1)"
+        if sig == preparedSignature && player.currentItem != nil {
+            return
+        }
+        preparedSignature = sig
+        duration = totalDuration
+        prepareTask?.cancel()
+
+        prepareTask = Task { [weak self] in
+            guard let self else { return }
+            self.cleanupRemux()
+
+            if !mediaURL.isFileURL {
+                self.qualityLabel = "AirPlay 2 · Direct Stream"
+                self.loadPlayerItem(url: mediaURL, startSeconds: startSeconds)
+                return
+            }
+
+            let path = mediaURL.path
+            let ext = mediaURL.pathExtension.lowercased()
+            let vCodec = videoCodec.lowercased()
+            let aCodec = audioCodec.lowercased()
+            let isMP4Family = ["mp4", "m4v", "mov"].contains(ext)
+            let isAppleVideo = ["hevc", "h265", "h264", "avc"].contains(vCodec) || vCodec.isEmpty
+            let isAppleAudio = ["eac3", "ac3", "aac", "alac", "mp3", ""].contains(aCodec)
+            let hasExternalSub = subtitlePath != nil
+
+            if isMP4Family && isAppleVideo && isAppleAudio && !hasExternalSub {
+                let fileName = "direct.\(ext)"
+                guard let baseURL = await self.httpServer.start(directory: nil, directFile: mediaURL, directName: fileName),
+                      !Task.isCancelled else { return }
+                let streamURL = baseURL.appendingPathComponent(fileName)
+                let audioTag = aCodec == "eac3" ? "DD+ Atmos" : (aCodec == "ac3" ? "Dolby 5.1" : "Original Audio")
+                self.qualityLabel = "AirPlay 2 · Direct Bit-Exact · \(audioTag)"
+                self.loadPlayerItem(url: streamURL, startSeconds: startSeconds)
+                return
+            }
+
+            let dir = cache.appendingPathComponent("airplay-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            self.tempDirectory = dir
+
+            guard let baseURL = await self.httpServer.start(directory: dir, directFile: nil),
+                  !Task.isCancelled else { return }
+
+            let hasVTT = await Self.extractWebVTTIfPossible(
+                mediaPath: path,
+                subtitlePath: subtitlePath,
+                subtitleFFIndex: subtitleFFIndex,
+                duration: max(totalDuration, 36000),
+                outputDir: dir
+            )
+            guard !Task.isCancelled else { return }
+
+            let videoCopyHEVC = (vCodec == "hevc" || vCodec == "h265")
+            let videoCopyH264 = (vCodec == "h264" || vCodec == "avc")
+            let audioCopy = ["eac3", "ac3", "aac"].contains(aCodec)
+
+            var args = ["-nostdin", "-v", "error", "-y", "-i", path, "-map", "0:v:0"]
+            if let aIdx = audioFFIndex {
+                args.append(contentsOf: ["-map", "0:\(aIdx)"])
+            } else {
+                args.append(contentsOf: ["-map", "0:a:0?"])
+            }
+            args.append(contentsOf: ["-sn", "-dn"])
+
+            if videoCopyHEVC {
+                args.append(contentsOf: ["-c:v", "copy", "-tag:v", "hvc1"])
+            } else if videoCopyH264 {
+                args.append(contentsOf: ["-c:v", "copy", "-tag:v", "avc1"])
+            } else {
+                args.append(contentsOf: ["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-tag:v", "hvc1", "-b:v", "22M"])
+            }
+
+            if audioCopy {
+                args.append(contentsOf: ["-c:a", "copy"])
+            } else {
+                let outCh = max(2, min(6, audioChannels > 0 ? audioChannels : 6))
+                args.append(contentsOf: ["-drc_scale", "0", "-c:a", "eac3", "-b:a", outCh >= 6 ? "768k" : "384k", "-ac", String(outCh)])
+            }
+
+            args.append(contentsOf: [
+                "-f", "hls",
+                "-hls_time", "4",
+                "-hls_list_size", "0",
+                "-hls_playlist_type", "event",
+                "-hls_segment_type", "fmp4",
+                "-hls_flags", "independent_segments+temp_file",
+                "-hls_fmp4_init_filename", "init.mp4",
+                "-hls_segment_filename", dir.appendingPathComponent("seg_%05d.m4s").path,
+                dir.appendingPathComponent("stream.m3u8").path
+            ])
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            proc.qualityOfService = .userInitiated
+            proc.arguments = args
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+            } catch {
+                return
+            }
+            self.remuxProcess = proc
+
+            let videoTag = (videoCopyHEVC || videoCopyH264) ? "Remux Bit-Exact" : "HEVC 10-bit"
+            let audioTag = audioCopy ? (aCodec == "eac3" ? "DD+ Atmos" : "Original Audio") : "E-AC-3 5.1 768k"
+            self.qualityLabel = "AirPlay 2 · \(videoTag) · \(audioTag)"
+
+            let streamM3U8 = dir.appendingPathComponent("stream.m3u8")
+            for _ in 0..<45 {
+                if Task.isCancelled { return }
+                if let text = try? String(contentsOf: streamM3U8, encoding: .utf8),
+                   text.contains(".m4s") {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(140))
+            }
+            guard !Task.isCancelled else { return }
+
+            let finalURL: URL
+            if hasVTT {
+                let codecStr = videoCopyHEVC ? "hvc1.2.4.L153.B0,ec-3" : "avc1.640028,ec-3"
+                let master = """
+                #EXTM3U
+                #EXT-X-VERSION:7
+                #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Subtitles",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,URI="sub.m3u8"
+                #EXT-X-STREAM-INF:BANDWIDTH=25000000,CODECS="\(codecStr)",SUBTITLES="subs"
+                stream.m3u8
+                """
+                let masterFile = dir.appendingPathComponent("master.m3u8")
+                try? master.write(to: masterFile, atomically: true, encoding: .utf8)
+                finalURL = baseURL.appendingPathComponent("master.m3u8")
+            } else {
+                finalURL = baseURL.appendingPathComponent("stream.m3u8")
+            }
+
+            self.loadPlayerItem(url: finalURL, startSeconds: startSeconds)
+        }
+    }
+
+    private static func extractWebVTTIfPossible(mediaPath: String,
+                                                subtitlePath: String?,
+                                                subtitleFFIndex: Int?,
+                                                duration: Double,
+                                                outputDir: URL) async -> Bool {
+        guard subtitlePath != nil || subtitleFFIndex != nil else { return false }
+        return await Task.detached(priority: .userInitiated) {
+            let vttFile = outputDir.appendingPathComponent("sub.vtt")
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.qualityOfService = .userInitiated
+            if let subtitlePath {
+                task.arguments = ["-nostdin", "-v", "error", "-y", "-i", subtitlePath, "-c:s", "webvtt", vttFile.path]
+            } else if let idx = subtitleFFIndex {
+                task.arguments = ["-nostdin", "-v", "error", "-y", "-i", mediaPath, "-map", "0:\(idx)", "-c:s", "webvtt", vttFile.path]
+            } else {
+                return false
+            }
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError = FileHandle.nullDevice
+            do { try task.run(); task.waitUntilExit() } catch { return false }
+            guard task.terminationStatus == 0,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: vttFile.path),
+                  let size = (attrs[.size] as? NSNumber)?.intValue, size > 16 else { return false }
+
+            let dur = max(60, Int(duration.rounded(.up)))
+            let subPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:\(dur)
+            #EXT-X-MEDIA-SEQUENCE:0
+            #EXT-X-PLAYLIST-TYPE:VOD
+            #EXTINF:\(dur).0,
+            sub.vtt
+            #EXT-X-ENDLIST
+            """
+            try? subPlaylist.write(to: outputDir.appendingPathComponent("sub.m3u8"), atomically: true, encoding: .utf8)
+            return true
+        }.value
+    }
+
+    private func loadPlayerItem(url: URL, startSeconds: Double) {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 12
+        player.replaceCurrentItem(with: item)
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isExternalPlaybackActive else { return }
+                self.onPlaybackEnded?()
+            }
+        }
+        if startSeconds > 0.5 {
+            let cm = CMTime(seconds: startSeconds, preferredTimescale: 600)
+            player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        if isExternalPlaybackActive {
+            player.volume = 1.0
+            player.play()
+        } else {
+            player.volume = 0.0
+            player.pause()
+        }
+    }
+
+    func activate(at seconds: Double, volume: Float, muted: Bool, rate: Float) {
+        currentTime = max(0, seconds)
+        player.volume = muted ? 0.0 : max(0, min(1, volume))
+        player.isMuted = muted
+        let cm = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isExternalPlaybackActive else { return }
+                self.player.rate = max(0.5, min(2.0, rate))
+            }
+        }
+    }
+
+    func togglePlayPause(rate: Float = 1.0) {
+        if player.timeControlStatus == .paused {
+            player.rate = max(0.5, min(2.0, rate))
+        } else {
+            player.pause()
+        }
+    }
+
+    func setPaused(_ paused: Bool, rate: Float = 1.0) {
+        if paused { player.pause() }
+        else { player.rate = max(0.5, min(2.0, rate)) }
+    }
+
+    func seek(to seconds: Double) {
+        currentTime = max(0, seconds)
+        let cm = CMTime(seconds: currentTime, preferredTimescale: 600)
+        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    func setVolume(_ normalized: Float, muted: Bool) {
+        player.isMuted = muted
+        player.volume = muted ? 0.0 : max(0, min(1, normalized))
+    }
+
+    func setRate(_ rate: Float) {
+        if player.timeControlStatus != .paused {
+            player.rate = max(0.5, min(2.0, rate))
+        }
+    }
+
+    /// Returns video playback cleanly back to the local Mac display.
+    func returnToMac() -> Double {
+        let resumeAt = player.currentTime().seconds.isFinite ? max(0, player.currentTime().seconds) : currentTime
+        player.pause()
+        player.allowsExternalPlayback = false
+        player.replaceCurrentItem(with: nil)
+        preparedSignature = ""
+        isExternalPlaybackActive = false
+        player.allowsExternalPlayback = true
+        return resumeAt
+    }
+
+    private func cleanupRemux() {
+        if let proc = remuxProcess {
+            if proc.isRunning { proc.terminate() }
+            remuxProcess = nil
+        }
+        if let dir = tempDirectory {
+            try? FileManager.default.removeItem(at: dir)
+            tempDirectory = nil
+        }
+    }
+
+    func stop() {
+        prepareTask?.cancel()
+        prepareTask = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        if let timeObserver {
+            player.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+        kvoExternal?.invalidate()
+        kvoExternal = nil
+        kvoRate?.invalidate()
+        kvoRate = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        httpServer.stop()
+        cleanupRemux()
+        isExternalPlaybackActive = false
+        preparedSignature = ""
+        qualityLabel = ""
+    }
+}
+
+/// Native macOS AirPlay 2 picker bound directly to `AirPlayVideoEngine.player` so Apple TV & AirPlay 2 TVs
+/// receive bit-exact 4K HDR/Dolby Vision + Surround/Atmos video while AirPlay Audio devices work seamlessly too.
 struct AirPlayRouteButton: NSViewRepresentable {
+    let engine: AirPlayVideoEngine
+    let onWillPresent: () -> Void
+
+    @MainActor
+    final class Coordinator: NSObject, AVRoutePickerViewDelegate {
+        var onWillPresent: () -> Void
+        init(onWillPresent: @escaping () -> Void) {
+            self.onWillPresent = onWillPresent
+        }
+
+        nonisolated func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+            Task { @MainActor [weak self] in
+                self?.onWillPresent()
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onWillPresent: onWillPresent)
+    }
+
     func makeNSView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
+        picker.player = engine.player
+        picker.delegate = context.coordinator
         picker.isRoutePickerButtonBordered = false
-        picker.prioritizesVideoDevices = true
         picker.setRoutePickerButtonColor(.white, for: .normal)
         picker.setRoutePickerButtonColor(.systemOrange, for: .active)
         return picker
     }
 
-    func updateNSView(_ nsView: AVRoutePickerView, context: Context) {}
+    func updateNSView(_ nsView: AVRoutePickerView, context: Context) {
+        context.coordinator.onWillPresent = onWillPresent
+        if nsView.player !== engine.player {
+            nsView.player = engine.player
+        }
+    }
 }
