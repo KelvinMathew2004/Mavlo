@@ -2,14 +2,49 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface MovieView : NSOpenGLView
+/**
+ * Native Metal-backed video surface for Defuse.
+ * Bridges libmpv's 16-bit half-float output via a zero-copy IOSurface into a
+ * triple-buffered CAMetalLayer with real CAEDRMetadata (HDR10 PQ / HLG) and
+ * GPU-accelerated Gaussian ambient glow.
+ */
+@interface MovieView : NSView
+
 - (instancetype)init;
-- (BOOL)start:(NSString *)path options:(NSDictionary<NSString *, NSString *> *)options;
+
+/// Initializes libmpv, configures CoreAudio / Dolby Atmos bitstream routing, and loads the media path.
+- (BOOL)start:(NSString *)path
+      options:(NSDictionary<NSString *, NSString *> *)options
+  audioDevice:(nullable NSString *)audioDevice
+enableBitstream:(BOOL)enableBitstream;
+
+/// Updates live ambient glow toggle, brightness (0.0 - 2.0), and spread (0.15 - 2.0).
 - (void)setAmbientEnabled:(BOOL)enabled brightness:(double)brightness spread:(double)spread;
+
+/// Enables or disables macOS Extended Dynamic Range (EDR) output on the CAMetalLayer.
+- (void)setEDREnabled:(BOOL)enabled;
+
+/// Switches the Metal layer color space between ITUR_2100_PQ, Display P3, and sRGB.
+- (void)setColorSpacePQ:(BOOL)pq wideGamut:(BOOL)wideGamut;
+
+/// Passes mastering display luminance (nits) or HLG signaling into CAMetalLayer.EDRMetadata.
+- (void)setHDRMetadataWithMinLuma:(double)minLuma
+                          maxLuma:(double)maxLuma
+                            isHLG:(BOOL)isHLG
+    NS_SWIFT_NAME(setHDRMetadata(minLuma:maxLuma:isHLG:));
+
+/// Dispatches an asynchronous mpv command array (e.g. @[@"cycle", @"pause"]).
 - (void)send:(NSArray<NSString *> *)arguments;
+
+/// Reads an mpv property as an NSString (returns @"" if unavailable).
 - (NSString *)read:(NSString *)key;
+
+/// Polls the next pending mpv event name without blocking (returns @"" if none).
 - (NSString *)poll;
+
+/// Tears down the Metal/IOSurface bridge, render context, and mpv handle cleanly.
 - (void)shutdown;
+
 @end
 
 NS_ASSUME_NONNULL_END

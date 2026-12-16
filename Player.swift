@@ -1,5 +1,41 @@
+import CoreSpotlight
 import SwiftUI
 import UniformTypeIdentifiers
+
+/// Indexes Defuse's library in macOS Spotlight (⌘Space) and removes entries when titles are deleted.
+private enum SpotlightIndexer {
+    static func index(films: [Film], info: [String: Match]) {
+        guard CSSearchableIndex.isIndexingAvailable() else { return }
+        var items = [CSSearchableItem]()
+        var seenShows = Set<String>()
+
+        for film in films {
+            let match = info[film.id]
+            let isShow = film.episode != nil
+            if isShow {
+                let showKey = film.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard seenShows.insert(showKey).inserted else { continue }
+            }
+            let attrs = CSSearchableItemAttributeSet(contentType: .movie)
+            attrs.title = match?.title ?? match?.name ?? film.title
+            attrs.contentDescription = match?.overview
+            if let genres = match?.genreNames, !genres.isEmpty {
+                attrs.keywords = genres + [film.year].filter { !$0.isEmpty }
+            }
+            if let thumb = try? Data(contentsOf: film.frame) {
+                attrs.thumbnailData = thumb
+            }
+            let item = CSSearchableItem(uniqueIdentifier: film.id, domainIdentifier: "com.defuse.library", attributeSet: attrs)
+            items.append(item)
+        }
+        CSSearchableIndex.default().indexSearchableItems(items)
+    }
+
+    static func remove(ids: [String]) {
+        guard !ids.isEmpty, CSSearchableIndex.isIndexingAvailable() else { return }
+        CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: ids)
+    }
+}
 
 @MainActor
 final class Library: ObservableObject {
@@ -14,11 +50,70 @@ final class Library: ObservableObject {
     let trakt = Trakt()
     @Published var generation = 0
     @Published private(set) var roots = defaults.stringArray(forKey: "roots") ?? []
+    @Published var servers: [MediaServer] = {
+        guard let data = defaults.data(forKey: "mediaServers"),
+              let list = try? JSONDecoder().decode([MediaServer].self, from: data) else { return [] }
+        return list
+    }()
     private var bookmarks = defaults.dictionary(forKey: "libraryBookmarks") as? [String: Data] ?? [:]
     private var active = [String: URL]()
     private var scanner: Task<Void, Never>?
     private var barPreloader: Task<Void, Never>?
     private var lastScan = Date.distantPast
+
+    func addServer(_ server: MediaServer) {
+        servers.append(server)
+        saveServers()
+        scan()
+    }
+
+    func removeServer(_ id: UUID) {
+        servers.removeAll { $0.id == id }
+        saveServers()
+        scan()
+    }
+
+    private func saveServers() {
+        if let data = try? JSONEncoder().encode(servers) {
+            defaults.set(data, forKey: "mediaServers")
+        }
+    }
+
+    func playStream(url: URL, title: String = "") {
+        let film = Film(remoteURL: url, title: title.isEmpty ? url.lastPathComponent : title, sourceName: "Stream")
+        if !films.contains(film) {
+            films.insert(film, at: 0)
+        }
+        play(film)
+    }
+
+    func openDropped(urls: [URL]) {
+        var addedFolder = false
+        for url in urls {
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            if isDir {
+                if !roots.contains(url.path) {
+                    roots.append(url.path)
+                    remember(url)
+                    addedFolder = true
+                }
+                continue
+            }
+            let ext = url.pathExtension.lowercased()
+            if ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"].contains(ext), let activePlayback = playback {
+                activePlayback.loadExternalSubtitle(url)
+                return
+            }
+            if extensions.contains(ext) {
+                let film = Film(url)
+                if !films.contains(film) { films.insert(film, at: 0) }
+                if playback != nil { playback?.close() }
+                play(film)
+                return
+            }
+        }
+        if addedFolder { scan() }
+    }
 
     func browse() {
         let panel = NSOpenPanel()
@@ -51,7 +146,7 @@ final class Library: ObservableObject {
 
     /// Rescans library folders when the app becomes active (debounced so quick app switches stay lightweight).
     func rescanIfNeeded() {
-        guard !playing, !roots.isEmpty, Date().timeIntervalSince(lastScan) >= 3 else { return }
+        guard !playing, (!roots.isEmpty || !servers.isEmpty), Date().timeIntervalSince(lastScan) >= 3 else { return }
         scan()
     }
 
@@ -86,8 +181,16 @@ final class Library: ObservableObject {
         roots = Array(Set(locations)).sorted()
         defaults.set(roots, forKey: "roots")
         defaults.set(bookmarks, forKey: "libraryBookmarks")
+        let configuredServers = servers
         scanner = Task {
-            let library = await Task.detached { Film.scan(paths) }.value
+            let local = await Task.detached { Film.scan(paths) }.value
+            var remote = [Film]()
+            for server in configuredServers {
+                if let fetched = try? await MediaServerClient.shared.fetchFilms(from: server) {
+                    remote.append(contentsOf: fetched)
+                }
+            }
+            let library = local + remote
             guard !Task.isCancelled else { return }
             let previous = selected
             films = library
@@ -97,15 +200,168 @@ final class Library: ObservableObject {
             } else {
                 select(films.first { $0.id == defaults.string(forKey:"last") } ?? films.first)
             }
+            cleanupRemovedMedia(keeping: library, scannedPaths: paths)
+            SpotlightIndexer.index(films: library, info: info)
             precomputeLetterbox()
         }
+    }
+
+    /// Wipes all cached artwork, metadata, letterbox crops, scrubbing thumbnails, downloaded subtitles,
+    /// and UserDefaults records for any movie or episode removed from the library.
+    func purgeData(for filmKeys: [String], filmIDs: [String] = []) {
+        guard !filmKeys.isEmpty else { return }
+        let keySet = Set(filmKeys)
+        let fm = FileManager.default
+
+        for key in keySet {
+            for prefix in ["resume.", "duration.", "rating.", "watched.", "lastWatched.", "audio.", "sub.", "subdelay.", "audiodelay."] {
+                defaults.removeObject(forKey: prefix + key)
+            }
+            try? fm.removeItem(at: cache.appendingPathComponent(key + ".jpg"))
+            try? fm.removeItem(at: cache.appendingPathComponent(key + "-ratings.json"))
+            try? fm.removeItem(at: cache.appendingPathComponent("bars8-\(key).json"))
+            try? fm.removeItem(at: cache.appendingPathComponent("bars7-\(key).json"))
+            try? fm.removeItem(at: cache.appendingPathComponent("bars6-\(key).json"))
+        }
+
+        if let entries = try? fm.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil) {
+            for url in entries {
+                let name = url.lastPathComponent
+                for key in keySet {
+                    if name.hasPrefix("thumbs-\(key)-") || name.hasPrefix("osub-\(key)-") {
+                        try? fm.removeItem(at: url)
+                        break
+                    }
+                }
+            }
+        }
+
+        for id in filmIDs {
+            info.removeValue(forKey: id)
+            progress.removeValue(forKey: id)
+            if defaults.string(forKey: "last") == id {
+                defaults.removeObject(forKey: "last")
+            }
+        }
+        SpotlightIndexer.remove(ids: filmIDs)
+
+        var tracked = defaults.dictionary(forKey: "trackedFilmKeys") as? [String: String] ?? [:]
+        for key in keySet { tracked.removeValue(forKey: key) }
+        defaults.set(tracked, forKey: "trackedFilmKeys")
+    }
+
+    /// Detects files that disappeared from accessible watched folders and purges their orphaned app data
+    /// while safely sparing titles on temporarily disconnected external drives.
+    private func cleanupRemovedMedia(keeping current: [Film], scannedPaths: [String]) {
+        let fm = FileManager.default
+        let activeKeys = Set(current.map(\.key))
+        var tracked = defaults.dictionary(forKey: "trackedFilmKeys") as? [String: String] ?? [:]
+        var removedKeys = [String]()
+        var removedIDs = [String]()
+
+        for (key, path) in tracked where !activeKeys.contains(key) {
+            let isLocal = path.hasPrefix("/")
+            if !isLocal {
+                removedKeys.append(key)
+                removedIDs.append(path)
+                continue
+            }
+            // Only purge if the parent folder is still mounted/accessible (or no longer in watched roots).
+            let parentMounted = scannedPaths.contains { path.hasPrefix($0) && fm.fileExists(atPath: $0) }
+            let stillInRoots = roots.contains { path.hasPrefix($0) }
+            if parentMounted || !stillInRoots {
+                if !fm.fileExists(atPath: path) || !stillInRoots {
+                    removedKeys.append(key)
+                    removedIDs.append(path)
+                }
+            }
+        }
+
+        for film in current {
+            tracked[film.key] = film.id
+        }
+        for key in removedKeys { tracked.removeValue(forKey: key) }
+        defaults.set(tracked, forKey: "trackedFilmKeys")
+
+        if !removedKeys.isEmpty {
+            purgeData(for: removedKeys, filmIDs: removedIDs)
+        }
+    }
+
+    /// Moves one or more local movies/episodes to the macOS Trash and wipes all associated Defuse data.
+    func deleteFilms(_ targets: [Film]) {
+        guard !targets.isEmpty else { return }
+        let fm = FileManager.default
+        var trashed = [Film]()
+
+        for film in targets {
+            if playback?.film == film { playback?.close() }
+            if film.url.isFileURL && fm.fileExists(atPath: film.url.path) {
+                do {
+                    try fm.trashItem(at: film.url, resultingItemURL: nil)
+                    trashed.append(film)
+                } catch {
+                    message = "Could not move \"\(film.title)\" to Trash: \(error.localizedDescription)"
+                }
+            } else {
+                trashed.append(film)
+            }
+        }
+
+        guard !trashed.isEmpty else { return }
+        let removedIDs = Set(trashed.map(\.id))
+        purgeData(for: trashed.map(\.key), filmIDs: Array(removedIDs))
+        films.removeAll { removedIDs.contains($0.id) }
+        if let current = selected, removedIDs.contains(current.id) {
+            select(films.first)
+        }
+    }
+
+    func resetProgress(for film: Film) {
+        progress[film.id] = 0
+        defaults.removeObject(forKey: "resume." + film.key)
+        defaults.removeObject(forKey: "watched." + film.key)
+        defaults.removeObject(forKey: "lastWatched." + film.key)
+    }
+
+    func toggleWatched(for film: Film) {
+        if isWatched(film) {
+            resetProgress(for: film)
+        } else {
+            progress[film.id] = 100
+            defaults.set(100.0, forKey: "resume." + film.key)
+            defaults.set(true, forKey: "watched." + film.key)
+            defaults.set(Date().timeIntervalSinceReferenceDate, forKey: "lastWatched." + film.key)
+            if trakt.connected {
+                trakt.send(film, info[film.id], event: "stop", progress: 100)
+            }
+        }
+    }
+
+    func lastWatchedDate(for film: Film) -> Double {
+        defaults.double(forKey: "lastWatched." + film.key)
+    }
+
+    func refreshMetadata(for film: Film) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: cache.appendingPathComponent(film.key + "-ratings.json"))
+        try? fm.removeItem(at: film.frame)
+        info.removeValue(forKey: film.id)
+        generation += 1
+        Task { await metadata(film) }
+    }
+
+    func openFromSpotlight(id: String) {
+        guard let film = films.first(where: { $0.id == id }) else { return }
+        select(film)
+        if !playing { play(film) }
     }
 
     /// Pre-calculates and caches black-bar crop values in the background so playback starts cropped immediately.
     func precomputeLetterbox() {
         barPreloader?.cancel()
         guard !playing, !defaults.bool(forKey: "keepBlackBars") else { return }
-        let queue = films
+        let queue = films.filter { !$0.isRemote }
         guard !queue.isEmpty else { return }
         barPreloader = Task(priority: .background) { [weak self] in
             // Prioritize the currently selected film first, then scan remaining library items.
@@ -134,7 +390,11 @@ final class Library: ObservableObject {
         guard info[film.id] == nil else { return }
         let token = Vault.read("tmdb")
 
-        do { info[film.id] = try await Artwork.shared.match(film,token:token) }
+        do {
+            let hit = try await Artwork.shared.match(film,token:token)
+            info[film.id] = hit
+            if hit != nil { SpotlightIndexer.index(films: [film], info: info) }
+        }
         catch { if !Task.isCancelled { message = "TMDB lookup failed. Check your read token and network." } }
     }
     func rate(_ film: Film,_ value:Int) {
@@ -178,6 +438,7 @@ final class Library: ObservableObject {
         defaults.set(film.id, forKey: "last")
         let offset = restart ? 0 : progress[film.id] ?? 0
         let upNext = nextEpisode(after: film)
+        let shouldAutoplayNext = defaults.object(forKey: "autoplayNextEpisode") as? Bool ?? true
         playback = Playback(
             film: film,
             match: info[film.id],
@@ -197,6 +458,7 @@ final class Library: ObservableObject {
             if event != "error" && event != "cancel" {
                 progress[film.id] = value
                 defaults.set(value, forKey: "resume." + film.key)
+                defaults.set(Date().timeIntervalSinceReferenceDate, forKey: "lastWatched." + film.key)
                 if value >= 80 {
                     defaults.set(true, forKey: "watched." + film.key)
                 }
@@ -205,8 +467,13 @@ final class Library: ObservableObject {
                 }
             }
             if ["stop", "error", "cancel"].contains(event) {
+                let completedNaturally = (event == "stop" && value >= 99.5)
                 playback = nil
-                precomputeLetterbox()
+                if completedNaturally, shouldAutoplayNext, let upNext {
+                    Task { @MainActor in self.play(upNext) }
+                } else {
+                    precomputeLetterbox()
+                }
             }
         }
     }

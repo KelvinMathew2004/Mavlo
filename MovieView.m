@@ -1,300 +1,561 @@
+#ifndef GL_SILENCE_DEPRECATION
+#define GL_SILENCE_DEPRECATION 1
+#endif
 #import "MovieView.h"
+#import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
+#import <OpenGL/CGLIOSurface.h>
+#import <OpenGL/OpenGL.h>
 #import <OpenGL/gl3.h>
-#import <mpv/client.h>
-#import <mpv/render_gl.h>
+#import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <math.h>
+#import <mpv/client.h>
+#import <mpv/render_gl.h>
 
-static void *lookup(void *ctx, const char *name) {
+// FourCC for 64-bit IEEE half-float RGBA (kCVPixelFormatType_64RGBAHalf = 'RGhA').
+static const uint32_t kDefusePixelFormat64RGBAHalf = 0x52476841;
+
+// OpenGL symbol resolver passed to mpv_render_context_create.
+static void *lookupGLProc(void *ctx, const char *name) {
+    (void)ctx;
     return dlsym(RTLD_DEFAULT, name);
 }
 
-static void redraw(void *ctx) {
+@interface MovieView ()
+- (void)scheduleRender;
+@end
+
+// libmpv invokes this from its render thread whenever a new frame is ready.
+static void mpvRedrawCallback(void *ctx) {
     MovieView *view = (__bridge MovieView *)ctx;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        view.needsDisplay = YES;
-    });
+    [view scheduleRender];
 }
 
-static const char *kQuadVert =
-"#version 150 core\n"
-"out vec2 vUV;\n"
-"void main() {\n"
-"    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
-"    vUV = p * 0.5 + 0.5;\n"
-"    gl_Position = vec4(p, 0.0, 1.0);\n"
-"}\n";
-
-// Crops the active movie rectangle from the mpv offscreen frame and downsamples it into the blur pyramid.
-static const char *kExtractFrag =
-"#version 150 core\n"
-"in vec2 vUV;\n"
-"out vec4 fragColor;\n"
-"uniform sampler2D uTex;\n"
-"uniform vec4 uRect;\n"
-"void main() {\n"
-"    vec2 uv = uRect.xy + clamp(vUV, vec2(0.008), vec2(0.992)) * uRect.zw;\n"
-"    fragColor = texture(uTex, uv);\n"
-"}\n";
-
-// Separable 9-tap Gaussian blur pass (run H+V across multiple mip levels for a velvety, streak-free glow).
-static const char *kBlurFrag =
-"#version 150 core\n"
-"in vec2 vUV;\n"
-"out vec4 fragColor;\n"
-"uniform sampler2D uTex;\n"
-"uniform vec2 uStep;\n"
-"void main() {\n"
-"    vec3 sum = texture(uTex, vUV).rgb * 0.227027027;\n"
-"    sum += (texture(uTex, clamp(vUV + uStep * 1.38461538, 0.002, 0.998)).rgb +\n"
-"            texture(uTex, clamp(vUV - uStep * 1.38461538, 0.002, 0.998)).rgb) * 0.316216216;\n"
-"    sum += (texture(uTex, clamp(vUV + uStep * 3.23076923, 0.002, 0.998)).rgb +\n"
-"            texture(uTex, clamp(vUV - uStep * 3.23076923, 0.002, 0.998)).rgb) * 0.070270270;\n"
-"    fragColor = vec4(sum, 1.0);\n"
-"}\n";
-
-// Composites crisp movie inside the active rectangle and smooth multi-level ambient glow into the letterbox bars.
-static const char *kComposeFrag =
-"#version 150 core\n"
-"in vec2 vUV;\n"
-"out vec4 fragColor;\n"
-"uniform sampler2D uVideo;\n"
-"uniform sampler2D uBlurNear;\n"
-"uniform sampler2D uBlurFar;\n"
-"uniform vec4 uRect;\n"
-"uniform float uBrightness;\n"
-"uniform float uSpread;\n"
-"uniform vec2 uScreenSize;\n"
-"void main() {\n"
-"    vec2 rel = (vUV - uRect.xy) / max(uRect.zw, vec2(0.0001));\n"
-"    if (rel.x >= 0.0 && rel.x <= 1.0 && rel.y >= 0.0 && rel.y <= 1.0) {\n"
-"        vec2 px = 1.5 / max(uScreenSize, vec2(1.0));\n"
-"        vec2 safeUV = clamp(vUV, uRect.xy + px, uRect.xy + uRect.zw - px);\n"
-"        fragColor = vec4(texture(uVideo, safeUV).rgb, 1.0);\n"
-"        return;\n"
-"    }\n"
-"    float padX = uRect.x;\n"
-"    float padY = uRect.y;\n"
-"    float dx = (padX > 0.0005)\n"
-"        ? ((vUV.x < padX) ? (padX - vUV.x) / padX : max(0.0, vUV.x - (1.0 - padX)) / padX)\n"
-"        : 0.0;\n"
-"    float dy = (padY > 0.0005)\n"
-"        ? ((vUV.y < padY) ? (padY - vUV.y) / padY : max(0.0, vUV.y - (1.0 - padY)) / padY)\n"
-"        : 0.0;\n"
-"    float dist = max(dx, dy);\n"
-"    vec2 m = rel;\n"
-"    if (m.x < 0.0) m.x = -m.x * 0.55;\n"
-"    else if (m.x > 1.0) m.x = 1.0 - (m.x - 1.0) * 0.55;\n"
-"    if (m.y < 0.0) m.y = -m.y * 0.55;\n"
-"    else if (m.y > 1.0) m.y = 1.0 - (m.y - 1.0) * 0.55;\n"
-"    m = clamp(m, vec2(0.015), vec2(0.985));\n"
-"    vec3 nearCol = texture(uBlurNear, m).rgb;\n"
-"    vec3 farCol  = texture(uBlurFar,  m).rgb;\n"
-"    float blend = clamp(dist * 1.15 + 0.25 * uSpread, 0.0, 1.0);\n"
-"    vec3 glow = mix(nearCol, farCol, blend);\n"
-"    float luma = dot(glow, vec3(0.2126, 0.7152, 0.0722));\n"
-"    glow = mix(vec3(luma), glow, 1.16);\n"
-"    float reach = max(0.22, uSpread * 0.92);\n"
-"    float fade = exp(-pow(max(dist / reach, 0.0001), 1.55) * 1.50);\n"
-"    vec3 col = max(glow, vec3(0.0)) * uBrightness * fade;\n"
-"    float noise = fract(sin(dot(vUV * uScreenSize, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;\n"
-"    col = clamp(col + noise / 255.0, 0.0, 1.0);\n"
-"    fragColor = vec4(col, 1.0);\n"
-"}\n";
-
+// Uniform payload shared by the Metal extract, blur, and composite shaders.
 typedef struct {
-    GLuint fbo;
-    GLuint tex;
-    int w;
-    int h;
-} GLTarget;
+    float rect[4];       // active movie rect in normalized [0..1] UV space (x, y, w, h)
+    float step[2];       // separable Gaussian blur texel step
+    float screenSize[2]; // output backing dimensions in pixels
+    float brightness;    // ambient glow brightness multiplier
+    float spread;        // ambient glow spread / falloff reach
+    float isHDR;         // 1.0 when outputting PQ/HLG HDR EDR, 0.0 for SDR
+    float pad;
+} AmbientUniforms;
+
+// Embedded Metal Shading Language (MSL) source for zero-copy passthrough & multi-pass ambient glow.
+static NSString *const kMetalShadersSource =
+@"#include <metal_stdlib>\n"
+ "using namespace metal;\n"
+ "\n"
+ "struct VertexOut {\n"
+ "    float4 position [[position]];\n"
+ "    float2 uv;\n"
+ "};\n"
+ "\n"
+ "struct AmbientUniforms {\n"
+ "    float4 rect;\n"
+ "    float2 step;\n"
+ "    float2 screenSize;\n"
+ "    float brightness;\n"
+ "    float spread;\n"
+ "    float isHDR;\n"
+ "    float pad;\n"
+ "};\n"
+ "\n"
+ "vertex VertexOut vertFullscreen(uint vid [[vertex_id]]) {\n"
+ "    VertexOut out;\n"
+ "    float2 pos = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? -3.0 : 1.0);\n"
+ "    out.position = float4(pos, 0.0, 1.0);\n"
+ "    out.uv = float2((pos.x + 1.0) * 0.5, (1.0 - pos.y) * 0.5);\n"
+ "    return out;\n"
+ "}\n"
+ "\n"
+ "fragment half4 fragPassthrough(VertexOut in [[stage_in]],\n"
+ "                               texture2d<half> videoTex [[texture(0)]],\n"
+ "                               sampler linearSamp [[sampler(0)]]) {\n"
+ "    return half4(videoTex.sample(linearSamp, in.uv).rgb, half(1.0));\n"
+ "}\n"
+ "\n"
+ "fragment half4 fragExtract(VertexOut in [[stage_in]],\n"
+ "                           texture2d<half> videoTex [[texture(0)]],\n"
+ "                           sampler linearSamp [[sampler(0)]],\n"
+ "                           constant AmbientUniforms &u [[buffer(0)]]) {\n"
+ "    float2 uv = u.rect.xy + clamp(in.uv, float2(0.008), float2(0.992)) * u.rect.zw;\n"
+ "    float3 c = float3(videoTex.sample(linearSamp, uv).rgb);\n"
+ "    return half4(half3(max(c, float3(0.0))), half(1.0));\n"
+ "}\n"
+ "\n"
+ "fragment half4 fragBlur(VertexOut in [[stage_in]],\n"
+ "                        texture2d<half> srcTex [[texture(0)]],\n"
+ "                        sampler linearSamp [[sampler(0)]],\n"
+ "                        constant AmbientUniforms &u [[buffer(0)]]) {\n"
+ "    float3 sum = float3(srcTex.sample(linearSamp, in.uv).rgb) * 0.227027027;\n"
+ "    sum += (float3(srcTex.sample(linearSamp, clamp(in.uv + u.step * 1.38461538, 0.002, 0.998)).rgb) +\n"
+ "            float3(srcTex.sample(linearSamp, clamp(in.uv - u.step * 1.38461538, 0.002, 0.998)).rgb)) * 0.316216216;\n"
+ "    sum += (float3(srcTex.sample(linearSamp, clamp(in.uv + u.step * 3.23076923, 0.002, 0.998)).rgb) +\n"
+ "            float3(srcTex.sample(linearSamp, clamp(in.uv - u.step * 3.23076923, 0.002, 0.998)).rgb)) * 0.070270270;\n"
+ "    return half4(half3(max(sum, float3(0.0))), half(1.0));\n"
+ "}\n"
+ "\n"
+ "fragment half4 fragCompose(VertexOut in [[stage_in]],\n"
+ "                           texture2d<half> videoTex [[texture(0)]],\n"
+ "                           texture2d<half> blurNear [[texture(1)]],\n"
+ "                           texture2d<half> blurFar  [[texture(2)]],\n"
+ "                           sampler linearSamp [[sampler(0)]],\n"
+ "                           constant AmbientUniforms &u [[buffer(0)]]) {\n"
+ "    float2 rel = (in.uv - u.rect.xy) / max(u.rect.zw, float2(0.0001));\n"
+ "    if (rel.x >= 0.0 && rel.x <= 1.0 && rel.y >= 0.0 && rel.y <= 1.0) {\n"
+ "        float2 px = 1.5 / max(u.screenSize, float2(1.0));\n"
+ "        float2 safeUV = clamp(in.uv, u.rect.xy + px, u.rect.xy + u.rect.zw - px);\n"
+ "        return half4(videoTex.sample(linearSamp, safeUV).rgb, half(1.0));\n"
+ "    }\n"
+ "    float padX = u.rect.x;\n"
+ "    float padY = u.rect.y;\n"
+ "    float dx = (padX > 0.0005)\n"
+ "        ? ((in.uv.x < padX) ? (padX - in.uv.x) / padX : max(0.0, in.uv.x - (1.0 - padX)) / padX)\n"
+ "        : 0.0;\n"
+ "    float dy = (padY > 0.0005)\n"
+ "        ? ((in.uv.y < padY) ? (padY - in.uv.y) / padY : max(0.0, in.uv.y - (1.0 - padY)) / padY)\n"
+ "        : 0.0;\n"
+ "    float dist = max(dx, dy);\n"
+ "    float2 m = rel;\n"
+ "    if (m.x < 0.0) m.x = -m.x * 0.55;\n"
+ "    else if (m.x > 1.0) m.x = 1.0 - (m.x - 1.0) * 0.55;\n"
+ "    if (m.y < 0.0) m.y = -m.y * 0.55;\n"
+ "    else if (m.y > 1.0) m.y = 1.0 - (m.y - 1.0) * 0.55;\n"
+ "    m = clamp(m, float2(0.015), float2(0.985));\n"
+ "    float3 nearCol = float3(blurNear.sample(linearSamp, m).rgb);\n"
+ "    float3 farCol  = float3(blurFar.sample(linearSamp,  m).rgb);\n"
+ "    float blend = clamp(dist * 1.15 + 0.25 * u.spread, 0.0, 1.0);\n"
+ "    float3 glow = mix(nearCol, farCol, blend);\n"
+ "    float luma = dot(glow, float3(0.2126, 0.7152, 0.0722));\n"
+ "    glow = mix(float3(luma), glow, 1.16);\n"
+ "    float reach = max(0.22, u.spread * 0.92);\n"
+ "    float fade = exp(-pow(max(dist / reach, 0.0001), 1.55) * 1.50);\n"
+ "    // Keep PQ/HLG ambient glow restrained so letterbox bars stay subtle on XDR displays.\n"
+ "    float hdrScale = (u.isHDR > 0.5) ? 0.65 : 1.0;\n"
+ "    float3 col = max(glow, float3(0.0)) * u.brightness * hdrScale * fade;\n"
+ "    float noise = fract(sin(dot(in.uv * u.screenSize, float2(12.9898, 78.233))) * 43758.5453) - 0.5;\n"
+ "    col = max(col + noise / 512.0, float3(0.0));\n"
+ "    if (u.isHDR < 0.5) col = min(col, float3(1.0));\n"
+ "    return half4(half3(col), half(1.0));\n"
+ "}\n";
 
 @implementation MovieView {
+    // libmpv state
     mpv_handle *player;
     mpv_render_context *renderer;
 
+    // Offscreen OpenGL -> IOSurface zero-copy bridge
+    CGLContextObj cglContext;
+    GLuint ioFBO;
+    GLuint ioGLTex;
+    IOSurfaceRef ioSurface;
+    int surfaceWidth;
+    int surfaceHeight;
+
+    // Native Metal presentation & Gaussian ambient glow pyramid
+    id<MTLDevice> metalDevice;
+    id<MTLCommandQueue> commandQueue;
+    id<MTLRenderPipelineState> pipePassthrough;
+    id<MTLRenderPipelineState> pipeExtract;
+    id<MTLRenderPipelineState> pipeBlur;
+    id<MTLRenderPipelineState> pipeCompose;
+    id<MTLSamplerState> linearSampler;
+    id<MTLTexture> ioMetalTex;
+    id<MTLTexture> blurA1;
+    id<MTLTexture> blurA2;
+    id<MTLTexture> blurB1;
+    id<MTLTexture> blurB2;
+
+    // Ambient glow parameters
     BOOL ambientEnabled;
     float ambientBrightness;
     float ambientSpread;
 
-    BOOL glReady;
-    GLuint vao;
-    GLuint progExtract;
-    GLuint progBlur;
-    GLuint progCompose;
+    // Color management & HDR10 / HLG EDR metadata
+    BOOL edrEnabled;
+    BOOL colorSpacePQ;
+    BOOL wideGamut;
+    double hdrMinLuma;
+    double hdrMaxLuma;
+    BOOL hdrIsHLG;
 
-    GLTarget videoTarget;
-    GLTarget blurA1, blurA2; // 192x108 near blur
-    GLTarget blurB1, blurB2; // 64x36 far blur
+    // Frame scheduling flags
+    BOOL renderScheduled;
+    BOOL shuttingDown;
+}
+
+#pragma mark - Layer & View Lifecycle
+
+- (CALayer *)makeBackingLayer {
+    return [CAMetalLayer layer];
+}
+
+- (CAMetalLayer *)metalLayer {
+    return (CAMetalLayer *)self.layer;
 }
 
 - (instancetype)init {
-    NSOpenGLPixelFormatAttribute attributes[] = {
-        NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion3_2Core,
-        NSOpenGLPFAAccelerated, NSOpenGLPFADoubleBuffer, 0
-    };
-    NSOpenGLPixelFormat *format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attributes];
-    self = [super initWithFrame:NSMakeRect(0, 0, 960, 540) pixelFormat:format];
-    self.wantsBestResolutionOpenGLSurface = YES;
+    self = [super initWithFrame:NSMakeRect(0, 0, 960, 540)];
+    if (!self) return nil;
+
     self.wantsLayer = YES;
     ambientEnabled = YES;
     ambientBrightness = 0.75f;
     ambientSpread = 0.95f;
+    hdrMinLuma = 0.005;
+    hdrMaxLuma = 1000.0;
+
+    metalDevice = MTLCreateSystemDefaultDevice();
+    commandQueue = [metalDevice newCommandQueue];
+
+    CAMetalLayer *layer = [self metalLayer];
+    layer.device = metalDevice;
+    layer.pixelFormat = MTLPixelFormatRGBA16Float;
+    layer.maximumDrawableCount = 3;
+    layer.displaySyncEnabled = YES;
+    layer.framebufferOnly = YES;
+    layer.opaque = YES;
+    layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    CGFloat scale = NSScreen.mainScreen.backingScaleFactor;
+    layer.contentsScale = (scale > 0.0) ? scale : 2.0;
+
+    [self setupMetalPipelines];
+    [self updateLayerColorSpaceAndMetadata];
     return self;
+}
+
+- (BOOL)isOpaque {
+    return YES;
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self syncLayerMetrics];
+    [self scheduleRender];
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    [self syncLayerMetrics];
+    [self scheduleRender];
+}
+
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    [self syncLayerMetrics];
+    [self scheduleRender];
+}
+
+- (void)syncLayerMetrics {
+    CGFloat scale = self.window.backingScaleFactor;
+    if (scale <= 0.0) scale = NSScreen.mainScreen.backingScaleFactor;
+    if (scale <= 0.0) scale = 2.0;
+    CAMetalLayer *layer = [self metalLayer];
+    layer.contentsScale = scale;
+    CGSize px = CGSizeMake(round(self.bounds.size.width * scale), round(self.bounds.size.height * scale));
+    if (px.width > 0 && px.height > 0) {
+        layer.drawableSize = px;
+    }
+}
+
+#pragma mark - Metal Pipeline Setup
+
+- (id<MTLTexture>)makeBlurTextureWidth:(NSUInteger)w height:(NSUInteger)h {
+    if (!metalDevice) return nil;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                    width:w
+                                                                                   height:h
+                                                                                mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModePrivate;
+    return [metalDevice newTextureWithDescriptor:desc];
+}
+
+- (id<MTLRenderPipelineState>)makePipelineWithLibrary:(id<MTLLibrary>)lib
+                                             fragment:(NSString *)fragName {
+    MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+    desc.vertexFunction = [lib newFunctionWithName:@"vertFullscreen"];
+    desc.fragmentFunction = [lib newFunctionWithName:fragName];
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> p = [metalDevice newRenderPipelineStateWithDescriptor:desc error:&err];
+    if (err) NSLog(@"MovieView Metal pipeline (%@) error: %@", fragName, err);
+    return p;
+}
+
+- (void)setupMetalPipelines {
+    if (!metalDevice) return;
+    NSError *err = nil;
+    id<MTLLibrary> lib = [metalDevice newLibraryWithSource:kMetalShadersSource options:nil error:&err];
+    if (!lib) {
+        NSLog(@"MovieView Metal shader compile error: %@", err);
+        return;
+    }
+    pipePassthrough = [self makePipelineWithLibrary:lib fragment:@"fragPassthrough"];
+    pipeExtract = [self makePipelineWithLibrary:lib fragment:@"fragExtract"];
+    pipeBlur = [self makePipelineWithLibrary:lib fragment:@"fragBlur"];
+    pipeCompose = [self makePipelineWithLibrary:lib fragment:@"fragCompose"];
+
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    linearSampler = [metalDevice newSamplerStateWithDescriptor:sd];
+
+    blurA1 = [self makeBlurTextureWidth:192 height:108];
+    blurA2 = [self makeBlurTextureWidth:192 height:108];
+    blurB1 = [self makeBlurTextureWidth:64 height:36];
+    blurB2 = [self makeBlurTextureWidth:64 height:36];
+}
+
+#pragma mark - Color Space & EDR Metadata
+
+- (void)updateLayerColorSpaceAndMetadata {
+    CAMetalLayer *layer = [self metalLayer];
+    layer.wantsExtendedDynamicRangeContent = edrEnabled;
+
+    CFStringRef csName = kCGColorSpaceSRGB;
+    if (edrEnabled && hdrIsHLG) {
+        csName = kCGColorSpaceITUR_2100_HLG;
+    } else if (edrEnabled && colorSpacePQ) {
+        csName = kCGColorSpaceITUR_2100_PQ;
+    } else if (wideGamut) {
+        csName = kCGColorSpaceDisplayP3;
+    }
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(csName);
+    if (cs) {
+        layer.colorspace = cs;
+        CGColorSpaceRelease(cs);
+    }
+
+    if (@available(macOS 10.15, *)) {
+        if (edrEnabled && hdrIsHLG) {
+            layer.EDRMetadata = [CAEDRMetadata HLGMetadata];
+        } else if (edrEnabled && colorSpacePQ) {
+            // For normalized ITUR_2100_PQ, 1.0 maps to 10,000 nits.
+            float minL = (float)fmax(0.0, fmin(10.0, hdrMinLuma));
+            float maxL = (float)fmax(100.0, fmin(10000.0, hdrMaxLuma));
+            layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:minL
+                                                                maxLuminance:maxL
+                                                          opticalOutputScale:10000.0f];
+        } else {
+            layer.EDRMetadata = nil;
+        }
+    }
 }
 
 - (void)setAmbientEnabled:(BOOL)enabled brightness:(double)brightness spread:(double)spread {
     ambientEnabled = enabled;
     ambientBrightness = (float)fmax(0.0, fmin(2.0, brightness));
     ambientSpread = (float)fmax(0.15, fmin(2.0, spread));
+    [self scheduleRender];
+}
+
+- (void)setEDREnabled:(BOOL)enabled {
+    if (edrEnabled == enabled) return;
+    edrEnabled = enabled;
     dispatch_async(dispatch_get_main_queue(), ^{
-        self.needsDisplay = YES;
+        [self updateLayerColorSpaceAndMetadata];
+        [self scheduleRender];
     });
 }
 
-- (GLuint)compileShader:(GLenum)type source:(const char *)src {
-    GLuint s = glCreateShader(type);
-    glShaderSource(s, 1, &src, NULL);
-    glCompileShader(s);
-    GLint ok = 0;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char log[512];
-        glGetShaderInfoLog(s, sizeof(log), NULL, log);
-        NSLog(@"MovieView shader error: %s", log);
-        glDeleteShader(s);
-        return 0;
-    }
-    return s;
+- (void)setColorSpacePQ:(BOOL)pq wideGamut:(BOOL)wide {
+    if (colorSpacePQ == pq && wideGamut == wide) return;
+    colorSpacePQ = pq;
+    wideGamut = wide;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self updateLayerColorSpaceAndMetadata];
+        [self scheduleRender];
+    });
 }
 
-- (GLuint)linkProgramWithFrag:(const char *)fragSrc {
-    GLuint vs = [self compileShader:GL_VERTEX_SHADER source:kQuadVert];
-    GLuint fs = [self compileShader:GL_FRAGMENT_SHADER source:fragSrc];
-    if (!vs || !fs) {
-        if (vs) glDeleteShader(vs);
-        if (fs) glDeleteShader(fs);
-        return 0;
-    }
-    GLuint p = glCreateProgram();
-    glAttachShader(p, vs);
-    glAttachShader(p, fs);
-    glLinkProgram(p);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-    GLint ok = 0;
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[512];
-        glGetProgramInfoLog(p, sizeof(log), NULL, log);
-        NSLog(@"MovieView link error: %s", log);
-        glDeleteProgram(p);
-        return 0;
-    }
-    return p;
+- (void)setHDRMetadataWithMinLuma:(double)minLuma maxLuma:(double)maxLuma isHLG:(BOOL)isHLG {
+    hdrMinLuma = minLuma;
+    hdrMaxLuma = maxLuma;
+    hdrIsHLG = isHLG;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self updateLayerColorSpaceAndMetadata];
+    });
 }
 
-- (void)destroyTarget:(GLTarget *)t {
-    if (t->tex) { glDeleteTextures(1, &t->tex); t->tex = 0; }
-    if (t->fbo) { glDeleteFramebuffers(1, &t->fbo); t->fbo = 0; }
-    t->w = 0;
-    t->h = 0;
+#pragma mark - Zero-Copy 16-Bit IOSurface Bridge
+
+- (void)destroyIOSurfaceBridge {
+    if (cglContext) {
+        CGLSetCurrentContext(cglContext);
+        if (ioFBO) { glDeleteFramebuffers(1, &ioFBO); ioFBO = 0; }
+        if (ioGLTex) { glDeleteTextures(1, &ioGLTex); ioGLTex = 0; }
+        CGLSetCurrentContext(NULL);
+    }
+    ioMetalTex = nil;
+    if (ioSurface) {
+        CFRelease(ioSurface);
+        ioSurface = NULL;
+    }
+    surfaceWidth = 0;
+    surfaceHeight = 0;
 }
 
-- (BOOL)ensureTarget:(GLTarget *)t width:(int)w height:(int)h {
-    if (w <= 0 || h <= 0) return NO;
-    if (t->fbo && t->tex && t->w == w && t->h == h) return YES;
-    [self destroyTarget:t];
-    glGenTextures(1, &t->tex);
-    glBindTexture(GL_TEXTURE_2D, t->tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_HALF_FLOAT, NULL);
+- (BOOL)ensureIOSurfaceWidth:(int)w height:(int)h {
+    if (w <= 0 || h <= 0 || !cglContext || !metalDevice) return NO;
+    if (ioSurface && ioFBO && ioMetalTex && surfaceWidth == w && surfaceHeight == h) return YES;
 
-    glGenFramebuffers(1, &t->fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
+    [self destroyIOSurfaceBridge];
+
+    size_t bytesPerElement = 8;
+    size_t bytesPerRow = ((size_t)w * bytesPerElement + 15) & ~(size_t)15;
+    size_t allocSize = bytesPerRow * (size_t)h;
+
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(w),
+        (id)kIOSurfaceHeight: @(h),
+        (id)kIOSurfaceBytesPerElement: @(bytesPerElement),
+        (id)kIOSurfaceBytesPerRow: @(bytesPerRow),
+        (id)kIOSurfaceAllocSize: @(allocSize),
+        (id)kIOSurfacePixelFormat: @(kDefusePixelFormat64RGBAHalf)
+    };
+    ioSurface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!ioSurface) return NO;
+
+    CGLSetCurrentContext(cglContext);
+    glGenTextures(1, &ioGLTex);
+    glBindTexture(GL_TEXTURE_RECTANGLE, ioGLTex);
+    glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    // Request true 16-bit half-float internal format first so HDR values are never clamped.
+    CGLError cglErr = CGLTexImageIOSurface2D(cglContext, GL_TEXTURE_RECTANGLE,
+                                             GL_RGBA16F, w, h,
+                                             GL_RGBA, GL_HALF_FLOAT,
+                                             ioSurface, 0);
+    if (cglErr != kCGLNoError) {
+        cglErr = CGLTexImageIOSurface2D(cglContext, GL_TEXTURE_RECTANGLE,
+                                        GL_RGBA, w, h,
+                                        GL_RGBA, GL_HALF_FLOAT,
+                                        ioSurface, 0);
+    }
+
+    glGenFramebuffers(1, &ioFBO);
+    glBindFramebuffer(GL_FRAMEBUFFER, ioFBO);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE, ioGLTex, 0);
     GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    if (status != GL_FRAMEBUFFER_COMPLETE) {
-        [self destroyTarget:t];
+    glBindTexture(GL_TEXTURE_RECTANGLE, 0);
+    CGLSetCurrentContext(NULL);
+
+    if (cglErr != kCGLNoError || status != GL_FRAMEBUFFER_COMPLETE) {
+        NSLog(@"MovieView IOSurface FBO failed (cgl=%d, status=0x%x)", (int)cglErr, (unsigned)status);
+        [self destroyIOSurfaceBridge];
         return NO;
     }
-    t->w = w;
-    t->h = h;
+
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                    width:(NSUInteger)w
+                                                                                   height:(NSUInteger)h
+                                                                                mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModeShared;
+    ioMetalTex = [metalDevice newTextureWithDescriptor:desc iosurface:ioSurface plane:0];
+    if (!ioMetalTex) {
+        [self destroyIOSurfaceBridge];
+        return NO;
+    }
+
+    surfaceWidth = w;
+    surfaceHeight = h;
     return YES;
 }
 
-- (BOOL)setupAmbientPipeline {
-    if (glReady) return YES;
-    glGenVertexArrays(1, &vao);
-    progExtract = [self linkProgramWithFrag:kExtractFrag];
-    progBlur = [self linkProgramWithFrag:kBlurFrag];
-    progCompose = [self linkProgramWithFrag:kComposeFrag];
-    if (!progExtract || !progBlur || !progCompose) return NO;
-    if (![self ensureTarget:&blurA1 width:192 height:108] ||
-        ![self ensureTarget:&blurA2 width:192 height:108] ||
-        ![self ensureTarget:&blurB1 width:64 height:36] ||
-        ![self ensureTarget:&blurB2 width:64 height:36]) {
-        return NO;
-    }
-    glReady = YES;
-    return YES;
-}
+#pragma mark - Playback Startup & Audio Routing
 
-- (void)cleanupAmbientPipeline {
-    [self destroyTarget:&videoTarget];
-    [self destroyTarget:&blurA1];
-    [self destroyTarget:&blurA2];
-    [self destroyTarget:&blurB1];
-    [self destroyTarget:&blurB2];
-    if (progExtract) { glDeleteProgram(progExtract); progExtract = 0; }
-    if (progBlur) { glDeleteProgram(progBlur); progBlur = 0; }
-    if (progCompose) { glDeleteProgram(progCompose); progCompose = 0; }
-    if (vao) { glDeleteVertexArrays(1, &vao); vao = 0; }
-    glReady = NO;
-}
-
-- (BOOL)start:(NSString *)path options:(NSDictionary<NSString *, NSString *> *)options {
+- (BOOL)start:(NSString *)path
+      options:(NSDictionary<NSString *, NSString *> *)options
+  audioDevice:(nullable NSString *)audioDevice
+enableBitstream:(BOOL)enableBitstream {
+    shuttingDown = NO;
     player = mpv_create();
     if (!player) return NO;
+
     for (NSString *key in options) {
         int result = mpv_set_option_string(player, key.UTF8String, options[key].UTF8String);
         if (result < 0) NSLog(@"Option %@: %s", key, mpv_error_string(result));
     }
     if (mpv_initialize(player) < 0) return NO;
-    if (![NSUserDefaults.standardUserDefaults boolForKey:@"pcm"]) {
-        NSString *output = [NSUserDefaults.standardUserDefaults stringForKey:@"hdmiName"];
-        if (!output.length) output = @"EPSON PJ";
+
+    // Generalized CoreAudio & Nov/Dec 2026 Apple Silicon Dolby Atmos HDMI bitstream routing.
+    if (enableBitstream) {
+        int count = [self read:@"audio-device-list/count"].intValue;
+        NSString *exclusiveDevice = nil;
+        for (int i = 0; i < count; ++i) {
+            NSString *prefix = [NSString stringWithFormat:@"audio-device-list/%d/", i];
+            NSString *name = [self read:[prefix stringByAppendingString:@"name"]];
+            NSString *desc = [self read:[prefix stringByAppendingString:@"description"]];
+            if (![name hasPrefix:@"coreaudio/"]) continue;
+            if (audioDevice.length > 0 && ([desc isEqualToString:audioDevice] || [name containsString:audioDevice])) {
+                exclusiveDevice = [name stringByReplacingCharactersInRange:NSMakeRange(0, 9)
+                                                                withString:@"coreaudio_exclusive"];
+                break;
+            }
+        }
+        if (exclusiveDevice.length > 0) {
+            mpv_set_property_string(player, "audio-device", exclusiveDevice.UTF8String);
+        }
+        mpv_set_property_string(player, "audio-exclusive", "yes");
+        mpv_set_property_string(player, "audio-spdif", "ac3,dts,eac3,truehd,dts-hd");
+    } else if (audioDevice.length > 0) {
         int count = [self read:@"audio-device-list/count"].intValue;
         for (int i = 0; i < count; ++i) {
             NSString *prefix = [NSString stringWithFormat:@"audio-device-list/%d/", i];
             NSString *name = [self read:[prefix stringByAppendingString:@"name"]];
             NSString *desc = [self read:[prefix stringByAppendingString:@"description"]];
-            if ([desc isEqualToString:output] && [name hasPrefix:@"coreaudio/"]) {
-                NSString *device = [name stringByReplacingCharactersInRange:NSMakeRange(0, 9) withString:@"coreaudio_exclusive"];
-                mpv_set_property_string(player, "audio-device", device.UTF8String);
-                mpv_set_property_string(player, "audio-spdif", "ac3,dts,eac3,truehd");
+            if ([name hasPrefix:@"coreaudio/"] && ([desc isEqualToString:audioDevice] || [name containsString:audioDevice])) {
+                mpv_set_property_string(player, "audio-device", name.UTF8String);
                 break;
             }
         }
     }
-    [self.openGLContext makeCurrentContext];
-    mpv_opengl_init_params gl = {.get_proc_address = lookup};
+
+    // Create offscreen OpenGL 3.2 Core context for zero-copy IOSurface rendering from libmpv.
+    CGLPixelFormatAttribute attrs[] = {
+        kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
+        kCGLPFAAccelerated,
+        kCGLPFAAllowOfflineRenderers,
+        (CGLPixelFormatAttribute)0
+    };
+    CGLPixelFormatObj pix = NULL;
+    GLint npix = 0;
+    if (CGLChoosePixelFormat(attrs, &pix, &npix) != kCGLNoError || !pix) {
+        return NO;
+    }
+    CGLError ctxErr = CGLCreateContext(pix, NULL, &cglContext);
+    CGLDestroyPixelFormat(pix);
+    if (ctxErr != kCGLNoError || !cglContext) return NO;
+
+    CGLSetCurrentContext(cglContext);
+    mpv_opengl_init_params gl = {.get_proc_address = lookupGLProc};
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_API_TYPE_OPENGL},
-        {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl}, {0}
+        {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl},
+        {0}
     };
     int result = mpv_render_context_create(&renderer, player, params);
-    [NSOpenGLContext clearCurrentContext];
+    CGLSetCurrentContext(NULL);
     if (result < 0) return NO;
-    mpv_render_context_set_update_callback(renderer, redraw, (__bridge void *)self);
+
+    mpv_render_context_set_update_callback(renderer, mpvRedrawCallback, (__bridge void *)self);
     [self send:@[@"loadfile", path]];
     return YES;
 }
+
+#pragma mark - Metal Frame Composition
 
 - (double)videoAspect {
     if (!player) return 0.0;
@@ -311,125 +572,144 @@ typedef struct {
     return 0.0;
 }
 
-- (void)runBlurFrom:(GLTarget *)src through:(GLTarget *)tmp to:(GLTarget *)dst passes:(int)passes {
-    glUseProgram(progBlur);
-    glUniform1i(glGetUniformLocation(progBlur, "uTex"), 0);
-    GLint stepLoc = glGetUniformLocation(progBlur, "uStep");
-    glActiveTexture(GL_TEXTURE0);
-    for (int i = 0; i < passes; ++i) {
-        GLTarget *input = (i == 0) ? src : dst;
-        // Horizontal pass -> tmp
-        glBindFramebuffer(GL_FRAMEBUFFER, tmp->fbo);
-        glViewport(0, 0, tmp->w, tmp->h);
-        glBindTexture(GL_TEXTURE_2D, input->tex);
-        glUniform2f(stepLoc, 1.0f / (float)tmp->w, 0.0f);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        // Vertical pass -> dst
-        glBindFramebuffer(GL_FRAMEBUFFER, dst->fbo);
-        glViewport(0, 0, dst->w, dst->h);
-        glBindTexture(GL_TEXTURE_2D, tmp->tex);
-        glUniform2f(stepLoc, 0.0f, 1.0f / (float)dst->h);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-    }
+- (void)scheduleRender {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->shuttingDown || !self->renderer || self->renderScheduled) return;
+        self->renderScheduled = YES;
+        [self renderFrame];
+    });
 }
 
-- (void)drawRect:(NSRect)rect {
-    if (!renderer) return;
-    [self.openGLContext makeCurrentContext];
-    NSSize size = [self convertSizeToBacking:self.bounds.size];
-    int width = (int)size.width;
-    int height = (int)size.height;
-    if (width <= 0 || height <= 0) {
-        [NSOpenGLContext clearCurrentContext];
-        return;
-    }
+- (void)encodePassWithCommandBuffer:(id<MTLCommandBuffer>)cmdBuf
+                             target:(id<MTLTexture>)target
+                           pipeline:(id<MTLRenderPipelineState>)pipeline
+                               tex0:(id<MTLTexture>)t0
+                               tex1:(nullable id<MTLTexture>)t1
+                               tex2:(nullable id<MTLTexture>)t2
+                           uniforms:(const AmbientUniforms *)uniforms {
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = target;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-    GLint screenFBO = 0;
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &screenFBO);
+    id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
+    [enc setRenderPipelineState:pipeline];
+    [enc setFragmentSamplerState:linearSampler atIndex:0];
+    [enc setFragmentTexture:t0 atIndex:0];
+    if (t1) [enc setFragmentTexture:t1 atIndex:1];
+    if (t2) [enc setFragmentTexture:t2 atIndex:2];
+    if (uniforms) [enc setFragmentBytes:uniforms length:sizeof(AmbientUniforms) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+}
 
-    double va = [self videoAspect];
-    double wa = (double)width / (double)height;
-    float padX = 0.0f, padY = 0.0f;
-    if (va > 0.2) {
-        if (va > wa * 1.004) padY = (float)fmin(0.45, fmax(0.0, (1.0 - (wa / va)) * 0.5));
-        else if (wa > va * 1.004) padX = (float)fmin(0.45, fmax(0.0, (1.0 - (va / wa)) * 0.5));
-    }
+- (void)renderFrame {
+    renderScheduled = NO;
+    if (shuttingDown || !renderer || !cglContext || !commandQueue || !pipePassthrough) return;
 
-    BOOL useAmbient = ambientEnabled && (padX > 0.002f || padY > 0.002f) &&
-                      [self setupAmbientPipeline] &&
-                      [self ensureTarget:&videoTarget width:width height:height];
+    [self syncLayerMetrics];
+    CAMetalLayer *layer = [self metalLayer];
+    int width = (int)layer.drawableSize.width;
+    int height = (int)layer.drawableSize.height;
+    if (width <= 0 || height <= 0) return;
 
-    int flip = 1;
+    if (![self ensureIOSurfaceWidth:width height:height]) return;
+
+    // 1. Render crisp mpv frame into the zero-copy 16-bit half-float IOSurface via offscreen OpenGL.
+    CGLSetCurrentContext(cglContext);
     mpv_render_context_update(renderer);
-
-    if (!useAmbient) {
-        mpv_opengl_fbo target = {.fbo = screenFBO, .w = width, .h = height};
-        mpv_render_param params[] = {
-            {MPV_RENDER_PARAM_OPENGL_FBO, &target},
-            {MPV_RENDER_PARAM_FLIP_Y, &flip}, {0}
-        };
-        mpv_render_context_render(renderer, params);
-        [self.openGLContext flushBuffer];
-        return;
-    }
-
-    // 1. Render crisp aspect-preserving mpv frame into offscreen FBO.
-    mpv_opengl_fbo offscreen = {.fbo = (int)videoTarget.fbo, .w = width, .h = height};
+    int flip = 0; // Top-down memory layout matches Metal texture coordinates directly.
+    mpv_opengl_fbo target = {.fbo = (int)ioFBO, .w = width, .h = height, .internal_format = GL_RGBA16F};
     mpv_render_param params[] = {
-        {MPV_RENDER_PARAM_OPENGL_FBO, &offscreen},
-        {MPV_RENDER_PARAM_FLIP_Y, &flip}, {0}
+        {MPV_RENDER_PARAM_OPENGL_FBO, &target},
+        {MPV_RENDER_PARAM_FLIP_Y, &flip},
+        {0}
     };
     mpv_render_context_render(renderer, params);
+    // Ensure GL writes complete before Metal samples the shared IOSurface (prevents cross-queue flicker).
+    glFinish();
+    CGLSetCurrentContext(NULL);
 
-    // 2. Multi-pass Gaussian blur pyramid for smooth cinema glow.
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_BLEND);
-    glDisable(GL_SCISSOR_TEST);
-    glBindVertexArray(vao);
+    // 2. Composite to triple-buffered Metal CAMetalLayer (with Metal Gaussian ambient glow when letterboxed).
+    @autoreleasepool {
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable) return;
 
-    float rectX = padX, rectY = padY, rectW = 1.0f - 2.0f * padX, rectH = 1.0f - 2.0f * padY;
+        id<MTLCommandBuffer> cmdBuf = [commandQueue commandBuffer];
+        if (!cmdBuf) return;
 
-    // Extract active picture into blurA1 (192x108)
-    glBindFramebuffer(GL_FRAMEBUFFER, blurA1.fbo);
-    glViewport(0, 0, blurA1.w, blurA1.h);
-    glUseProgram(progExtract);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, videoTarget.tex);
-    glUniform1i(glGetUniformLocation(progExtract, "uTex"), 0);
-    glUniform4f(glGetUniformLocation(progExtract, "uRect"), rectX, rectY, rectW, rectH);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+        double va = [self videoAspect];
+        double wa = (double)width / (double)height;
+        float padX = 0.0f, padY = 0.0f;
+        if (va > 0.2) {
+            if (va > wa * 1.004) padY = (float)fmin(0.45, fmax(0.0, (1.0 - (wa / va)) * 0.5));
+            else if (wa > va * 1.004) padX = (float)fmin(0.45, fmax(0.0, (1.0 - (va / wa)) * 0.5));
+        }
 
-    // Near blur (2 separable Gaussian passes at 192x108) -> blurA1
-    [self runBlurFrom:&blurA1 through:&blurA2 to:&blurA1 passes:2];
+        BOOL useAmbient = ambientEnabled &&
+                          (padX > 0.002f || padY > 0.002f) &&
+                          pipeExtract && pipeBlur && pipeCompose &&
+                          blurA1 && blurA2 && blurB1 && blurB2;
 
-    // Downsample to 64x36 and run 3 wide Gaussian passes -> blurB1
-    [self runBlurFrom:&blurA1 through:&blurB2 to:&blurB1 passes:3];
+        if (!useAmbient) {
+            [self encodePassWithCommandBuffer:cmdBuf
+                                       target:drawable.texture
+                                     pipeline:pipePassthrough
+                                         tex0:ioMetalTex
+                                         tex1:nil
+                                         tex2:nil
+                                     uniforms:NULL];
+        } else {
+            AmbientUniforms u = {0};
+            u.rect[0] = padX;
+            u.rect[1] = padY;
+            u.rect[2] = 1.0f - 2.0f * padX;
+            u.rect[3] = 1.0f - 2.0f * padY;
+            u.screenSize[0] = (float)width;
+            u.screenSize[1] = (float)height;
+            u.brightness = ambientBrightness;
+            u.spread = ambientSpread;
+            u.isHDR = (edrEnabled && (colorSpacePQ || hdrIsHLG)) ? 1.0f : 0.0f;
 
-    // 3. Final composite to display framebuffer.
-    glBindFramebuffer(GL_FRAMEBUFFER, screenFBO);
-    glViewport(0, 0, width, height);
-    glUseProgram(progCompose);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, videoTarget.tex);
-    glUniform1i(glGetUniformLocation(progCompose, "uVideo"), 0);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, blurA1.tex);
-    glUniform1i(glGetUniformLocation(progCompose, "uBlurNear"), 1);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, blurB1.tex);
-    glUniform1i(glGetUniformLocation(progCompose, "uBlurFar"), 2);
-    glUniform4f(glGetUniformLocation(progCompose, "uRect"), rectX, rectY, rectW, rectH);
-    glUniform1f(glGetUniformLocation(progCompose, "uBrightness"), ambientBrightness);
-    glUniform1f(glGetUniformLocation(progCompose, "uSpread"), ambientSpread);
-    glUniform2f(glGetUniformLocation(progCompose, "uScreenSize"), (float)width, (float)height);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+            // Extract active picture into near-blur level (192x108).
+            [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeExtract tex0:ioMetalTex tex1:nil tex2:nil uniforms:&u];
 
-    glBindVertexArray(0);
-    glUseProgram(0);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    [self.openGLContext flushBuffer];
+            // 2 separable Gaussian passes at 192x108.
+            for (int i = 0; i < 2; ++i) {
+                u.step[0] = 1.0f / (float)blurA1.width; u.step[1] = 0.0f;
+                [self encodePassWithCommandBuffer:cmdBuf target:blurA2 pipeline:pipeBlur tex0:blurA1 tex1:nil tex2:nil uniforms:&u];
+                u.step[0] = 0.0f; u.step[1] = 1.0f / (float)blurA1.height;
+                [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeBlur tex0:blurA2 tex1:nil tex2:nil uniforms:&u];
+            }
+
+            // Downsample to 64x36 and run 3 wide separable Gaussian passes.
+            for (int i = 0; i < 3; ++i) {
+                id<MTLTexture> src = (i == 0) ? blurA1 : blurB1;
+                u.step[0] = 1.0f / (float)blurB1.width; u.step[1] = 0.0f;
+                [self encodePassWithCommandBuffer:cmdBuf target:blurB2 pipeline:pipeBlur tex0:src tex1:nil tex2:nil uniforms:&u];
+                u.step[0] = 0.0f; u.step[1] = 1.0f / (float)blurB1.height;
+                [self encodePassWithCommandBuffer:cmdBuf target:blurB1 pipeline:pipeBlur tex0:blurB2 tex1:nil tex2:nil uniforms:&u];
+            }
+
+            // Final crisp movie + ambient glow composite.
+            [self encodePassWithCommandBuffer:cmdBuf
+                                       target:drawable.texture
+                                     pipeline:pipeCompose
+                                         tex0:ioMetalTex
+                                         tex1:blurA1
+                                         tex2:blurB1
+                                     uniforms:&u];
+        }
+
+        [cmdBuf presentDrawable:drawable];
+        [cmdBuf commit];
+        if (renderer) {
+            mpv_render_context_report_swap(renderer);
+        }
+    }
 }
+
+#pragma mark - mpv Property / Event Bridge & Shutdown
 
 - (NSString *)read:(NSString *)key {
     if (!player) return @"";
@@ -460,13 +740,18 @@ typedef struct {
 }
 
 - (void)shutdown {
+    shuttingDown = YES;
     if (renderer) {
         mpv_render_context_set_update_callback(renderer, NULL, NULL);
-        [self.openGLContext makeCurrentContext];
-        [self cleanupAmbientPipeline];
+        if (cglContext) CGLSetCurrentContext(cglContext);
         mpv_render_context_free(renderer);
         renderer = NULL;
-        [NSOpenGLContext clearCurrentContext];
+        CGLSetCurrentContext(NULL);
+    }
+    [self destroyIOSurfaceBridge];
+    if (cglContext) {
+        CGLDestroyContext(cglContext);
+        cglContext = NULL;
     }
     if (player) {
         mpv_handle *old = player;
@@ -476,4 +761,9 @@ typedef struct {
         });
     }
 }
+
+- (void)dealloc {
+    [self shutdown];
+}
+
 @end

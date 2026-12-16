@@ -1,9 +1,40 @@
 import AuthenticationServices
+import CoreSpotlight
 import SwiftUI
 import UniformTypeIdentifiers
 
 let amber = Color.orange
 let ink = Color(red:0.045,green:0.054,blue:0.075)
+
+/// Self-contained glass search field for the library toolbar.
+private struct DefuseSearchField: View {
+    @Binding var query: String
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            TextField("Search", text: $query)
+                .textFieldStyle(.plain)
+                .font(.subheadline)
+                .focused($isFocused)
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.white.opacity(0.08), in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(isFocused ? 0.35 : 0.14), lineWidth: 0.75))
+    }
+}
 
 /// Reusable molten-amber liquid fill with top glass sheen and soft leading glow.
 struct LiquidFill: View {
@@ -104,7 +135,6 @@ struct LiquidSlider: View {
                     pill.strokeBorder(.white.opacity(active ? 0.28 : 0.14), lineWidth: 0.75)
                 )
 
-                // Native-style circular white thumb
                 Circle()
                     .fill(Color.white.opacity(disabled ? 0.45 : 0.98))
                     .frame(width: thumbSize, height: thumbSize)
@@ -138,7 +168,6 @@ struct PlayTriangleShape: Shape {
     func path(in rect: CGRect) -> Path {
         let inset = min(rect.width, rect.height) * 0.14
         let r = rect.insetBy(dx: inset, dy: inset)
-        // Optically center the right-pointing triangle
         let p1 = CGPoint(x: r.minX + r.width * 0.08, y: r.minY)
         let p2 = CGPoint(x: r.maxX, y: r.midY)
         let p3 = CGPoint(x: r.minX + r.width * 0.08, y: r.maxY)
@@ -190,7 +219,6 @@ struct DefuseLoader: View {
         TimelineView(.animation) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let head = CGFloat((t * 0.52).truncatingRemainder(dividingBy: 1.0))
-            // Subtle breathing length so the liquid feels fluid rather than mechanical
             let wave = CGFloat(0.06 * sin(t * 2.8))
             let primaryLen: CGFloat = 0.44 + wave
             let trailLen: CGFloat = 0.20 - wave * 0.5
@@ -209,7 +237,6 @@ struct DefuseLoader: View {
             )
 
             ZStack {
-                // Soft translucent glass tube wall
                 PlayTriangleShape()
                     .stroke(
                         LinearGradient(
@@ -221,26 +248,21 @@ struct DefuseLoader: View {
                     )
                     .shadow(color: .black.opacity(0.45), radius: size * 0.08, y: size * 0.03)
 
-                // Subtle dark interior bore so liquid reads inside the tube
                 PlayTriangleShape()
                     .stroke(Color.black.opacity(0.32),
                             style: StrokeStyle(lineWidth: fluidWidth * 1.06, lineCap: .round, lineJoin: .round))
 
-                // Trailing ambient fluid glow inside the tube
                 fluidSegment(from: trailStart, length: trailLen, lineWidth: fluidWidth * 0.9, gradient: fluidGradient)
                     .opacity(0.42)
                     .blur(radius: max(0.8, size * 0.035))
 
-                // Main luminous fluid body
                 fluidSegment(from: head, length: primaryLen, lineWidth: fluidWidth, gradient: fluidGradient)
                     .shadow(color: Color.orange.opacity(0.75), radius: max(2, size * 0.12))
 
-                // Hot fluid leading meniscus highlight
                 fluidSegment(from: head + primaryLen - 0.09, length: 0.085, lineWidth: fluidWidth * 0.55,
                              gradient: AngularGradient(colors: [.white.opacity(0.85), Color(red: 1.0, green: 0.85, blue: 0.4)], center: .center))
                     .blur(radius: max(0.4, size * 0.015))
 
-                // Outer glass rim & top-left specular refraction over the liquid
                 PlayTriangleShape()
                     .stroke(
                         LinearGradient(
@@ -271,7 +293,6 @@ private enum ArtworkRequests {
 
     static func request(_ path: String, size: String) -> URLRequest? {
         guard let url = URL(string: "https://image.tmdb.org/t/p/" + size + path) else { return nil }
-        // TMDB changes the path when artwork changes.
         return URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
     }
 
@@ -505,6 +526,8 @@ private struct EpisodeDrawer: View {
     let episodes: [Film]
     @Environment(\.dismiss) private var dismiss
     @State private var selectedSeason: Int
+    @State private var pendingDelete: [Film] = []
+    @State private var deletePromptOpen = false
 
     private var seasons: [Int] {
         Array(Set(episodes.compactMap(\.season))).sorted()
@@ -534,6 +557,23 @@ private struct EpisodeDrawer: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if episodes.contains(where: { !$0.isRemote }) {
+                    Menu {
+                        Button(role: .destructive) {
+                            pendingDelete = episodes
+                            deletePromptOpen = true
+                        } label: {
+                            Label("Move Entire Show to Trash…", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Show options")
+                }
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
@@ -615,6 +655,35 @@ private struct EpisodeDrawer: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                library.toggleWatched(for: ep)
+                            } label: {
+                                Label(watched ? "Mark as Unwatched" : "Mark as Watched",
+                                      systemImage: watched ? "eye.slash" : "checkmark.circle")
+                            }
+                            if !ep.isRemote {
+                                Button {
+                                    NSWorkspace.shared.activateFileViewerSelecting([ep.url])
+                                } label: {
+                                    Label("Reveal in Finder", systemImage: "folder")
+                                }
+                            }
+                            if (library.progress[ep.id] ?? 0) > 0 {
+                                Button {
+                                    library.resetProgress(for: ep)
+                                } label: {
+                                    Label("Reset Watch Progress", systemImage: "arrow.counterclockwise")
+                                }
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                pendingDelete = [ep]
+                                deletePromptOpen = true
+                            } label: {
+                                Label(ep.isRemote ? "Remove from Library" : "Move Episode to Trash…", systemImage: "trash")
+                            }
+                        }
                     }
                 }
             }
@@ -623,6 +692,23 @@ private struct EpisodeDrawer: View {
         .frame(width: 560, height: 460)
         .preferredColorScheme(.dark)
         .tint(.orange)
+        .confirmationDialog(
+            pendingDelete.count > 1
+                ? "Move all \(pendingDelete.count) episodes of \"\(showTitle)\" to Trash?"
+                : "Move \(pendingDelete.first?.label ?? "this episode") to Trash?",
+            isPresented: $deletePromptOpen,
+            titleVisibility: .visible
+        ) {
+            Button(pendingDelete.count > 1 ? "Move Show to Trash" : "Move to Trash", role: .destructive) {
+                let deletingAll = pendingDelete.count >= episodes.count
+                library.deleteFilms(pendingDelete)
+                pendingDelete = []
+                if deletingAll { dismiss() }
+            }
+            Button("Cancel", role: .cancel) { pendingDelete = [] }
+        } message: {
+            Text("The file will be moved to your Mac's Trash and all cached posters, progress, and settings for it will be removed.")
+        }
     }
 }
 
@@ -650,10 +736,7 @@ private struct ResumeProgressButton: View {
                     GeometryReader { geo in
                         let fillWidth = max(14, geo.size.width * fraction)
                         ZStack(alignment: .leading) {
-                            // Translucent tinted glass base for the unwatched portion
                             amber.opacity(hovering ? 0.22 : 0.14)
-
-                            // Partial liquid-amber fill with soft glass sheen and luminous front meniscus
                             LiquidFill()
                                 .frame(width: fillWidth)
                                 .shadow(color: amber.opacity(0.55), radius: 6, x: 2)
@@ -685,20 +768,226 @@ private struct ResumeProgressButton: View {
     }
 }
 
+/// Compact 5-star half-star rating popover with liquid-amber fills, automatic Trakt rating + watched sync,
+/// and optional one-click Letterboxd Diary & IMDb page opening.
+private struct RatingPopover: View {
+    @ObservedObject var library: Library
+    let film: Film
+    let match: Match?
+    @Binding var isPresented: Bool
+
+    @AppStorage("rateOpenLetterboxd") private var openLetterboxd = false
+    @AppStorage("rateOpenIMDb") private var openIMDb = false
+    @State private var hoverRating: Int?
+
+    private var displayedRating: Int { hoverRating ?? library.rating }
+
+    private var letterboxdURL: URL? {
+        if let id = match?.id, film.episode == nil {
+            return URL(string: "https://letterboxd.com/tmdb/\(id)/")
+        }
+        let q = (match?.title ?? match?.name ?? film.title)
+            .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? film.title
+        return URL(string: "https://letterboxd.com/search/\(q)/")
+    }
+
+    @MainActor
+    private var imdbURL: URL? {
+        if let match, let id = RatingLookup.cached(id: match.id, movie: film.episode == nil)?.scores.imdbID, !id.isEmpty {
+            return URL(string: "https://www.imdb.com/title/\(id)/")
+        }
+        let q = (match?.title ?? match?.name ?? film.title)
+            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? film.title
+        return URL(string: "https://www.imdb.com/find/?q=\(q)")
+    }
+
+    private func starFillFraction(for starIndex: Int) -> CGFloat {
+        let low = (starIndex - 1) * 2
+        let delta = displayedRating - low
+        if delta >= 2 { return 1.0 }
+        if delta == 1 { return 0.5 }
+        return 0.0
+    }
+
+    private func commit(_ value: Int) {
+        library.rate(film, value)
+        if value > 0 {
+            if openLetterboxd, let url = letterboxdURL { NSWorkspace.shared.open(url) }
+            if openIMDb, let url = imdbURL { NSWorkspace.shared.open(url) }
+        }
+        isPresented = false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Rate").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
+                if displayedRating > 0 {
+                    Text(String(format: "%.1f ★  (%d/10)", Double(displayedRating) / 2.0, displayedRating))
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(amber)
+                }
+                if library.rating > 0 {
+                    Button("Clear") { commit(0) }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach(1...5, id: \.self) { star in
+                    let fill = starFillFraction(for: star)
+                    let halfVal = star * 2 - 1
+                    let fullVal = star * 2
+                    ZStack {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 26))
+                            .foregroundStyle(.white.opacity(0.18))
+                        if fill > 0 {
+                            GeometryReader { geo in
+                                LiquidFill(leadingGlow: false)
+                                    .frame(width: geo.size.width * fill)
+                            }
+                            .mask(
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 26))
+                            )
+                            .shadow(color: amber.opacity(0.45), radius: 4)
+                        }
+                    }
+                    .frame(width: 30, height: 30)
+                    .overlay {
+                        HStack(spacing: 0) {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onHover { if $0 { hoverRating = halfVal } }
+                                .onTapGesture { commit(halfVal) }
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onHover { if $0 { hoverRating = fullVal } }
+                                .onTapGesture { commit(fullVal) }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .onHover { if !$0 { hoverRating = nil } }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Also open when rating").font(.caption2).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Toggle("Letterboxd", isOn: $openLetterboxd)
+                        .toggleStyle(.checkbox)
+                    Spacer()
+                    if let url = letterboxdURL {
+                        Link(destination: url) {
+                            Image(systemName: "arrow.up.right.square").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open on Letterboxd")
+                    }
+                }
+                HStack(spacing: 8) {
+                    Toggle("IMDb", isOn: $openIMDb)
+                        .toggleStyle(.checkbox)
+                    Spacer()
+                    if let url = imdbURL {
+                        Link(destination: url) {
+                            Image(systemName: "arrow.up.right.square").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open on IMDb")
+                    }
+                }
+            }
+            .font(.caption)
+        }
+        .padding(14)
+        .frame(width: 236)
+        .tint(.orange)
+    }
+}
+
 struct Home: View {
     @ObservedObject var library: Library
     @State private var ratingOpen = false
     @State private var episodesOpen = false
+    @State private var castOpen = false
+    @State private var pendingDelete: [Film] = []
+    @State private var pendingDeleteTitle = ""
+    @State private var deletePromptOpen = false
     @State private var filter = "Library"
+    @State private var sortBy = "title"
     @State private var search = ""
     @State private var durations = [String: Double]()
     private var generation: Int { library.generation }
+
+    /// Smart library search: matches titles, cast, directors, genres, years, and natural phrases.
+    private func matchesSearch(_ film: Film, query rawQuery: String) -> Bool {
+        let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return true }
+        let match = library.info[film.id]
+        let title = (match?.title ?? match?.name ?? film.title).lowercased()
+        if title.contains(q) || film.title.lowercased().contains(q) { return true }
+        if let dir = match?.director?.lowercased(), dir.contains(q) { return true }
+        if let cast = match?.cast, cast.contains(where: { $0.lowercased().contains(q) }) { return true }
+
+        let genres = (match?.genreNames ?? []).map { $0.lowercased() }
+        let people = ([match?.director].compactMap { $0 } + (match?.cast ?? [])).map { $0.lowercased() }
+        let year = String((match?.release_date ?? match?.first_air_date ?? film.year).prefix(4))
+        let durSec = durations[film.id] ?? defaults.double(forKey: "duration." + film.key)
+        let watched = library.isWatched(film)
+        let prog = library.progress[film.id] ?? 0
+
+        let tokens = q.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var matchedSmart = false
+        for token in tokens {
+            if token == "unwatched" || token == "new" {
+                if watched { return false }
+                matchedSmart = true
+            } else if token == "watched" || token == "finished" {
+                if !watched { return false }
+                matchedSmart = true
+            } else if token == "short" {
+                if durSec <= 0 || durSec > 6300 { return false }
+                matchedSmart = true
+            } else if token == "long" {
+                if durSec < 8100 { return false }
+                matchedSmart = true
+            } else if token == "4k" || token == "uhd" {
+                if !film.url.lastPathComponent.lowercased().contains("2160") &&
+                   !film.url.lastPathComponent.lowercased().contains("4k") { return false }
+                matchedSmart = true
+            } else if token == "top" || token == "best" || token == "rated" {
+                if (match?.vote_average ?? 0) < 7.5 { return false }
+                matchedSmart = true
+            } else if token == "continue" || token == "resume" {
+                if prog <= 0 || prog >= 95 { return false }
+                matchedSmart = true
+            } else if token.count == 4, Int(token) != nil {
+                if year != token { return false }
+                matchedSmart = true
+            } else if genres.contains(where: { $0.contains(token) }) || people.contains(where: { $0.contains(token) }) {
+                matchedSmart = true
+            } else if title.contains(token) || (match?.overview?.lowercased().contains(token) == true) {
+                matchedSmart = true
+            } else {
+                return false
+            }
+        }
+        return matchedSmart
+    }
+
     var visible:[Film] {
         library.films.filter { f in
             let progress = library.progress[f.id] ?? 0
             let include = filter == "Library" || (filter == "Movies" && f.episode == nil) ||
                 (filter == "TV" && f.episode != nil) || (filter == "Continue" && progress > 0 && progress < 95)
-            return include && (search.isEmpty || f.title.localizedCaseInsensitiveContains(search))
+            return include && matchesSearch(f, query: search)
         }
     }
 
@@ -724,7 +1013,6 @@ struct Home: View {
                 if ($0.season ?? 0) != ($1.season ?? 0) { return ($0.season ?? 0) < ($1.season ?? 0) }
                 return ($0.episode ?? 0) < ($1.episode ?? 0)
             }
-            // Pick active "Up Next" episode: currently selected if in this show, else first in-progress, else first unwatched, else first.
             let active: Film
             if let sel = library.selected, sorted.contains(sel) {
                 active = sel
@@ -738,8 +1026,34 @@ struct Home: View {
             result.append(LibraryGroup(id: "show::\(key)", isShow: true, episodes: sorted, active: active))
         }
 
-        return result.sorted {
-            $0.active.title.localizedStandardCompare($1.active.title) == .orderedAscending
+        return result.sorted { a, b in
+            // In Continue Watching, automatically show the most recently watched title first.
+            if filter == "Continue" {
+                let la = a.episodes.map { library.lastWatchedDate(for: $0) }.max() ?? 0
+                let lb = b.episodes.map { library.lastWatchedDate(for: $0) }.max() ?? 0
+                if abs(la - lb) > 0.5 { return la > lb }
+            }
+            switch sortBy {
+            case "recent":
+                if a.active.addedDate != b.active.addedDate { return a.active.addedDate > b.active.addedDate }
+            case "rating":
+                let ra = library.info[a.active.id]?.vote_average ?? 0
+                let rb = library.info[b.active.id]?.vote_average ?? 0
+                if abs(ra - rb) > 0.01 { return ra > rb }
+            case "year":
+                let ya = Int((library.info[a.active.id]?.release_date ?? library.info[a.active.id]?.first_air_date ?? a.active.year).prefix(4)) ?? 0
+                let yb = Int((library.info[b.active.id]?.release_date ?? library.info[b.active.id]?.first_air_date ?? b.active.year).prefix(4)) ?? 0
+                if ya != yb { return ya > yb }
+            case "duration":
+                let da = durations[a.active.id] ?? defaults.double(forKey: "duration." + a.active.key)
+                let db = durations[b.active.id] ?? defaults.double(forKey: "duration." + b.active.key)
+                let sa = da > 0 ? da : Double.greatestFiniteMagnitude
+                let sb = db > 0 ? db : Double.greatestFiniteMagnitude
+                if abs(sa - sb) > 1 { return sa < sb }
+            default:
+                break
+            }
+            return a.active.title.localizedStandardCompare(b.active.title) == .orderedAscending
         }
     }
 
@@ -752,6 +1066,26 @@ struct Home: View {
                 if ($0.season ?? 0) != ($1.season ?? 0) { return ($0.season ?? 0) < ($1.season ?? 0) }
                 return ($0.episode ?? 0) < ($1.episode ?? 0)
             }
+    }
+
+    /// Couch-friendly keyboard navigation across the library poster shelf.
+    private func stepSelection(by delta: Int) {
+        let groups = groupedVisible
+        guard !groups.isEmpty else { return }
+        let currentIndex = groups.firstIndex { group in
+            group.active == library.selected || (library.selected != nil && group.episodes.contains(library.selected!))
+        } ?? 0
+        let nextIndex = min(groups.count - 1, max(0, currentIndex + delta))
+        library.select(groups[nextIndex].active)
+    }
+
+    /// Picks a random unwatched (or any) title from the visible library for movie night.
+    private func pickSurprise() {
+        let pool = groupedVisible.map(\.active).filter { $0 != library.selected }
+        let unwatched = pool.filter { !library.isWatched($0) }
+        if let choice = (unwatched.isEmpty ? pool : unwatched).randomElement() {
+            library.select(choice)
+        }
     }
 
     func icon(_ symbol: String) -> some View {
@@ -792,6 +1126,7 @@ struct Home: View {
         let match = library.info[film.id]
         let position = library.progress[film.id] ?? 0
         let resume = position > 0 && position < 95
+        let watched = library.isWatched(film)
         let meta = heroMeta(for: film, match: match)
         let episodes = showEpisodes(for: film)
         let primaryLabel = film.episode != nil
@@ -817,6 +1152,73 @@ struct Home: View {
                 if let overview = match?.overview, !overview.isEmpty {
                     Text(overview).font(.system(size: 18)).lineSpacing(3)
                         .lineLimit(2).foregroundStyle(.white.opacity(0.9)).frame(maxWidth: 640, alignment: .leading)
+                }
+                if let match, (match.director != nil || !(match.cast ?? []).isEmpty) {
+                    let creditRole = film.episode == nil ? "Directed by" : "Created by"
+                    let creditParts: [String] = {
+                        var items = [String]()
+                        if let dir = match.director, !dir.isEmpty { items.append("\(creditRole) \(dir)") }
+                        if let cast = match.cast, !cast.isEmpty { items.append(cast.prefix(3).joined(separator: ", ")) }
+                        return items
+                    }()
+                    Button { castOpen.toggle() } label: {
+                        Text(creditParts.joined(separator: "  ·  "))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .help("View cast & crew or filter library by person")
+                    .popover(isPresented: $castOpen) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if let dir = match.director, !dir.isEmpty {
+                                Text(film.episode == nil ? "Director" : "Creator")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Button {
+                                    search = dir
+                                    castOpen = false
+                                } label: {
+                                    Label(dir, systemImage: "megaphone.fill")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            if let cast = match.cast, !cast.isEmpty {
+                                Text("Cast · Click to filter library")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    ForEach(cast, id: \.self) { person in
+                                        Button {
+                                            search = person
+                                            castOpen = false
+                                        } label: {
+                                            HStack {
+                                                Text(person)
+                                                Spacer()
+                                                Image(systemName: "magnifyingglass")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                            if let key = match.trailer_key, let url = URL(string: "https://www.youtube.com/watch?v=\(key)") {
+                                Divider()
+                                Link(destination: url) {
+                                    Label("Watch Official Trailer", systemImage: "play.tv")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(14)
+                        .frame(width: 244)
+                        .tint(.orange)
+                    }
                 }
             }
             HStack(spacing: 12) {
@@ -862,6 +1264,69 @@ struct Home: View {
                     if panel.runModal() == .OK { library.play(film, subtitle: panel.url) }
                 } label: { icon("captions.bubble") }
                 .help("Play with a subtitle file").disabled(library.playing)
+                Menu {
+                    Button {
+                        library.toggleWatched(for: film)
+                    } label: {
+                        Label(watched ? "Mark as Unwatched" : "Mark as Watched",
+                              systemImage: watched ? "eye.slash" : "checkmark.circle")
+                    }
+                    if let key = match?.trailer_key, let url = URL(string: "https://www.youtube.com/watch?v=\(key)") {
+                        Button {
+                            NSWorkspace.shared.open(url)
+                        } label: {
+                            Label("Watch Trailer", systemImage: "play.tv")
+                        }
+                    }
+                    if !film.isRemote {
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([film.url])
+                        } label: {
+                            Label("Reveal in Finder", systemImage: "folder")
+                        }
+                    }
+                    Button {
+                        library.refreshMetadata(for: film)
+                    } label: {
+                        Label("Refresh Artwork & Info", systemImage: "arrow.clockwise")
+                    }
+                    if position > 0 || watched {
+                        Button {
+                            library.resetProgress(for: film)
+                        } label: {
+                            Label("Reset Watch Progress", systemImage: "arrow.counterclockwise")
+                        }
+                    }
+                    Divider()
+                    if episodes.count > 1 {
+                        Button(role: .destructive) {
+                            pendingDelete = [film]
+                            pendingDeleteTitle = "\(match?.name ?? film.title) · \(film.label)"
+                            deletePromptOpen = true
+                        } label: {
+                            Label("Move \(film.label) to Trash…", systemImage: "trash")
+                        }
+                        Button(role: .destructive) {
+                            pendingDelete = episodes
+                            pendingDeleteTitle = "\(match?.name ?? film.title) (\(episodes.count) episodes)"
+                            deletePromptOpen = true
+                        } label: {
+                            Label("Move Entire Show to Trash…", systemImage: "trash.fill")
+                        }
+                    } else {
+                        Button(role: .destructive) {
+                            pendingDelete = [film]
+                            pendingDeleteTitle = match?.title ?? match?.name ?? film.title
+                            deletePromptOpen = true
+                        } label: {
+                            Label(film.isRemote ? "Remove from Library" : "Move to Trash…", systemImage: "trash")
+                        }
+                    }
+                } label: {
+                    icon("ellipsis")
+                }
+                .menuIndicator(.hidden)
+                .help("More options")
                 if let match {
                     RatingStrip(match: match, movie: film.episode == nil, generation: generation)
                 }
@@ -927,12 +1392,54 @@ struct Home: View {
                                 let film = group.active
                                 let isSelected = library.selected == film ||
                                     (group.isShow && library.selected != nil && group.episodes.contains(library.selected!))
+                                let tileWatched = library.isWatched(film)
                                 LibraryTile(film: film,
                                             hit: library.info[film.id],
                                             selected: isSelected,
                                             progress: library.progress[film.id] ?? 0,
                                             badgeText: group.badgeText) {
                                     library.select(film)
+                                }
+                                .contextMenu {
+                                    Button {
+                                        library.play(film)
+                                    } label: {
+                                        Label((library.progress[film.id] ?? 0) > 0 ? "Resume" : "Play", systemImage: "play.fill")
+                                    }
+                                    Button {
+                                        library.toggleWatched(for: film)
+                                    } label: {
+                                        Label(tileWatched ? "Mark as Unwatched" : "Mark as Watched",
+                                              systemImage: tileWatched ? "eye.slash" : "checkmark.circle")
+                                    }
+                                    if !film.isRemote {
+                                        Button {
+                                            NSWorkspace.shared.activateFileViewerSelecting([film.url])
+                                        } label: {
+                                            Label("Reveal in Finder", systemImage: "folder")
+                                        }
+                                    }
+                                    Button {
+                                        library.refreshMetadata(for: film)
+                                    } label: {
+                                        Label("Refresh Artwork & Info", systemImage: "arrow.clockwise")
+                                    }
+                                    Divider()
+                                    Button(role: .destructive) {
+                                        pendingDelete = group.episodes
+                                        let name = library.info[film.id]?.title ?? library.info[film.id]?.name ?? film.title
+                                        pendingDeleteTitle = group.isShow && group.episodes.count > 1
+                                            ? "\(name) (\(group.episodes.count) episodes)"
+                                            : name
+                                        deletePromptOpen = true
+                                    } label: {
+                                        Label(
+                                            film.isRemote
+                                                ? "Remove from Library"
+                                                : (group.isShow && group.episodes.count > 1 ? "Move Show to Trash…" : "Move to Trash…"),
+                                            systemImage: "trash"
+                                        )
+                                    }
                                 }
                                 .task(id: generation) { await library.metadata(film) }
                             }
@@ -973,15 +1480,59 @@ struct Home: View {
         .asyncImageURLSession(ArtworkRequests.session)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                LibrarySearch(query: $search).frame(width: 165)
+            ToolbarItemGroup(placement: .primaryAction) {
+                if groupedVisible.count > 1 {
+                    Menu {
+                        Picker("Sort By", selection: $sortBy) {
+                            Text("Title (A–Z)").tag("title")
+                            Text("Recently Added").tag("recent")
+                            Text("Highest Rated").tag("rating")
+                            Text("Release Year").tag("year")
+                            Text("Shortest First").tag("duration")
+                        }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                    }
+                    .help("Sort library")
+
+                    Button(action: pickSurprise) {
+                        Image(systemName: "shuffle")
+                    }
+                    .help("Pick a random unwatched title")
+                }
+                DefuseSearchField(query: $search).frame(width: 170)
             }
         }
         .preferredColorScheme(.dark)
+        .onKeyPress(.leftArrow) {
+            stepSelection(by: -1)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            stepSelection(by: 1)
+            return .handled
+        }
         .onChange(of:visible) { _,list in
             if let first = list.first, !list.contains(where:{$0 == library.selected}) { library.select(first) }
         }
-
+        .confirmationDialog(
+            pendingDelete.first?.isRemote == true
+                ? "Remove \"\(pendingDeleteTitle)\" from Defuse?"
+                : "Move \"\(pendingDeleteTitle)\" to Trash?",
+            isPresented: $deletePromptOpen,
+            titleVisibility: .visible
+        ) {
+            Button(pendingDelete.first?.isRemote == true ? "Remove" : "Move to Trash", role: .destructive) {
+                library.deleteFilms(pendingDelete)
+                pendingDelete = []
+            }
+            Button("Cancel", role: .cancel) { pendingDelete = [] }
+        } message: {
+            Text(pendingDelete.first?.isRemote == true
+                 ? "All cached artwork, progress, and settings for this title will be removed."
+                 : "The file will be moved to your Mac's Trash and all cached posters, progress, and settings will be removed.")
+        }
     }
 }
 
@@ -994,6 +1545,7 @@ struct Preferences:View {
     @AppStorage("motionSmoothing") var motionSmoothing = false
     @AppStorage("blackoutOtherScreens") var blackoutOtherScreens = true
     @AppStorage("enableSkipSegments") var enableSkipSegments = true
+    @AppStorage("autoSkipIntro") var autoSkipIntro = false
     @AppStorage("autoplayNextEpisode") var autoplayNextEpisode = true
     @AppStorage("autoFetchMissingSubs") var autoFetchMissingSubs = true
     @AppStorage("keepBlackBars") var keepBlackBars = false
@@ -1001,13 +1553,14 @@ struct Preferences:View {
     @AppStorage("ambientBrightness") var ambientBrightness = 0.75
     @AppStorage("ambientSpread") var ambientSpread = 0.95
     @AppStorage("disableAutoSyncSubs") var disableAutoSyncSubs = false
-    @AppStorage("hdmiName") var hdmiName = "EPSON PJ"
-    @AppStorage("pcm") var pcm = false
+    @AppStorage("audioMode") var audioMode = "auto"
+    @AppStorage("preferredAudioDevice") var preferredAudioDevice = "auto"
     @AppStorage("audioLanguage") var audioLanguage = "eng,en"
     @AppStorage("language") var language = "eng,en"
     @AppStorage("size") var size = 28
     @AppStorage("subHeight") var subHeight = 24
     @AppStorage("hideSubs") var hide = false
+    @State var audioDevices = [CoreAudioDevice]()
     @State var token = ""
     @State var omdb = ""
     @State var omdbStatus = ""
@@ -1057,11 +1610,12 @@ struct Preferences:View {
                 Toggle("Motion smoothing", isOn: $motionSmoothing)
                 Toggle("Black out other screens in full screen", isOn: $blackoutOtherScreens)
                 Toggle("Show Skip Intro & Credits buttons", isOn: $enableSkipSegments)
+                Toggle("Auto-skip intros & recaps", isOn: $autoSkipIntro)
                 Toggle("Autoplay next episode when finished", isOn: $autoplayNextEpisode)
             } header: {
                 Text("Cinema")
             } footer: {
-                Text("Automatically adapts color, HDR, and 24 fps cadence to your HDMI projector (including mirrored displays) or MacBook Pro XDR screen. Motion smoothing stays off by default for pure director-intended film cadence.")
+                Text("Automatically adapts color, HDR/EDR, and 24 fps cadence to any HDMI projector, TV (including mirrored displays), or MacBook Pro XDR screen. Motion smoothing stays off by default for pure director-intended film cadence.")
             }
 
             Section("Widescreen & Ambient") {
@@ -1095,23 +1649,36 @@ struct Preferences:View {
     }
 
     private var audioSubtitlesTab: some View {
-        Form {
+        let activeRoute = CoreAudioProbe.resolveRoute(mode: audioMode, preferredDeviceName: preferredAudioDevice)
+        return Form {
             Section {
-                Picker("Sound output", selection: $pcm) {
-                    Text("HDMI Receiver / Projector").tag(false)
-                    Text("Mac Speakers").tag(true)
+                Picker("Sound output", selection: $audioMode) {
+                    Text("Automatic").tag("auto")
+                    Text("HDMI Bitstream").tag("bitstream")
+                    Text("PCM / Spatial").tag("pcm")
                 }
                 .pickerStyle(.segmented)
-                if !pcm {
-                    TextField("HDMI device name", text: $hdmiName)
+                Picker("Output device", selection: $preferredAudioDevice) {
+                    Text("Automatic (System / HDMI)").tag("auto")
+                    ForEach(audioDevices) { dev in
+                        Text("\(dev.name) (\(dev.transport))").tag(dev.name)
+                    }
+                }
+                if let dev = activeRoute.device {
+                    LabeledContent("Audio MIDI Setup") {
+                        Text(activeRoute.bitstream
+                             ? "\(dev.name) · \(dev.bitstreamSummary)"
+                             : "\(dev.name) · \(dev.midiSummary)")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 TextField("Preferred language", text: $audioLanguage)
             } header: {
                 Text("Audio")
             } footer: {
-                Text(pcm
-                    ? "Plays full-range multichannel sound through your Mac or AirPods (with macOS Spatial Audio & Head Tracking when enabled in Control Center)."
-                    : "Sends lossless Dolby Atmos and surround sound directly to your HDMI sound system.")
+                Text(activeRoute.bitstream
+                    ? "Automatically sends bit-exact Dolby Atmos, TrueHD, and DTS-HD straight to your receiver or soundbar, bypassing Audio MIDI Setup limits."
+                    : "Plays full-range multichannel sound and automatically matches your Audio MIDI Setup hardware format on HDMI/USB receivers, or uses Spatial Audio on AirPods.")
             }
 
             Section {
@@ -1145,6 +1712,7 @@ struct Preferences:View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .frame(width: 46, alignment: .trailing)
+                }
                 Toggle("Auto-download missing subtitles", isOn: $autoFetchMissingSubs)
                 Toggle("Auto-sync to dialogue", isOn: Binding(
                     get: { !disableAutoSyncSubs }, set: { disableAutoSyncSubs = !$0 }
@@ -1277,7 +1845,7 @@ struct Preferences:View {
 
             Section {
                 if library.servers.isEmpty {
-                    Text("Connect Jellyfin, Emby, or Plex to stream your shows and movies seamlessly.")
+                    Text("Connect Jellyfin, Emby, Plex, WebDAV, or an M3U playlist URL to stream your shows and movies seamlessly.")
                         .foregroundStyle(.secondary)
                         .font(.caption)
                 } else {
@@ -1299,15 +1867,25 @@ struct Preferences:View {
                         }
                     }
                 }
-                Picker("Server type", selection: $newServerKind) {
+                Picker("Source type", selection: $newServerKind) {
                     ForEach(MediaServer.Kind.allCases, id: \.self) { kind in
                         Text(kind.rawValue).tag(kind)
                     }
                 }
-                TextField("Server URL (e.g. http://192.168.1.10:8096)", text: $newServerURL)
-                SecureField(newServerKind == .plex ? "Plex Token" : "API Key", text: $newServerKey)
+                TextField(
+                    newServerKind == .m3u
+                        ? "Playlist URL (e.g. https://example.com/movies.m3u8)"
+                        : (newServerKind == .webdav ? "WebDAV URL (e.g. https://nas.local/movies)" : "Server URL (e.g. http://192.168.1.10:8096)"),
+                    text: $newServerURL
+                )
+                SecureField(
+                    newServerKind == .plex ? "Plex Token" :
+                    (newServerKind == .webdav ? "Username:Password (optional)" :
+                    (newServerKind == .m3u ? "Bearer Token (optional)" : "API Key")),
+                    text: $newServerKey
+                )
                 TextField("Label (optional)", text: $newServerName)
-                Button("Add Media Server") {
+                Button("Add Source") {
                     let server = MediaServer(
                         kind: newServerKind,
                         name: newServerName.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1320,22 +1898,29 @@ struct Preferences:View {
                     newServerKey = ""
                 }
                 .disabled(newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                          newServerKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                          ((newServerKind != .m3u && newServerKind != .webdav) &&
+                           newServerKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             } header: {
-                Text("Media Servers (Stream Library)")
+                Text("Media Servers & Playlists")
             }
 
             Section("Playback Shortcuts") {
                 LabeledContent("Play / Pause", value: "Space")
-                LabeledContent("Seek ±10 s", value: "← / →")
+                LabeledContent("Seek ±10 s / ±5 s", value: "← → / ⇧← ⇧→")
+                LabeledContent("Volume", value: "↑ / ↓ / Scroll")
+                LabeledContent("What Did They Say? (-10s)", value: "W")
+                LabeledContent("Frame Step", value: ", / .")
+                LabeledContent("A-B Scene Loop", value: "L")
                 LabeledContent("Skip Intro / Credits", value: "Tab")
                 LabeledContent("Next Episode", value: "N")
                 LabeledContent("Picture in Picture", value: "P")
+                LabeledContent("Float Window on Top", value: "T")
                 LabeledContent("Zoom to Fill", value: "E")
                 LabeledContent("Save Screenshot", value: "C")
+                LabeledContent("Identify Song (Shazam)", value: "M")
                 LabeledContent("Playback Speed", value: "[ / ]")
                 LabeledContent("Stream Info", value: "I")
-                LabeledContent("Full Screen", value: "F")
+                LabeledContent("Full Screen", value: "F / Double-Click")
                 LabeledContent("Ambient Glow", value: "B")
                 LabeledContent("Cycle Audio / Subtitles", value: "A / S")
                 LabeledContent("Toggle Subtitles", value: "V")
@@ -1357,6 +1942,7 @@ struct Preferences:View {
         .frame(width: 520, height: 470)
         .tint(.orange)
         .onAppear {
+            audioDevices = CoreAudioProbe.allOutputDevices()
             token = Vault.read("tmdb")
             omdb = Vault.read("omdb")
             client = defaults.string(forKey:"client") ?? ""
@@ -1385,6 +1971,11 @@ struct Preferences:View {
             .onAppear { library.scan() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 library.rescanIfNeeded()
+            }
+            .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                if let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String {
+                    library.openFromSpotlight(id: id)
+                }
             }
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
                 for provider in providers {

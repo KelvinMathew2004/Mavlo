@@ -7,31 +7,72 @@ let extensions = Set("mkv mp4 m4v mov avi ts mts m2ts webm mpg mpeg wmv flv vob 
 
 struct Film: Identifiable, Hashable, Sendable {
     let url: URL
-    var id: String { url.path }
+    var id: String { url.isFileURL ? url.path : url.absoluteString }
+    var isRemote: Bool { !url.isFileURL }
     let title: String
     let year: String
     let season: Int?
     let episode: Int?
+    let addedDate: Date
+    let remoteTMDBID: Int?
+    let remoteDuration: Double?
+    let sourceName: String?
+
     var label: String {
         if let season, let episode { return "S\(season) E\(episode)" }
         return year
     }
     var key: String { SHA256.hash(data: Data(id.utf8)).map { String(format:"%02x",$0) }.joined() }
     var frame: URL { cache.appendingPathComponent(key + ".jpg") }
+
+    private static func parseFilename(_ rawName: String) -> (title: String, year: String, season: Int?, episode: Int?) {
+        let raw = rawName.replacingOccurrences(of: "[._]+", with: " ", options: .regularExpression)
+        let ep = raw.firstMatch(of: /(?i)\bS(\d{1,2})E(\d{1,3})\b/)
+        let season = ep.flatMap { Int($0.1) }
+        let episode = ep.flatMap { Int($0.2) }
+        let date = raw.matches(of: /\b(?:19|20)\d\d\b/).first { $0.range.lowerBound != raw.startIndex }
+        let year = date.map { String($0.0) } ?? ""
+        let quality = raw.firstMatch(of: /(?i)\b(?:2160p|1080p|720p|480p|bluray|web-dl|webrip|hdtv|x265|x264)\b/)
+        let end = [ep?.range.lowerBound, date?.range.lowerBound, quality?.range.lowerBound].compactMap { $0 }.min() ?? raw.endIndex
+        let clean = raw[..<end].trimmingCharacters(in: CharacterSet(charactersIn: " -(["))
+        return (clean.isEmpty ? raw : clean, year, season, episode)
+    }
+
     init(_ file: URL) {
         url = file
-        let raw = file.deletingPathExtension().lastPathComponent
-            .replacingOccurrences(of: "[._]+", with: " ", options: .regularExpression)
-        let ep = raw.firstMatch(of: /(?i)\bS(\d{1,2})E(\d{1,3})\b/)
-        season = ep.flatMap { Int($0.1) }
-        episode = ep.flatMap { Int($0.2) }
-        let date = raw.matches(of: /\b(?:19|20)\d\d\b/).first { $0.range.lowerBound != raw.startIndex }
-        year = date.map { String($0.0) } ?? ""
-        let quality = raw.firstMatch(of: /(?i)\b(?:2160p|1080p|720p|480p|bluray|web-dl|webrip|hdtv|x265|x264)\b/)
-        let end = [ep?.range.lowerBound,date?.range.lowerBound,quality?.range.lowerBound].compactMap{$0}.min() ?? raw.endIndex
-        let clean = raw[..<end].trimmingCharacters(in: CharacterSet(charactersIn:" -(["))
-        title = clean.isEmpty ? raw : clean
+        let parsed = Self.parseFilename(file.deletingPathExtension().lastPathComponent)
+        title = parsed.title
+        year = parsed.year
+        season = parsed.season
+        episode = parsed.episode
+        let vals = try? file.resourceValues(forKeys: [.addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey])
+        addedDate = vals?.addedToDirectoryDate ?? vals?.creationDate ?? vals?.contentModificationDate ?? .distantPast
+        remoteTMDBID = nil
+        remoteDuration = nil
+        sourceName = nil
     }
+
+    init(remoteURL: URL, title: String, year: String = "", season: Int? = nil, episode: Int? = nil,
+         addedDate: Date = .distantPast, tmdbID: Int? = nil, duration: Double? = nil, sourceName: String? = nil) {
+        self.url = remoteURL
+        if season == nil && episode == nil && year.isEmpty {
+            let parsed = Self.parseFilename(title.isEmpty ? remoteURL.deletingPathExtension().lastPathComponent : title)
+            self.title = parsed.title
+            self.year = parsed.year
+            self.season = parsed.season
+            self.episode = parsed.episode
+        } else {
+            self.title = title.isEmpty ? remoteURL.deletingPathExtension().lastPathComponent : title
+            self.year = year
+            self.season = season
+            self.episode = episode
+        }
+        self.addedDate = addedDate
+        self.remoteTMDBID = tmdbID
+        self.remoteDuration = duration
+        self.sourceName = sourceName
+    }
+
     static func scan(_ paths: [String]) -> [Film] {
         var urls = Set<URL>()
         for path in paths {
@@ -40,13 +81,267 @@ struct Film: Identifiable, Hashable, Sendable {
                 if extensions.contains(root.pathExtension.lowercased()) { urls.insert(root) }
                 continue
             }
-            let files = FileManager.default.enumerator(at:root, includingPropertiesForKeys:[.isRegularFileKey], options:[.skipsHiddenFiles,.skipsPackageDescendants])
+            let files = FileManager.default.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey, .addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            )
             while let url = files?.nextObject() as? URL {
                 if extensions.contains(url.pathExtension.lowercased()),
                    (try? url.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile) == true { urls.insert(url) }
             }
         }
         return urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }.map(Film.init)
+    }
+}
+
+struct MediaServer: Identifiable, Codable, Hashable, Sendable {
+    enum Kind: String, Codable, CaseIterable, Sendable {
+        case jellyfin = "Jellyfin"
+        case emby = "Emby"
+        case plex = "Plex"
+        case webdav = "WebDAV"
+        case m3u = "M3U Playlist"
+    }
+    var id: UUID = UUID()
+    var kind: Kind
+    var name: String
+    var baseURL: String
+    var apiKey: String
+}
+
+/// Imports movies and TV episodes from Jellyfin, Emby, Plex, WebDAV shares, or M3U playlists
+/// so they appear and stream in Defuse identically to local files.
+actor MediaServerClient {
+    static let shared = MediaServerClient()
+
+    private func normalizedBase(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.contains("://") { s = "http://" + s }
+        while s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
+
+    func fetchFilms(from server: MediaServer) async throws -> [Film] {
+        switch server.kind {
+        case .jellyfin, .emby:
+            return try await fetchJellyfinOrEmby(server)
+        case .plex:
+            return try await fetchPlex(server)
+        case .webdav:
+            return try await fetchWebDAV(server)
+        case .m3u:
+            return try await fetchM3U(server)
+        }
+    }
+
+    private func fetchJellyfinOrEmby(_ server: MediaServer) async throws -> [Film] {
+        struct Response: Decodable {
+            struct Item: Decodable {
+                let Id: String
+                let Name: String?
+                let itemType: String?
+                let SeriesName: String?
+                let ParentIndexNumber: Int?
+                let IndexNumber: Int?
+                let ProductionYear: Int?
+                let RunTimeTicks: Int64?
+                let ProviderIds: [String: String]?
+
+                enum CodingKeys: String, CodingKey {
+                    case Id, Name, SeriesName, ParentIndexNumber, IndexNumber, ProductionYear, RunTimeTicks, ProviderIds
+                    case itemType = "Type"
+                }
+            }
+            let Items: [Item]?
+        }
+        let base = normalizedBase(server.baseURL)
+        let key = server.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, !key.isEmpty else { throw URLError(.badURL) }
+
+        var comps = URLComponents(string: base + "/Items")!
+        comps.queryItems = [
+            URLQueryItem(name: "Recursive", value: "true"),
+            URLQueryItem(name: "IncludeItemTypes", value: "Movie,Episode"),
+            URLQueryItem(name: "Fields", value: "ProviderIds,RunTimeTicks,ProductionYear"),
+            URLQueryItem(name: "SortBy", value: "SortName"),
+            URLQueryItem(name: "Limit", value: "500")
+        ]
+        guard let url = comps.url else { throw URLError(.badURL) }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.setValue(key, forHTTPHeaderField: "X-Emby-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        let items = try JSONDecoder().decode(Response.self, from: data).Items ?? []
+        let source = server.name.isEmpty ? server.kind.rawValue : server.name
+
+        var films = [Film]()
+        for item in items {
+            let isEpisode = item.itemType == "Episode"
+            let title = isEpisode ? (item.SeriesName ?? item.Name ?? "Untitled") : (item.Name ?? "Untitled")
+            let tmdb = item.ProviderIds?["Tmdb"].flatMap(Int.init) ?? item.ProviderIds?["tmdb"].flatMap(Int.init)
+            let duration = item.RunTimeTicks.map { Double($0) / 10_000_000.0 }
+            var stream = URLComponents(string: "\(base)/Videos/\(item.Id)/stream")!
+            stream.queryItems = [
+                URLQueryItem(name: "static", value: "true"),
+                URLQueryItem(name: "api_key", value: key)
+            ]
+            guard let streamURL = stream.url else { continue }
+            films.append(Film(
+                remoteURL: streamURL,
+                title: title,
+                year: item.ProductionYear.map(String.init) ?? "",
+                season: isEpisode ? item.ParentIndexNumber : nil,
+                episode: isEpisode ? item.IndexNumber : nil,
+                tmdbID: tmdb,
+                duration: duration,
+                sourceName: source
+            ))
+        }
+        return films
+    }
+
+    private func fetchPlex(_ server: MediaServer) async throws -> [Film] {
+        struct Sections: Decodable {
+            struct Container: Decodable {
+                struct Dir: Decodable { let key: String; let type: String }
+                let Directory: [Dir]?
+            }
+            let MediaContainer: Container
+        }
+        struct LibraryItems: Decodable {
+            struct Container: Decodable {
+                struct Meta: Decodable {
+                    struct Media: Decodable {
+                        struct Part: Decodable { let key: String? }
+                        let Part: [Part]?
+                    }
+                    let title: String?
+                    let grandparentTitle: String?
+                    let parentIndex: Int?
+                    let index: Int?
+                    let year: Int?
+                    let duration: Int?
+                    let Media: [Media]?
+                }
+                let Metadata: [Meta]?
+            }
+            let MediaContainer: Container
+        }
+        let base = normalizedBase(server.baseURL)
+        let token = server.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, !token.isEmpty,
+              let secURL = URL(string: "\(base)/library/sections") else { throw URLError(.badURL) }
+
+        func get<T: Decodable>(_ type: T.Type, url: URL) async throws -> T {
+            var req = URLRequest(url: url, timeoutInterval: 12)
+            req.setValue(token, forHTTPHeaderField: "X-Plex-Token")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+            return try JSONDecoder().decode(type, from: data)
+        }
+
+        let sections = try await get(Sections.self, url: secURL).MediaContainer.Directory ?? []
+        let source = server.name.isEmpty ? "Plex" : server.name
+        var films = [Film]()
+        for sec in sections where sec.type == "movie" || sec.type == "show" {
+            let typeParam = sec.type == "movie" ? "1" : "4"
+            guard let listURL = URL(string: "\(base)/library/sections/\(sec.key)/all?type=\(typeParam)") else { continue }
+            let items = (try? await get(LibraryItems.self, url: listURL).MediaContainer.Metadata) ?? []
+            for item in items {
+                guard let partKey = item.Media?.first?.Part?.first?.key,
+                      var comps = URLComponents(string: base + partKey) else { continue }
+                var q = comps.queryItems ?? []
+                q.append(URLQueryItem(name: "X-Plex-Token", value: token))
+                comps.queryItems = q
+                guard let streamURL = comps.url else { continue }
+                let isEpisode = sec.type == "show"
+                films.append(Film(
+                    remoteURL: streamURL,
+                    title: isEpisode ? (item.grandparentTitle ?? item.title ?? "Untitled") : (item.title ?? "Untitled"),
+                    year: item.year.map(String.init) ?? "",
+                    season: isEpisode ? item.parentIndex : nil,
+                    episode: isEpisode ? item.index : nil,
+                    tmdbID: nil,
+                    duration: item.duration.map { Double($0) / 1000.0 },
+                    sourceName: source
+                ))
+            }
+        }
+        return films
+    }
+
+    private func fetchWebDAV(_ server: MediaServer) async throws -> [Film] {
+        let base = normalizedBase(server.baseURL)
+        guard let rootURL = URL(string: base + "/") else { throw URLError(.badURL) }
+        var req = URLRequest(url: rootURL, timeoutInterval: 15)
+        req.httpMethod = "PROPFIND"
+        req.setValue("1", forHTTPHeaderField: "Depth")
+        let creds = server.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !creds.isEmpty, let authData = creds.data(using: .utf8) {
+            req.setValue("Basic " + authData.base64EncodedString(), forHTTPHeaderField: "Authorization")
+        }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code),
+              let xml = String(data: data, encoding: .utf8) else { throw URLError(.badServerResponse) }
+
+        let source = server.name.isEmpty ? "WebDAV" : server.name
+        var films = [Film]()
+        var seen = Set<String>()
+        for match in xml.matches(of: /(?i)<(?:[a-z0-9]+:)?href>([^<]+)<\/(?:[a-z0-9]+:)?href>/) {
+            let rawHref = String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let resolved = URL(string: rawHref, relativeTo: rootURL)?.absoluteURL else { continue }
+            let ext = resolved.pathExtension.lowercased()
+            guard extensions.contains(ext) else { continue }
+            var finalURL = resolved
+            if !creds.isEmpty, var comps = URLComponents(url: resolved, resolvingAgainstBaseURL: false) {
+                let parts = creds.split(separator: ":", maxSplits: 1).map(String.init)
+                if parts.count == 2 {
+                    comps.user = parts[0]
+                    comps.password = parts[1]
+                    if let authed = comps.url { finalURL = authed }
+                }
+            }
+            guard seen.insert(finalURL.absoluteString).inserted else { continue }
+            let name = resolved.deletingPathExtension().lastPathComponent.removingPercentEncoding
+                ?? resolved.deletingPathExtension().lastPathComponent
+            films.append(Film(remoteURL: finalURL, title: name, sourceName: source))
+        }
+        return films
+    }
+
+    private func fetchM3U(_ server: MediaServer) async throws -> [Film] {
+        let rawURL = normalizedBase(server.baseURL)
+        guard let url = URL(string: rawURL) else { throw URLError(.badURL) }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        let token = server.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty {
+            req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+              let text = String(data: data, encoding: .utf8) else { throw URLError(.badServerResponse) }
+
+        let source = server.name.isEmpty ? "Playlist" : server.name
+        var films = [Film]()
+        var pendingTitle = ""
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXTINF:") {
+                if let comma = line.lastIndex(of: ",") {
+                    pendingTitle = String(line[line.index(after: comma)...]).trimmingCharacters(in: .whitespaces)
+                }
+            } else if !line.hasPrefix("#"), let streamURL = URL(string: line) {
+                let title = pendingTitle.isEmpty ? streamURL.deletingPathExtension().lastPathComponent : pendingTitle
+                films.append(Film(remoteURL: streamURL, title: title, sourceName: source))
+                pendingTitle = ""
+            }
+        }
+        return films
     }
 }
 
@@ -66,6 +361,10 @@ struct Match: Codable {
     var logo_path: String?
     var logo_checked: Bool?
     var logo_version: Int?
+    var director: String?
+    var cast: [String]?
+    var trailer_key: String?
+    var credits_checked: Bool?
 
     /// Returns up to three human-readable genre names for the hero metadata line.
     var genreNames: [String] {
@@ -92,9 +391,11 @@ actor Artwork {
     static let shared = Artwork()
 
     func duration(_ film: Film) -> Double? {
+        if let remote = film.remoteDuration, remote > 0 { return remote }
         let key = "duration." + film.key
         let cached = defaults.double(forKey: key)
         if cached > 0 { return cached }
+        guard !film.isRemote else { return nil }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
         task.qualityOfService = .utility
@@ -114,6 +415,7 @@ actor Artwork {
     }
 
     func still(_ film: Film) -> Data? {
+        guard !film.isRemote else { return nil }
         if let data = try? Data(contentsOf:film.frame) { return data }
         for time in ["75","2","0"] {
             let task = Process()
@@ -149,30 +451,51 @@ actor Artwork {
         let ordered = en + neutral + all
         let best = ordered.first { !$0.file_path.lowercased().hasSuffix(".svg") } ?? ordered.first
         guard var path = best?.file_path else { return (nil, true) }
-        // TMDB serves SVG-origin logos as PNG when requested with a .png extension at sized paths (e.g. w500).
         if path.lowercased().hasSuffix(".svg") {
             path = String(path.dropLast(4)) + ".png"
         }
         return (path, true)
     }
 
-    /// Fetches official genre names from TMDB details to backfill cached items.
-    private func fetchGenres(id: Int, movie: Bool, token: String) async -> (genres: [String]?, checked: Bool) {
+    /// Fetches genres, director/creator, top cast, and official YouTube trailer in a single TMDB request.
+    private func fetchDetails(id: Int, movie: Bool, token: String) async -> (genres: [String]?, director: String?, cast: [String]?, trailer: String?, checked: Bool) {
         struct Details: Decodable {
             struct Genre: Decodable { let name: String }
+            struct Creator: Decodable { let name: String }
+            struct Credits: Decodable {
+                struct Person: Decodable { let name: String; let job: String? }
+                let cast: [Person]?
+                let crew: [Person]?
+            }
+            struct Videos: Decodable {
+                struct Item: Decodable { let key: String; let site: String?; let type: String?; let official: Bool? }
+                let results: [Item]?
+            }
             let genres: [Genre]?
+            let created_by: [Creator]?
+            let credits: Credits?
+            let videos: Videos?
         }
         guard !token.isEmpty,
-              let url = URL(string: "https://api.themoviedb.org/3/\(movie ? "movie" : "tv")/\(id)")
-        else { return (nil, false) }
+              let url = URL(string: "https://api.themoviedb.org/3/\(movie ? "movie" : "tv")/\(id)?append_to_response=credits,videos")
+        else { return (nil, nil, nil, nil, false) }
         var request = URLRequest(url: url)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let details = try? JSONDecoder().decode(Details.self, from: data)
-        else { return (nil, false) }
+        else { return (nil, nil, nil, nil, false) }
+
         let names = (details.genres ?? []).map { $0.name == "Science Fiction" ? "Sci-Fi" : $0.name }
-        return (names, true)
+        let director: String? = movie
+            ? details.credits?.crew?.first(where: { $0.job == "Director" })?.name
+            : (details.created_by?.first?.name ?? details.credits?.crew?.first(where: { $0.job == "Executive Producer" })?.name)
+        let cast = (details.credits?.cast ?? []).prefix(6).map(\.name)
+        let ytVideos = (details.videos?.results ?? []).filter { ($0.site ?? "").lowercased() == "youtube" }
+        let trailer = ytVideos.first(where: { $0.type == "Trailer" && $0.official == true })?.key
+            ?? ytVideos.first(where: { $0.type == "Trailer" })?.key
+            ?? ytVideos.first?.key
+        return (names, director, cast.isEmpty ? nil : Array(cast), trailer, true)
     }
 
     func match(_ film: Film, token: String) async throws -> Match? {
@@ -190,11 +513,15 @@ actor Artwork {
                     changed = true
                 }
             }
-            if hit.genreNames.isEmpty, hit.details_checked != true, !token.isEmpty {
-                let result = await fetchGenres(id: hit.id, movie: movie, token: token)
-                if result.checked {
-                    hit.genres = result.genres
+            if (hit.genreNames.isEmpty && hit.details_checked != true) || hit.credits_checked != true, !token.isEmpty {
+                let details = await fetchDetails(id: hit.id, movie: movie, token: token)
+                if details.checked {
+                    if hit.genreNames.isEmpty { hit.genres = details.genres }
+                    hit.director = details.director
+                    hit.cast = details.cast
+                    hit.trailer_key = details.trailer
                     hit.details_checked = true
+                    hit.credits_checked = true
                     changed = true
                 }
             }
@@ -204,28 +531,43 @@ actor Artwork {
             return hit
         }
         guard !token.isEmpty else { return nil }
-        var url = URLComponents(string:"https://api.themoviedb.org/3/search/" + (movie ? "movie":"tv"))!
-        var items = [URLQueryItem(name:"query",value:film.title)]
-        if movie && !film.year.isEmpty { items.append(URLQueryItem(name:"year",value:film.year)) }
-        url.queryItems = items
-        struct Results: Decodable { let results: [Match] }
-        var request = URLRequest(url:url.url!)
-        request.setValue("Bearer " + token, forHTTPHeaderField:"Authorization")
-        let (data,response) = try await URLSession.shared.data(for:request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-        guard var hit = try JSONDecoder().decode(Results.self,from:data).results.first else { return nil }
+        var hit: Match?
+        if let tmdbID = film.remoteTMDBID, movie,
+           let directURL = URL(string: "https://api.themoviedb.org/3/movie/\(tmdbID)") {
+            var directReq = URLRequest(url: directURL)
+            directReq.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            if let (data, resp) = try? await URLSession.shared.data(for: directReq),
+               (resp as? HTTPURLResponse)?.statusCode == 200 {
+                hit = try? JSONDecoder().decode(Match.self, from: data)
+            }
+        }
+        if hit == nil {
+            var url = URLComponents(string:"https://api.themoviedb.org/3/search/" + (movie ? "movie":"tv"))!
+            var items = [URLQueryItem(name:"query",value:film.title)]
+            if movie && !film.year.isEmpty { items.append(URLQueryItem(name:"year",value:film.year)) }
+            url.queryItems = items
+            struct Results: Decodable { let results: [Match] }
+            var request = URLRequest(url:url.url!)
+            request.setValue("Bearer " + token, forHTTPHeaderField:"Authorization")
+            let (data,response) = try await URLSession.shared.data(for:request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+            hit = try JSONDecoder().decode(Results.self,from:data).results.first
+        }
+        guard var hit else { return nil }
         let result = await logo(id: hit.id, movie: movie, token: token)
         if result.checked {
             hit.logo_path = result.path
             hit.logo_checked = true
             hit.logo_version = 2
         }
-        if hit.genreNames.isEmpty {
-            let details = await fetchGenres(id: hit.id, movie: movie, token: token)
-            if details.checked {
-                hit.genres = details.genres
-                hit.details_checked = true
-            }
+        let details = await fetchDetails(id: hit.id, movie: movie, token: token)
+        if details.checked {
+            if hit.genreNames.isEmpty { hit.genres = details.genres }
+            hit.director = details.director
+            hit.cast = details.cast
+            hit.trailer_key = details.trailer
+            hit.details_checked = true
+            hit.credits_checked = true
         }
         try JSONEncoder().encode(hit).write(to:file,options:.atomic)
         return hit

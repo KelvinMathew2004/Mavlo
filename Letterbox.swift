@@ -9,18 +9,21 @@ actor Letterbox {
     struct CachedCrop: Codable, Sendable {
         let size: Int
         let modified: Date
+        let width: Int
         let height: Int
         let inset: Int
     }
 
     struct VideoInfo: Sendable {
         let stream: Int?
+        let width: Int
         let height: Int
         let duration: Double
     }
 
     struct QuickResult: Sendable {
         let inset: Int
+        let width: Int
         let height: Int
         let verified: Bool
     }
@@ -28,7 +31,7 @@ actor Letterbox {
     private var activeProbes = Set<String>()
 
     static func cacheFile(for film: Film) -> URL {
-        cache.appendingPathComponent("bars7-\(film.key).json")
+        cache.appendingPathComponent("bars8-\(film.key).json")
     }
 
     private func fileSignature(_ url: URL) -> (size: Int, modified: Date)? {
@@ -40,10 +43,10 @@ actor Letterbox {
         return (size, modified)
     }
 
-    private func saveCache(_ inset: Int, height: Int, for url: URL, expected: (size: Int, modified: Date), cacheFile: URL) {
+    private func saveCache(_ inset: Int, width: Int, height: Int, for url: URL, expected: (size: Int, modified: Date), cacheFile: URL) {
         guard let after = fileSignature(URL(fileURLWithPath: url.path)),
               after.size == expected.size, after.modified == expected.modified else { return }
-        let result = CachedCrop(size: expected.size, modified: expected.modified, height: height, inset: inset)
+        let result = CachedCrop(size: expected.size, modified: expected.modified, width: width, height: height, inset: inset)
         try? JSONEncoder().encode(result).write(to: cacheFile, options: .atomic)
     }
 
@@ -55,14 +58,14 @@ actor Letterbox {
               let data = try? Data(contentsOf: file),
               let stored = try? JSONDecoder().decode(CachedCrop.self, from: data),
               stored.size == sig.size, stored.modified == sig.modified,
-              stored.height >= 120 else { return nil }
+              stored.width >= 160, stored.height >= 120 else { return nil }
         return stored
     }
 
-    /// Probes video stream index, height, and duration via ffprobe so scanning works before playback.
+    /// Probes video stream index, width, height, and duration via ffprobe so scanning works before playback.
     func probeVideoInfo(_ url: URL) -> VideoInfo? {
         struct Probe: Decodable {
-            struct Stream: Decodable { let index: Int?; let height: Int? }
+            struct Stream: Decodable { let index: Int?; let width: Int?; let height: Int? }
             struct Format: Decodable { let duration: String? }
             let streams: [Stream]?
             let format: Format?
@@ -71,7 +74,7 @@ actor Letterbox {
         task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
         task.qualityOfService = .utility
         task.arguments = ["-v", "error", "-select_streams", "v:0",
-                          "-show_entries", "stream=index,height:format=duration",
+                          "-show_entries", "stream=index,width,height:format=duration",
                           "-of", "json", url.path]
         let pipe = Pipe()
         task.standardOutput = pipe
@@ -82,10 +85,11 @@ actor Letterbox {
         guard task.terminationStatus == 0,
               let decoded = try? JSONDecoder().decode(Probe.self, from: data),
               let stream = decoded.streams?.first,
+              let width = stream.width, width >= 160,
               let height = stream.height, height >= 120, height.isMultiple(of: 2),
               let durText = decoded.format?.duration,
               let duration = Double(durText), duration.isFinite, duration > 0 else { return nil }
-        return VideoInfo(stream: stream.index, height: height, duration: duration)
+        return VideoInfo(stream: stream.index, width: width, height: height, duration: duration)
     }
 
     /// Background full-movie pre-calculation invoked after library scans.
@@ -106,13 +110,13 @@ actor Letterbox {
 
         let file = Self.cacheFile(for: film)
         // Quick probe rejects unletterboxed movies in ~1 s without scanning the entire file.
-        if let quick = quickInset(for: film.url, stream: info.stream, height: info.height,
+        if let quick = quickInset(for: film.url, stream: info.stream, width: info.width, height: info.height,
                                   duration: info.duration, cacheFile: file), quick == 0 {
             return
         }
         guard !Task.isCancelled else { return }
         if let verified = scan(film.url, stream: info.stream, height: info.height, duration: info.duration) {
-            saveCache(verified, height: info.height, for: film.url, expected: sig, cacheFile: file)
+            saveCache(verified, width: info.width, height: info.height, for: film.url, expected: sig, cacheFile: file)
         }
     }
 
@@ -120,20 +124,20 @@ actor Letterbox {
     func quickPrepare(for film: Film) async -> QuickResult? {
         guard !film.isRemote else { return nil }
         if let stored = cached(for: film) {
-            return QuickResult(inset: stored.inset, height: stored.height, verified: true)
+            return QuickResult(inset: stored.inset, width: stored.width, height: stored.height, verified: true)
         }
         guard !Task.isCancelled,
               let info = probeVideoInfo(film.url) else { return nil }
         let file = Self.cacheFile(for: film)
-        guard let quick = quickInset(for: film.url, stream: info.stream, height: info.height,
+        guard let quick = quickInset(for: film.url, stream: info.stream, width: info.width, height: info.height,
                                      duration: info.duration, cacheFile: file) else { return nil }
-        return QuickResult(inset: quick, height: info.height, verified: quick == 0)
+        return QuickResult(inset: quick, width: info.width, height: info.height, verified: quick == 0)
     }
 
     /// Fast ~1 s seek probe across 18 timestamps spanning the full movie.
     /// Returns 0 immediately (and caches it) if any probed frame opens up into the bars.
-    func quickInset(for url: URL, stream: Int?, height: Int, duration: Double, cacheFile: URL) -> Int? {
-        guard height >= 120, height.isMultiple(of: 2), duration > 10,
+    func quickInset(for url: URL, stream: Int?, width: Int, height: Int, duration: Double, cacheFile: URL) -> Int? {
+        guard width >= 160, height >= 120, height.isMultiple(of: 2), duration > 10,
               let sig = fileSignature(url) else { return nil }
 
         let minimum = max(6, height / 90)
@@ -147,7 +151,7 @@ actor Letterbox {
             let timestamp = duration * fraction
             guard let edges = probeFrame(url, stream: stream, height: height, at: timestamp) else { continue }
             if min(edges.top, edges.bottom) < minimum {
-                saveCache(0, height: height, for: url, expected: sig, cacheFile: cacheFile)
+                saveCache(0, width: width, height: height, for: url, expected: sig, cacheFile: cacheFile)
                 return 0
             }
             topValues.append(edges.top)
@@ -165,15 +169,15 @@ actor Letterbox {
     }
 
     /// Full-movie keyframe verification. Caches the verified result for instant reuse on future plays.
-    func verifyInset(for film: Film, stream: Int?, height: Int, duration: Double) -> Int {
+    func verifyInset(for film: Film, stream: Int?, width: Int, height: Int, duration: Double) -> Int {
         guard !film.isRemote else { return 0 }
         if let stored = cached(for: film), stored.height == height {
             return stored.inset
         }
-        guard height >= 120, height.isMultiple(of: 2), duration > 0,
+        guard width >= 160, height >= 120, height.isMultiple(of: 2), duration > 0,
               let sig = fileSignature(film.url),
               let inset = scan(film.url, stream: stream, height: height, duration: duration) else { return 0 }
-        saveCache(inset, height: height, for: film.url, expected: sig, cacheFile: Self.cacheFile(for: film))
+        saveCache(inset, width: width, height: height, for: film.url, expected: sig, cacheFile: Self.cacheFile(for: film))
         return inset
     }
 
