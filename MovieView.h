@@ -41,6 +41,12 @@ enableBitstream:(BOOL)enableBitstream
                             isHLG:(BOOL)isHLG
     NS_SWIFT_NAME(setHDRMetadata(minLuma:maxLuma:isHLG:));
 
+/// Enables or disables lightweight downscaled frame capture for on-device Vision speaker tracking.
+- (void)setSpeakerTrackingEnabled:(BOOL)enabled;
+
+/// Returns the latest downscaled active-picture BGRA8 video frame for Vision face/lip analysis.
+- (nullable CGImageRef)copyCurrentVideoSnapshot CF_RETURNS_RETAINED;
+
 /// Dispatches an asynchronous mpv command array (e.g. @[@"cycle", @"pause"]).
 - (void)send:(NSArray<NSString *> *)arguments;
 

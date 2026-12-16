@@ -12,6 +12,7 @@
 #import <math.h>
 #import <mpv/client.h>
 #import <mpv/render_gl.h>
+#import <os/lock.h>
 #import <stdatomic.h>
 
 // FourCC for 64-bit IEEE half-float RGBA (kCVPixelFormatType_64RGBAHalf = 'RGhA').
@@ -85,6 +86,15 @@ static NSString *const kMetalShadersSource =
  "    float2 uv = u.rect.xy + clamp(in.uv, float2(0.008), float2(0.992)) * u.rect.zw;\n"
  "    float3 c = float3(videoTex.sample(linearSamp, uv).rgb);\n"
  "    return half4(half3(max(c, float3(0.0))), half(1.0));\n"
+ "}\n"
+ "\n"
+ "fragment half4 fragSnapshot(VertexOut in [[stage_in]],\n"
+ "                            texture2d<half> videoTex [[texture(0)]],\n"
+ "                            sampler linearSamp [[sampler(0)]],\n"
+ "                            constant AmbientUniforms &u [[buffer(0)]]) {\n"
+ "    float2 uv = u.rect.xy + clamp(in.uv, float2(0.0), float2(1.0)) * u.rect.zw;\n"
+ "    float3 c = clamp(float3(videoTex.sample(linearSamp, uv).rgb), float3(0.0), float3(1.0));\n"
+ "    return half4(half3(c), half(1.0));\n"
  "}\n"
  "\n"
  "fragment half4 fragBlur(VertexOut in [[stage_in]],\n"
@@ -163,12 +173,14 @@ static NSString *const kMetalShadersSource =
     id<MTLRenderPipelineState> pipeExtract;
     id<MTLRenderPipelineState> pipeBlur;
     id<MTLRenderPipelineState> pipeCompose;
+    id<MTLRenderPipelineState> pipeSnapshot;
     id<MTLSamplerState> linearSampler;
     id<MTLTexture> ioMetalTex;
     id<MTLTexture> blurA1;
     id<MTLTexture> blurA2;
     id<MTLTexture> blurB1;
     id<MTLTexture> blurB2;
+    id<MTLTexture> snapshotTex;
 
     // Ambient glow parameters
     BOOL ambientEnabled;
@@ -188,6 +200,13 @@ static NSString *const kMetalShadersSource =
     dispatch_queue_t renderQueue;
     atomic_bool renderPending;
     atomic_bool shuttingDown;
+    atomic_bool speakerTrackingEnabled;
+    atomic_bool snapshotInFlight;
+    double lastSnapshotTime;
+    os_unfair_lock snapshotLock;
+    NSData *latestSnapshotData;
+    int latestSnapshotWidth;
+    int latestSnapshotHeight;
     int cachedDrawableWidth;
     int cachedDrawableHeight;
 }
@@ -216,6 +235,10 @@ static NSString *const kMetalShadersSource =
     renderQueue = dispatch_queue_create("com.defuse.metal.render", DISPATCH_QUEUE_SERIAL);
     atomic_init(&renderPending, false);
     atomic_init(&shuttingDown, false);
+    atomic_init(&speakerTrackingEnabled, false);
+    atomic_init(&snapshotInFlight, false);
+    lastSnapshotTime = 0.0;
+    snapshotLock = OS_UNFAIR_LOCK_INIT;
     cachedDrawableWidth = 0;
     cachedDrawableHeight = 0;
 
@@ -305,11 +328,12 @@ static NSString *const kMetalShadersSource =
 }
 
 - (id<MTLRenderPipelineState>)makePipelineWithLibrary:(id<MTLLibrary>)lib
-                                             fragment:(NSString *)fragName {
+                                             fragment:(NSString *)fragName
+                                          pixelFormat:(MTLPixelFormat)pixelFormat {
     MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
     desc.vertexFunction = [lib newFunctionWithName:@"vertFullscreen"];
     desc.fragmentFunction = [lib newFunctionWithName:fragName];
-    desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    desc.colorAttachments[0].pixelFormat = pixelFormat;
     NSError *err = nil;
     id<MTLRenderPipelineState> p = [metalDevice newRenderPipelineStateWithDescriptor:desc error:&err];
     if (err) NSLog(@"MovieView Metal pipeline (%@) error: %@", fragName, err);
@@ -324,10 +348,11 @@ static NSString *const kMetalShadersSource =
         NSLog(@"MovieView Metal shader compile error: %@", err);
         return;
     }
-    pipePassthrough = [self makePipelineWithLibrary:lib fragment:@"fragPassthrough"];
-    pipeExtract = [self makePipelineWithLibrary:lib fragment:@"fragExtract"];
-    pipeBlur = [self makePipelineWithLibrary:lib fragment:@"fragBlur"];
-    pipeCompose = [self makePipelineWithLibrary:lib fragment:@"fragCompose"];
+    pipePassthrough = [self makePipelineWithLibrary:lib fragment:@"fragPassthrough" pixelFormat:MTLPixelFormatRGBA16Float];
+    pipeExtract = [self makePipelineWithLibrary:lib fragment:@"fragExtract" pixelFormat:MTLPixelFormatRGBA16Float];
+    pipeBlur = [self makePipelineWithLibrary:lib fragment:@"fragBlur" pixelFormat:MTLPixelFormatRGBA16Float];
+    pipeCompose = [self makePipelineWithLibrary:lib fragment:@"fragCompose" pixelFormat:MTLPixelFormatRGBA16Float];
+    pipeSnapshot = [self makePipelineWithLibrary:lib fragment:@"fragSnapshot" pixelFormat:MTLPixelFormatBGRA8Unorm];
 
     MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
     sd.minFilter = MTLSamplerMinMagFilterLinear;
@@ -416,6 +441,52 @@ static NSString *const kMetalShadersSource =
     dispatch_async(dispatch_get_main_queue(), ^{
         [self updateLayerColorSpaceAndMetadata];
     });
+}
+
+- (BOOL)ensureSnapshotTexture {
+    if (snapshotTex) return YES;
+    if (!metalDevice) return NO;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                    width:480
+                                                                                   height:270
+                                                                                mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModeShared;
+    snapshotTex = [metalDevice newTextureWithDescriptor:desc];
+    return snapshotTex != nil;
+}
+
+- (void)setSpeakerTrackingEnabled:(BOOL)enabled {
+    atomic_store(&speakerTrackingEnabled, enabled);
+    if (!enabled) {
+        os_unfair_lock_lock(&snapshotLock);
+        latestSnapshotData = nil;
+        latestSnapshotWidth = 0;
+        latestSnapshotHeight = 0;
+        os_unfair_lock_unlock(&snapshotLock);
+    }
+}
+
+- (nullable CGImageRef)copyCurrentVideoSnapshot {
+    if (atomic_load(&shuttingDown) || !atomic_load(&speakerTrackingEnabled)) return NULL;
+    NSData *data = nil;
+    int w = 0, h = 0;
+    os_unfair_lock_lock(&snapshotLock);
+    data = latestSnapshotData;
+    w = latestSnapshotWidth;
+    h = latestSnapshotHeight;
+    os_unfair_lock_unlock(&snapshotLock);
+    if (!data || w <= 0 || h <= 0) return NULL;
+
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+    if (!provider) return NULL;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGBitmapInfo info = (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGImageRef img = CGImageCreate((size_t)w, (size_t)h, 8, 32, (size_t)w * 4,
+                                   cs, info, provider, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(cs);
+    CGDataProviderRelease(provider);
+    return img;
 }
 
 #pragma mark - Zero-Copy 16-Bit IOSurface Bridge
@@ -767,6 +838,54 @@ enableBitstream:(BOOL)enableBitstream
                                      uniforms:&u];
         }
 
+        // Optional lightweight 480x270 active-picture snapshot (~8 fps) when AI Speaker subtitles are active.
+        double now = CACurrentMediaTime();
+        if (atomic_load(&speakerTrackingEnabled) &&
+            pipeSnapshot &&
+            !atomic_load(&snapshotInFlight) &&
+            (now - lastSnapshotTime >= 0.125) &&
+            [self ensureSnapshotTexture]) {
+            AmbientUniforms snapU = {0};
+            snapU.rect[0] = padX;
+            snapU.rect[1] = padY;
+            snapU.rect[2] = 1.0f - 2.0f * padX;
+            snapU.rect[3] = 1.0f - 2.0f * padY;
+            [self encodePassWithCommandBuffer:cmdBuf
+                                       target:snapshotTex
+                                     pipeline:pipeSnapshot
+                                         tex0:ioMetalTex
+                                         tex1:nil
+                                         tex2:nil
+                                     uniforms:&snapU];
+            lastSnapshotTime = now;
+            atomic_store(&snapshotInFlight, true);
+            id<MTLTexture> tex = snapshotTex;
+            MovieView * __weak weakSelf = self;
+            [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
+                (void)cb;
+                MovieView *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                if (!atomic_load(&strongSelf->shuttingDown) && atomic_load(&strongSelf->speakerTrackingEnabled)) {
+                    NSUInteger w = tex.width;
+                    NSUInteger h = tex.height;
+                    NSUInteger bpr = w * 4;
+                    NSMutableData *buf = [NSMutableData dataWithLength:bpr * h];
+                    if (buf) {
+                        [tex getBytes:buf.mutableBytes
+                          bytesPerRow:bpr
+                           fromRegion:MTLRegionMake2D(0, 0, w, h)
+                          mipmapLevel:0];
+                        os_unfair_lock_lock(&strongSelf->snapshotLock);
+                        strongSelf->latestSnapshotData = buf;
+                        strongSelf->latestSnapshotWidth = (int)w;
+                        strongSelf->latestSnapshotHeight = (int)h;
+                        os_unfair_lock_unlock(&strongSelf->snapshotLock);
+                    }
+                }
+                atomic_store(&strongSelf->snapshotInFlight, false);
+            }];
+        }
+
         [cmdBuf presentDrawable:drawable];
         [cmdBuf commit];
         if (renderer) {
@@ -807,6 +926,12 @@ enableBitstream:(BOOL)enableBitstream
 
 - (void)shutdown {
     atomic_store(&shuttingDown, true);
+    atomic_store(&speakerTrackingEnabled, false);
+    os_unfair_lock_lock(&snapshotLock);
+    latestSnapshotData = nil;
+    latestSnapshotWidth = 0;
+    latestSnapshotHeight = 0;
+    os_unfair_lock_unlock(&snapshotLock);
     if (renderQueue) {
         dispatch_sync(renderQueue, ^{
             if (self->renderer) {
@@ -816,6 +941,7 @@ enableBitstream:(BOOL)enableBitstream
                 self->renderer = NULL;
                 CGLSetCurrentContext(NULL);
             }
+            self->snapshotTex = nil;
             [self destroyIOSurfaceBridge];
             if (self->cglContext) {
                 CGLDestroyContext(self->cglContext);

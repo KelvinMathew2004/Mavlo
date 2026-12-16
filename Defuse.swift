@@ -1596,7 +1596,9 @@ struct Preferences: View {
     @AppStorage("audioLanguage") var audioLanguage = "eng,en"
     @AppStorage("language") var language = "eng,en"
     @AppStorage("size") var size = 28
+    @AppStorage("subPlacementMode") var subPlacementMode = "screen"
     @AppStorage("subHeight") var subHeight = 24
+    @AppStorage("subHeightScreen") var subHeightScreen = 36
     @AppStorage("hideSubs") var hide = false
     @State var audioDevices = [CoreAudioDevice]()
     @State var token = ""
@@ -1633,6 +1635,21 @@ struct Preferences: View {
             error = ""
             return true
         } catch { self.error = error.localizedDescription; return false }
+    }
+
+    private var activeSubHeight: Int {
+        subPlacementMode == "picture" ? subHeight : subHeightScreen
+    }
+
+    private var activeSubHeightBinding: Binding<Double> {
+        Binding(
+            get: { Double(subPlacementMode == "picture" ? subHeight : subHeightScreen) },
+            set: { val in
+                let rounded = Int(val.rounded())
+                if subPlacementMode == "picture" { subHeight = rounded }
+                else { subHeightScreen = rounded }
+            }
+        )
     }
 
     private var pictureTab: some View {
@@ -1721,6 +1738,12 @@ struct Preferences: View {
 
             Section {
                 TextField("Preferred language", text: $language)
+                Picker("Position", selection: $subPlacementMode) {
+                    Text("Default").tag("screen")
+                    Text("Picture").tag("picture")
+                    Text("Speaker").tag("speaker")
+                }
+                .pickerStyle(.segmented)
                 HStack(spacing: 12) {
                     Text("Size")
                     LiquidSlider(
@@ -1737,16 +1760,15 @@ struct Preferences: View {
                         .frame(width: 46, alignment: .trailing)
                 }
                 HStack(spacing: 12) {
-                    Text("Height above picture")
+                    Text(subPlacementMode == "picture"
+                         ? "Height above picture"
+                         : (subPlacementMode == "speaker" ? "Fallback height" : "Height from bottom"))
                     LiquidSlider(
-                        value: Binding(
-                            get: { Double(subHeight) },
-                            set: { subHeight = Int($0.rounded()) }
-                        ),
+                        value: activeSubHeightBinding,
                         range: 0...140,
                         step: 2
                     )
-                    Text("\(subHeight) pt")
+                    Text("\(activeSubHeight) pt")
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .frame(width: 46, alignment: .trailing)
@@ -1759,7 +1781,13 @@ struct Preferences: View {
             } header: {
                 Text("Subtitles")
             } footer: {
-                Text("Height sits above the bottom edge of the visible movie frame and can also be adjusted live while watching.")
+                Text(
+                    subPlacementMode == "speaker"
+                        ? "Uses on-device Apple Vision to detect mouth movement and position subtitles near the active speaker (falls back to bottom of screen when no speaker is visible)."
+                        : (subPlacementMode == "picture"
+                            ? "Measures height from the bottom edge of the visible movie frame after black bars are removed."
+                            : "Standard subtitle placement measured from the bottom of the screen. Switch anytime while watching.")
+                )
             }
         }
         .formStyle(.grouped)
