@@ -18,6 +18,14 @@ NS_ASSUME_NONNULL_BEGIN
   audioDevice:(nullable NSString *)audioDevice
 enableBitstream:(BOOL)enableBitstream;
 
+/// Asynchronous version of start: that runs libmpv + OpenGL context initialization off the main thread
+/// so the UI loading animation never stalls on startup.
+- (void)start:(NSString *)path
+      options:(NSDictionary<NSString *, NSString *> *)options
+  audioDevice:(nullable NSString *)audioDevice
+enableBitstream:(BOOL)enableBitstream
+   completion:(void (^)(BOOL ok))completion;
+
 /// Updates live ambient glow toggle, brightness (0.0 - 2.0), and spread (0.15 - 2.0).
 - (void)setAmbientEnabled:(BOOL)enabled brightness:(double)brightness spread:(double)spread;
 

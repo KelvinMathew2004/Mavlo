@@ -50,6 +50,48 @@ struct CoreAudioDevice: Identifiable, Hashable, Sendable {
         if caps.isEmpty && supportsBitstream { caps.append("AC-3 / DTS 48kHz") }
         return caps.isEmpty ? "Bitstream Ready" : caps.joined(separator: " · ")
     }
+
+    var isHeadphonesOrAirPods: Bool {
+        let lower = name.lowercased()
+        return transport == "Bluetooth" ||
+            lower.contains("airpods") ||
+            lower.contains("beats") ||
+            lower.contains("headphone") ||
+            lower.contains("earpods")
+    }
+}
+
+/// Watches macOS CoreAudio default-output changes so plugging in HDMI, switching to AirPods,
+/// or unplugging headphones mid-movie automatically adapts the audio pipeline in real time.
+@MainActor
+final class CoreAudioRouteMonitor {
+    private var listenerBlock: AudioObjectPropertyListenerBlock?
+
+    func start(onChange: @escaping @MainActor () -> Void) {
+        stop()
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { _, _ in
+            Task { @MainActor in onChange() }
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, block) == noErr {
+            listenerBlock = block
+        }
+    }
+
+    func stop() {
+        guard let block = listenerBlock else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, block)
+        listenerBlock = nil
+    }
 }
 
 /// Inspects macOS CoreAudio & Audio MIDI Setup automatically so Defuse adapts to any
@@ -257,9 +299,6 @@ enum CoreAudioProbe {
             let canPass = target.supportsBitstream || target.isDigitalVideoAudio
             return (target, canPass, !canPass && target.transport == "USB")
         default:
-            // Automatic mode (default for everyone):
-            // Engage exclusive bitstream automatically on HDMI/DisplayPort sinks that advertise compressed formats;
-            // otherwise play clean CoreAudio PCM (matching Audio MIDI physical format on external sinks).
             let autoBitstream = target.isDigitalVideoAudio && target.supportsBitstream
             let shouldMatch = !autoBitstream && (target.isDigitalVideoAudio || target.transport == "USB")
             return (target, autoBitstream, shouldMatch)
@@ -276,9 +315,12 @@ final class SurfaceHostView: NSView {
         movieView = view
         if view.superview !== self {
             view.removeFromSuperview()
+            view.translatesAutoresizingMaskIntoConstraints = true
             view.frame = bounds
             view.autoresizingMask = [.width, .height]
             addSubview(view)
+            needsLayout = true
+            layoutSubtreeIfNeeded()
         }
     }
 
@@ -315,6 +357,8 @@ final class PiPController: NSObject {
     private var pipVC: NSViewController?
     private var contentVC: NSViewController?
     private var fallbackPanel: NSPanel?
+    private var pipConstraints: [NSLayoutConstraint] = []
+    private var exitFallbackTask: Task<Void, Never>?
     private weak var hostView: SurfaceHostView?
     private weak var movieView: MovieView?
     private var onTogglePlayPause: (() -> Void)?
@@ -346,18 +390,30 @@ final class PiPController: NSObject {
             if pip.responds(to: presentSel) {
                 let container = NSViewController()
                 let wrapper = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 480 / safeAspect))
+                wrapper.wantsLayer = true
+                wrapper.layer?.backgroundColor = NSColor.black.cgColor
+                wrapper.autoresizingMask = [.width, .height]
+
                 movieView.removeFromSuperview()
-                movieView.frame = wrapper.bounds
-                movieView.autoresizingMask = [.width, .height]
+                movieView.translatesAutoresizingMaskIntoConstraints = false
                 wrapper.addSubview(movieView)
+                let constraints = [
+                    movieView.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+                    movieView.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+                    movieView.topAnchor.constraint(equalTo: wrapper.topAnchor),
+                    movieView.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor)
+                ]
+                NSLayoutConstraint.activate(constraints)
+                self.pipConstraints = constraints
                 container.view = wrapper
 
                 pip.setValue(self, forKey: "delegate")
                 pip.setValue(NSValue(size: ratio), forKey: "aspectRatio")
                 pip.setValue(!paused, forKey: "playing")
-                if let win = hostView?.window {
+                if let hostView, let win = hostView.window {
+                    let rectInWin = hostView.convert(hostView.bounds, to: nil)
                     pip.setValue(win, forKey: "replacementWindow")
-                    pip.setValue(NSValue(rect: hostView?.frame ?? win.contentLayoutRect), forKey: "replacementRect")
+                    pip.setValue(NSValue(rect: rectInWin), forKey: "replacementRect")
                 }
 
                 self.pipVC = pip
@@ -390,6 +446,7 @@ final class PiPController: NSObject {
         panel.delegate = self
 
         movieView.removeFromSuperview()
+        movieView.translatesAutoresizingMaskIntoConstraints = true
         movieView.frame = panel.contentView?.bounds ?? NSRect(x: 0, y: 0, width: width, height: height)
         movieView.autoresizingMask = [.width, .height]
         panel.contentView?.addSubview(movieView)
@@ -414,9 +471,21 @@ final class PiPController: NSObject {
     func exit() {
         guard active else { return }
         if let pipVC, let contentVC {
+            if let hostView, let win = hostView.window {
+                let rectInWin = hostView.convert(hostView.bounds, to: nil)
+                pipVC.setValue(win, forKey: "replacementWindow")
+                pipVC.setValue(NSValue(rect: rectInWin), forKey: "replacementRect")
+            }
             let dismissSel = NSSelectorFromString("dismissViewController:")
             if pipVC.responds(to: dismissSel) {
                 _ = pipVC.perform(dismissSel, with: contentVC)
+                exitFallbackTask?.cancel()
+                exitFallbackTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(450))
+                    guard let self, !Task.isCancelled, self.active else { return }
+                    self.finishExit()
+                }
+                return
             }
         }
         finishExit()
@@ -425,6 +494,10 @@ final class PiPController: NSObject {
     private func finishExit() {
         guard active else { return }
         active = false
+        exitFallbackTask?.cancel()
+        exitFallbackTask = nil
+        NSLayoutConstraint.deactivate(pipConstraints)
+        pipConstraints.removeAll()
         fallbackPanel?.delegate = nil
         fallbackPanel?.orderOut(nil)
         fallbackPanel = nil
@@ -437,6 +510,13 @@ final class PiPController: NSObject {
     }
 
     @objc func pipShouldClose(_ pip: AnyObject) -> Bool { true }
+    @objc func pipWillClose(_ pip: AnyObject) {
+        if let hostView, let win = hostView.window {
+            let rectInWin = hostView.convert(hostView.bounds, to: nil)
+            pip.setValue(win, forKey: "replacementWindow")
+            pip.setValue(NSValue(rect: rectInWin), forKey: "replacementRect")
+        }
+    }
     @objc func pipDidClose(_ pip: AnyObject) { finishExit() }
     @objc func pipActionPlay(_ pip: AnyObject) { onTogglePlayPause?() }
     @objc func pipActionPause(_ pip: AnyObject) { onTogglePlayPause?() }
@@ -446,6 +526,184 @@ final class PiPController: NSObject {
 extension PiPController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         finishExit()
+    }
+}
+
+/// Fast, non-blocking keyframe thumbnail strip + tiny disk cache (~400 KB/movie) for instant hover previews.
+actor ThumbnailPreviewer {
+    static let shared = ThumbnailPreviewer()
+    private var memory = [String: Data]()
+    private var order = [String]()
+    private var prewarmedKeys = Set<String>()
+    private var prewarmingKeys = Set<String>()
+    private var stepSeconds = [String: Double]()
+    private let limit = 320
+
+    private func cacheKey(filmKey: String, cropInset: Int) -> String {
+        "\(filmKey)-\(cropInset)"
+    }
+
+    private func stepFor(duration: Double) -> Double {
+        max(5.0, (duration / 84.0).rounded())
+    }
+
+    private func store(_ data: Data, key: String) {
+        if memory[key] == nil {
+            order.append(key)
+        }
+        memory[key] = data
+        if order.count > limit, let oldest = order.first {
+            order.removeFirst()
+            memory.removeValue(forKey: oldest)
+        }
+    }
+
+    /// Runs ffmpeg off the actor so background pre-caching NEVER blocks on-demand hover requests.
+    nonisolated private static func runFFmpeg(args: [String], qos: QualityOfService, captureStdout: Bool) async -> (status: Int32, data: Data) {
+        await Task.detached(priority: qos == .background ? .background : .userInitiated) {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.qualityOfService = qos
+            task.arguments = args
+            let pipe = captureStdout ? Pipe() : nil
+            task.standardOutput = pipe ?? FileHandle.nullDevice
+            task.standardError = FileHandle.nullDevice
+            do { try task.run() } catch { return (-1, Data()) }
+            let data = pipe?.fileHandleForReading.readDataToEndOfFile() ?? Data()
+            task.waitUntilExit()
+            return (task.terminationStatus, data)
+        }.value
+    }
+
+    func prewarmFromLibrary(film: Film) async {
+        guard film.url.isFileURL, !Task.isCancelled else { return }
+        let duration = defaults.double(forKey: "duration." + film.key)
+        guard duration > 15 else { return }
+        let keepBars = defaults.bool(forKey: "keepBlackBars")
+        let cachedCrop = keepBars ? nil : await Letterbox.shared.cached(for: film)
+        let inset = cachedCrop?.inset ?? 0
+        let height = cachedCrop?.height ?? 0
+        await prewarm(for: film, duration: duration, cropInset: inset, cropHeight: height, background: true)
+    }
+
+    func prewarm(for film: Film, duration: Double, cropInset: Int, cropHeight: Int, background: Bool = false) async {
+        guard film.url.isFileURL, duration > 15 else { return }
+        let cKey = cacheKey(filmKey: film.key, cropInset: cropInset)
+        guard !prewarmedKeys.contains(cKey), !prewarmingKeys.contains(cKey) else { return }
+        prewarmingKeys.insert(cKey)
+        defer { prewarmingKeys.remove(cKey) }
+
+        let step = stepFor(duration: duration)
+        stepSeconds[cKey] = step
+
+        let dir = cache.appendingPathComponent("thumbs-\(cKey)", isDirectory: true)
+        let loadedExisting = await Task.detached(priority: .utility) { () -> [(Int, Data)] in
+            let fm = FileManager.default
+            guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil),
+                  files.count >= 20 else { return [] }
+            var out = [(Int, Data)]()
+            for file in files where file.pathExtension == "jpg" {
+                if let idx = Int(file.deletingPathExtension().lastPathComponent),
+                   let data = try? Data(contentsOf: file), !data.isEmpty {
+                    let sec = Int(Double(max(0, idx - 1)) * step)
+                    out.append((sec, data))
+                }
+            }
+            return out
+        }.value
+
+        if !loadedExisting.isEmpty {
+            for (sec, data) in loadedExisting {
+                store(data, key: "\(cKey)-\(sec)")
+            }
+            prewarmedKeys.insert(cKey)
+            return
+        }
+
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var vfParts = [String]()
+        if cropInset > 0 && cropHeight > cropInset * 2 {
+            vfParts.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
+        }
+        vfParts.append("fps=1/\(Int(step))")
+        vfParts.append("scale=240:-2:flags=fast_bilinear")
+
+        let args = [
+            "-nostdin", "-v", "error", "-an", "-sn", "-dn",
+            "-threads", "4", "-skip_frame", "nokey",
+            "-i", film.id,
+            "-vf", vfParts.joined(separator: ","),
+            "-q:v", "9", "-y",
+            dir.appendingPathComponent("%04d.jpg").path
+        ]
+        _ = await Self.runFFmpeg(args: args, qos: background ? .background : .utility, captureStdout: false)
+        guard !Task.isCancelled else { return }
+
+        let generated = await Task.detached(priority: .utility) { () -> [(Int, Data)] in
+            guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return [] }
+            var out = [(Int, Data)]()
+            for file in files where file.pathExtension == "jpg" {
+                if let idx = Int(file.deletingPathExtension().lastPathComponent),
+                   let data = try? Data(contentsOf: file), !data.isEmpty {
+                    let sec = Int(Double(max(0, idx - 1)) * step)
+                    out.append((sec, data))
+                }
+            }
+            return out
+        }.value
+
+        for (sec, data) in generated {
+            store(data, key: "\(cKey)-\(sec)")
+        }
+        if generated.count >= 12 {
+            prewarmedKeys.insert(cKey)
+        }
+    }
+
+    func thumbnail(for film: Film, at seconds: Double, duration: Double, cropInset: Int, cropHeight: Int) async -> Data? {
+        guard film.url.isFileURL else { return nil }
+        let cKey = cacheKey(filmKey: film.key, cropInset: cropInset)
+        let step = stepSeconds[cKey] ?? (duration > 15 ? stepFor(duration: duration) : 10.0)
+        let stepInt = max(1, Int(step))
+        let snapped = max(0, Int((seconds / step).rounded()) * stepInt)
+
+        for candidate in [snapped, max(0, snapped - stepInt), snapped + stepInt] {
+            if let hit = memory["\(cKey)-\(candidate)"] { return hit }
+        }
+
+        let dir = cache.appendingPathComponent("thumbs-\(cKey)", isDirectory: true)
+        let frameIndex = max(1, (snapped / stepInt) + 1)
+        for idx in [frameIndex, max(1, frameIndex - 1), frameIndex + 1] {
+            let file = dir.appendingPathComponent(String(format: "%04d.jpg", idx))
+            if let data = try? Data(contentsOf: file), !data.isEmpty {
+                let sec = (idx - 1) * stepInt
+                store(data, key: "\(cKey)-\(sec)")
+                return data
+            }
+        }
+
+        let bucket = max(0, Int((seconds / 5.0).rounded()) * 5)
+        let exactKey = "\(cKey)-exact-\(bucket)"
+        if let hit = memory[exactKey] { return hit }
+        guard !Task.isCancelled else { return nil }
+
+        var vfParts = [String]()
+        if cropInset > 0 && cropHeight > cropInset * 2 {
+            vfParts.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
+        }
+        vfParts.append("scale=240:-2:flags=fast_bilinear")
+
+        let args = [
+            "-nostdin", "-v", "error", "-an", "-sn", "-dn",
+            "-ss", String(bucket), "-i", film.id,
+            "-frames:v", "1", "-vf", vfParts.joined(separator: ","),
+            "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "8", "-"
+        ]
+        let result = await Self.runFFmpeg(args: args, qos: .userInitiated, captureStdout: true)
+        guard !Task.isCancelled, result.status == 0, !result.data.isEmpty else { return nil }
+
+        store(result.data, key: exactKey)
+        return result.data
     }
 }
 
@@ -473,8 +731,6 @@ final class DisplaySync {
         return CGDirectDisplayID(num.uint32Value)
     }
 
-    /// Resolves the actual viewing target: if the current screen is mirrored to an external HDMI
-    /// projector/TV, inspects and adapts to that external display instead of the MacBook panel.
     static func resolveOutput(for windowScreen: NSScreen?) -> OutputProfile {
         let fallbackScreen = windowScreen ?? NSScreen.main
         let primaryID = displayID(for: fallbackScreen) ?? CGMainDisplayID()
@@ -498,7 +754,6 @@ final class DisplaySync {
 
         let matchedScreen = NSScreen.screens.first { displayID(for: $0) == targetID } ?? fallbackScreen
         let isExternal = CGDisplayIsBuiltin(targetID) == 0
-        // Reads the true HDMI/EDID output mode negotiated with the display (even through an HDMI soundbar).
         let activeMode = CGDisplayCopyDisplayMode(targetID)
         let pixelWidth = activeMode?.pixelWidth ?? Int(CGDisplayPixelsWide(targetID))
         let pixelHeight = activeMode?.pixelHeight ?? Int(CGDisplayPixelsHigh(targetID))
@@ -807,133 +1062,6 @@ private enum TrackFormatter {
         }
         parts.append(contentsOf: qualifiers)
         return parts.joined(separator: " · ")
-    }
-}
-
-/// Fast keyframe thumbnail strip + cache for instant hover scrubbing previews (with optional letterbox crop).
-actor ThumbnailPreviewer {
-    static let shared = ThumbnailPreviewer()
-    private var memory = [String: Data]()
-    private var order = [String]()
-    private var prewarmedKeys = Set<String>()
-    private var stepSeconds = [String: Double]()
-    private let limit = 160
-
-    private func cacheKey(filmKey: String, cropInset: Int) -> String {
-        "\(filmKey)-\(cropInset)"
-    }
-
-    private func store(_ data: Data, key: String) {
-        if memory[key] == nil {
-            order.append(key)
-        }
-        memory[key] = data
-        if order.count > limit, let oldest = order.first {
-            order.removeFirst()
-            memory.removeValue(forKey: oldest)
-        }
-    }
-
-    func prewarm(for film: Film, duration: Double, cropInset: Int, cropHeight: Int) async {
-        guard film.url.isFileURL, duration > 15 else { return }
-        let cKey = cacheKey(filmKey: film.key, cropInset: cropInset)
-        guard !prewarmedKeys.contains(cKey) else { return }
-        prewarmedKeys.insert(cKey)
-
-        let count = 72.0
-        let step = max(5.0, (duration / count).rounded())
-        stepSeconds[cKey] = step
-
-        let dir = cache.appendingPathComponent("thumbs-\(cKey)", isDirectory: true)
-        let fm = FileManager.default
-        if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil),
-           existing.count >= 20 {
-            for file in existing where file.pathExtension == "jpg" {
-                if let idx = Int(file.deletingPathExtension().lastPathComponent),
-                   let data = try? Data(contentsOf: file), !data.isEmpty {
-                    let sec = Int(Double(max(0, idx - 1)) * step)
-                    store(data, key: "\(cKey)-\(sec)")
-                }
-            }
-            return
-        }
-
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        var vfParts = [String]()
-        if cropInset > 0 && cropHeight > cropInset * 2 {
-            vfParts.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
-        }
-        vfParts.append("fps=1/\(Int(step))")
-        vfParts.append("scale=320:-2:flags=fast_bilinear")
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
-        task.qualityOfService = .utility
-        task.arguments = [
-            "-nostdin", "-v", "error", "-an", "-sn", "-dn",
-            "-skip_frame", "nokey",
-            "-i", film.id,
-            "-vf", vfParts.joined(separator: ","),
-            "-q:v", "6", "-y",
-            dir.appendingPathComponent("%04d.jpg").path
-        ]
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return }
-        task.waitUntilExit()
-        guard !Task.isCancelled else { return }
-
-        if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-            for file in files where file.pathExtension == "jpg" {
-                if let idx = Int(file.deletingPathExtension().lastPathComponent),
-                   let data = try? Data(contentsOf: file), !data.isEmpty {
-                    let sec = Int(Double(max(0, idx - 1)) * step)
-                    store(data, key: "\(cKey)-\(sec)")
-                }
-            }
-        }
-    }
-
-    func thumbnail(for film: Film, at seconds: Double, cropInset: Int, cropHeight: Int) async -> Data? {
-        guard film.url.isFileURL else { return nil }
-        let cKey = cacheKey(filmKey: film.key, cropInset: cropInset)
-        if let step = stepSeconds[cKey], step > 0 {
-            let snapped = max(0, Int((seconds / step).rounded()) * Int(step))
-            if let hit = memory["\(cKey)-\(snapped)"] { return hit }
-            let prev = max(0, snapped - Int(step))
-            if let hit = memory["\(cKey)-\(prev)"] { return hit }
-        }
-
-        let bucket = max(0, Int((seconds / 5.0).rounded()) * 5)
-        let key = "\(cKey)-exact-\(bucket)"
-        if let hit = memory[key] { return hit }
-        guard !Task.isCancelled else { return nil }
-
-        var vfParts = [String]()
-        if cropInset > 0 && cropHeight > cropInset * 2 {
-            vfParts.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
-        }
-        vfParts.append("scale=320:-2:flags=fast_bilinear")
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
-        task.qualityOfService = .userInitiated
-        task.arguments = [
-            "-nostdin", "-v", "error", "-an", "-sn", "-dn",
-            "-ss", String(bucket), "-i", film.id,
-            "-frames:v", "1", "-vf", vfParts.joined(separator: ","),
-            "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "6", "-"
-        ]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        guard !Task.isCancelled, task.terminationStatus == 0, !data.isEmpty else { return nil }
-
-        store(data, key: key)
-        return data
     }
 }
 
@@ -1407,6 +1535,7 @@ final class Playback: ObservableObject {
     private let screenBlackout = ScreenBlackout()
     private let nowPlaying = NowPlayingController()
     private let pipController = PiPController()
+    private let audioRouteMonitor = CoreAudioRouteMonitor()
     private var sleepActivity: NSObjectProtocol?
     private var started = false
     private var letterboxStarted = false
@@ -1486,6 +1615,7 @@ final class Playback: ObservableObject {
     @Published var chapters = false
     @Published var subDelay = 0.0
     @Published var syncing = false
+    @Published var manualSyncing = false
     @Published var syncStatus = ""
 
     static let speedPresets: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
@@ -1656,16 +1786,17 @@ final class Playback: ObservableObject {
         }
         guard !Task.isCancelled && !finished else { return }
 
-        // Automatically adapt to the real cinema display—including when mirrored to an HDMI projector/TV.
         let winScreen = surface.window?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
-        let output = DisplaySync.resolveOutput(for: winScreen)
+        let output = AutomaticDeviceEnvironment.currentDisplay(for: winScreen)
         surface.setEDREnabled(false)
         surface.setColorSpacePQ(false, wideGamut: output.supportsP3)
 
-        // Automatically inspect macOS CoreAudio / Audio MIDI Setup to route audio cleanly on any Mac setup.
         let storedAudioMode = defaults.string(forKey: "audioMode") ?? (defaults.bool(forKey: "pcm") ? "pcm" : "auto")
         let preferredDevice = defaults.string(forKey: "preferredAudioDevice") ?? "auto"
-        let route = CoreAudioProbe.resolveRoute(mode: storedAudioMode, preferredDeviceName: preferredDevice)
+        let route = await Task.detached(priority: .userInitiated) {
+            CoreAudioProbe.resolveRoute(mode: storedAudioMode, preferredDeviceName: preferredDevice)
+        }.value
+        guard !Task.isCancelled && !finished else { return }
         resolvedAudioDevice = route.device
 
         let hdrBrightness = defaults.string(forKey: "hdrBrightness") ?? "auto"
@@ -1675,15 +1806,17 @@ final class Playback: ObservableObject {
             case "bright": return 180
             default:
                 if output.isExternal {
-                    return output.edrHeadroom >= 1.5 ? 200 : 100
+                    return output.currentEDR >= 1.5 ? 200 : 100
                 }
-                return output.edrHeadroom >= 1.5 ? 400 : 160
+                return output.currentEDR >= 1.5 ? 400 : 160
             }
         }()
 
         let motionSmoothing = defaults.bool(forKey: "motionSmoothing")
         let isAnimation = (match?.genreNames ?? []).contains { $0.caseInsensitiveCompare("Animation") == .orderedSame }
-        let isStereoLocalSpeaker = (route.device?.midiChannels ?? 2) <= 2 && !(route.device?.isDigitalVideoAudio ?? false)
+        let isBuiltInStereoSpeaker = (route.device?.midiChannels ?? 2) <= 2 &&
+            (route.device?.transport == "Built-In") &&
+            !(route.device?.isHeadphonesOrAirPods ?? false)
         let subSize = defaults.object(forKey: "size") as? Int ?? 28
         let subHeight = defaults.object(forKey: "subHeight") as? Int ?? 24
         let alang = preferredLanguages(forKey: "audioLanguage").joined(separator: ",")
@@ -1696,7 +1829,6 @@ final class Playback: ObservableObject {
             "hwdec-codecs": "all", "hwdec-extra-frames": "8", "vd-lavc-threads": "0",
             "osc": "no", "config": "no",
             "keepaspect": "yes", "keepaspect-window": "no",
-            // Content-aware cinema vs. animation scaling, anti-ringing, 16-bit internal precision & auto deinterlacing
             "deinterlace": "auto",
             "scale": isAnimation ? "ewa_lanczos" : "ewa_lanczossharp",
             "cscale": isAnimation ? "mitchell" : "ewa_lanczossharp",
@@ -1711,7 +1843,6 @@ final class Playback: ObservableObject {
             "hr-seek": "yes",
             "interpolation": motionSmoothing ? "yes" : "no",
             "tscale": "oversample",
-            // Display-aware color management, studio white point & dynamic HDR10 tone mapping tuned for dark-room contrast
             "icc-profile-auto": output.isExternal ? "no" : "yes",
             "icc-force-contrast": "no",
             "target-prim": output.isExternal
@@ -1720,28 +1851,27 @@ final class Playback: ObservableObject {
             "target-trc": output.isExternal ? "bt.1886" : "srgb",
             "target-peak": String(targetPeak),
             "tone-mapping": "bt.2390",
-            "tone-mapping-max-boost": output.edrHeadroom >= 1.5 ? "1.0" : "1.35",
+            "tone-mapping-max-boost": output.currentEDR >= 1.5 ? "1.0" : "1.35",
             "hdr-compute-peak": "yes",
             "hdr-peak-percentile": "99.995",
             "hdr-peak-decay-rate": "100",
             "hdr-scene-threshold-low": "1",
             "hdr-scene-threshold-high": "3",
             "gamut-mapping-mode": "perceptual",
-            // Heavy-bitrate 4K UHD remux buffering (20-80 GB files), zero hidden Dolby DRC, ITU stereo downmix & CoreAudio integration
             "cache": "yes", "demuxer-max-bytes": "400MiB", "demuxer-max-back-bytes": "100MiB",
             "demuxer-readahead-secs": "30",
             "audio-channels": "auto-safe", "audio-normalize-downmix": "no",
-            "ad-lavc-downmix": "no", "ad-lavc-o": "drc_scale=0", "volume-max": "100",
+            "ad-lavc-downmix": "no", "ad-lavc-o": "drc_scale=0", "volume-max": "100", "volume": "100",
             "audio-pitch-correction": "yes",
-            "audio-swresample-o": isStereoLocalSpeaker
-                ? "resampler=soxr:precision=28:lfe_mix_level=0:center_mix_level=0.85"
-                : "resampler=soxr:precision=28:lfe_mix_level=0",
-            "audio-stream-silence": "yes",
+            // Built-in MacBook speakers get gentle dialogue center clarity; AirPods & surround outputs stay untouched.
+            "audio-swresample-o": isBuiltInStereoSpeaker
+                ? "lfe_mix_level=0,center_mix_level=0.85"
+                : "lfe_mix_level=0",
+            "audio-stream-silence": route.bitstream ? "yes" : "no",
             "audio-exclusive": route.bitstream ? "yes" : "no",
             "coreaudio-change-physical-format": route.matchMIDIFormat ? "yes" : "no",
             "video-sync": (!route.bitstream || motionSmoothing) ? "display-resample" : "audio",
             "video-sync-max-video-change": "5",
-            // Subtitle defaults
             "sub-auto": "fuzzy", "sub-codepage": "auto", "sub-fix-timing": "yes",
             "demuxer-mkv-subtitle-preroll": "yes", "sub-ass-override": "scale",
             "sub-font": "Helvetica Neue", "sub-bold": "no",
@@ -1761,8 +1891,13 @@ final class Playback: ObservableObject {
         if hideSubs { options["sid"] = "no" }
         guard !finished else { return }
         let targetName = (preferredDevice != "auto" || route.bitstream) ? route.device?.name : nil
-        guard surface.start(film.id, options: options, audioDevice: targetName, enableBitstream: route.bitstream) else {
-            close(error: true)
+        let startedOK = await withCheckedContinuation { cont in
+            surface.start(film.id, options: options, audioDevice: targetName, enableBitstream: route.bitstream) { ok in
+                cont.resume(returning: ok)
+            }
+        }
+        guard startedOK, !Task.isCancelled, !finished else {
+            if !finished { close(error: true) }
             return
         }
 
@@ -1776,9 +1911,67 @@ final class Playback: ObservableObject {
             onSeek: { [weak self] target in self?.seek(to: target) }
         )
 
+        audioRouteMonitor.start { [weak self] in
+            self?.handleAudioRouteChanged()
+        }
+
         while !Task.isCancelled && !finished {
             tick()
             try? await Task.sleep(for: .milliseconds(120))
+        }
+    }
+
+    /// Re-adapts audio routing live if you switch between HDMI 5.1.2 soundbar, AirPods, or Mac speakers mid-movie.
+    private func handleAudioRouteChanged() {
+        guard started, !finished else { return }
+        let storedAudioMode = defaults.string(forKey: "audioMode") ?? (defaults.bool(forKey: "pcm") ? "pcm" : "auto")
+        let preferredDevice = defaults.string(forKey: "preferredAudioDevice") ?? "auto"
+        Task { [weak self] in
+            let route = await Task.detached(priority: .userInitiated) {
+                CoreAudioProbe.resolveRoute(mode: storedAudioMode, preferredDeviceName: preferredDevice)
+            }.value
+            guard let self, !self.finished, let dev = route.device else { return }
+            guard dev.uid != self.resolvedAudioDevice?.uid || route.bitstream != self.bitstream else { return }
+            self.resolvedAudioDevice = dev
+
+            let count = Int(self.surface.read("audio-device-list/count")) ?? 0
+            var matchedMpvDevice: String?
+            for i in 0..<count {
+                let prefix = "audio-device-list/\(i)/"
+                let name = self.surface.read(prefix + "name")
+                let desc = self.surface.read(prefix + "description")
+                if name.hasPrefix("coreaudio/"), (desc == dev.name || name.contains(dev.name)) {
+                    matchedMpvDevice = route.bitstream
+                        ? name.replacingOccurrences(of: "coreaudio/", with: "coreaudio_exclusive/")
+                        : name
+                    break
+                }
+            }
+
+            let isBuiltInStereo = dev.midiChannels <= 2 && dev.transport == "Built-In" && !dev.isHeadphonesOrAirPods
+            let motionSmoothing = defaults.bool(forKey: "motionSmoothing")
+            self.surface.send(["set", "audio-exclusive", route.bitstream ? "yes" : "no"])
+            self.surface.send(["set", "audio-spdif", route.bitstream ? "ac3,dts,eac3,truehd,dts-hd" : ""])
+            self.surface.send(["set", "audio-stream-silence", route.bitstream ? "yes" : "no"])
+            self.surface.send(["set", "coreaudio-change-physical-format", route.matchMIDIFormat ? "yes" : "no"])
+            self.surface.send(["set", "audio-swresample-o", isBuiltInStereo ? "lfe_mix_level=0,center_mix_level=0.85" : "lfe_mix_level=0"])
+            self.surface.send(["set", "video-sync", (!route.bitstream || motionSmoothing) ? "display-resample" : "audio"])
+            if let matchedMpvDevice {
+                self.surface.send(["set", "audio-device", matchedMpvDevice])
+            } else {
+                self.surface.send(["set", "audio-device", "auto"])
+            }
+            if route.bitstream {
+                self.surface.send(["set", "af", ""])
+            }
+            if route.bitstream {
+                self.showSyncStatus("Audio → \(dev.name) (Bitstream)")
+            } else if dev.isHeadphonesOrAirPods {
+                self.showSyncStatus("Audio → \(dev.name) (Spatial Ready)")
+            } else {
+                self.showSyncStatus("Audio → \(dev.name)")
+            }
+            if self.showSpecs { self.refreshSpecs() }
         }
     }
 
@@ -1839,8 +2032,12 @@ final class Playback: ObservableObject {
                 paused: paused,
                 onTogglePlayPause: { [weak self] in self?.surface.send(["cycle", "pause"]) },
                 onStateChange: { [weak self] isActive in
-                    self?.inPiP = isActive
-                    self?.syncNativeSubVisibility()
+                    guard let self else { return }
+                    self.inPiP = isActive
+                    let b = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
+                    let s = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
+                    self.surface.setAmbientEnabled(!isActive && !self.fillFrame && self.ambientEnabled, brightness: b, spread: s)
+                    self.syncNativeSubVisibility()
                 }
             )
         }
@@ -2027,6 +2224,7 @@ final class Playback: ObservableObject {
         subsVisible = true
         surface.send(["sub-add", url.path, "select"])
         syncedTrack = nil
+        clearAllTrackSyncCache()
         resetSubDelay()
         showSyncStatus("Loaded " + url.lastPathComponent)
     }
@@ -2077,6 +2275,7 @@ final class Playback: ObservableObject {
             subsVisible = true
             surface.send(["sub-add", file.path, "select"])
             syncedTrack = nil
+            clearAllTrackSyncCache()
             resetSubDelay()
             showSyncStatus("Loaded \(sub.displayLang) subtitles")
         }
@@ -2125,6 +2324,7 @@ final class Playback: ObservableObject {
             subsVisible = true
             surface.send(["sub-add", file.path, "select"])
             syncedTrack = nil
+            clearAllTrackSyncCache()
             resetSubDelay()
             showSyncStatus("Auto-loaded \(best.displayLang) subtitles")
         }
@@ -2171,7 +2371,7 @@ final class Playback: ObservableObject {
         let h = Int(surface.read("video-params/h")) ?? 0
         let res = w >= 3800 ? "4K" : (w >= 1900 ? "1080p" : (h > 0 ? "\(h)p" : ""))
         let winScreen = surface.window?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
-        let output = DisplaySync.resolveOutput(for: winScreen)
+        let output = AutomaticDeviceEnvironment.currentDisplay(for: winScreen)
         let outRes: String = {
             if output.pixelWidth >= 3800 || output.pixelHeight >= 2100 { return "4K" }
             if output.pixelWidth == 1920 || output.pixelHeight == 1080 { return "1080p" }
@@ -2238,15 +2438,13 @@ final class Playback: ObservableObject {
         let isHLGStream = (gamma == "hlg")
         let hdrActive = matrix == "dolbyvision" || gamma == "pq" || isHLGStream || primaries.contains("2020")
         let winScreen = surface.window?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
-        let output = DisplaySync.resolveOutput(for: winScreen)
-        // Check potentialEDRHeadroom to engage EDR (macOS starts current headroom near 1.0 until EDR activates),
-        // then scale target-peak to live headroom as macOS ramps brightness up.
-        let canEDR = hdrActive && output.potentialEDRHeadroom >= 1.4
+        let output = AutomaticDeviceEnvironment.currentDisplay(for: winScreen)
+        let canEDR = hdrActive && output.potentialEDR >= 1.4
         let useHLGEDR = canEDR && isHLGStream
         let usePQEDR = canEDR && !isHLGStream
         let effectiveHeadroom = canEDR
-            ? (output.edrHeadroom >= 1.3 ? output.edrHeadroom : min(output.potentialEDRHeadroom, 5.0))
-            : output.edrHeadroom
+            ? (output.currentEDR >= 1.3 ? output.currentEDR : min(output.potentialEDR, 5.0))
+            : output.currentEDR
 
         let minLuma = Double(surface.read("video-params/min-luma")) ?? 0.005
         let sigPeak = Double(surface.read("video-params/sig-peak")) ?? 0
@@ -2264,7 +2462,6 @@ final class Playback: ObservableObject {
             surface.setEDREnabled(canEDR)
 
             if useHLGEDR {
-                // ITU-R BT.2408 203-nit reference white scaled by real live display EDR headroom.
                 let edrPeak = min(1600, max(300, Int((effectiveHeadroom * 203.0).rounded())))
                 surface.send(["set", "icc-profile-auto", "no"])
                 surface.send(["set", "target-prim", "bt.2020"])
@@ -2311,8 +2508,6 @@ final class Playback: ObservableObject {
         }
     }
 
-    /// Protects against rare black-screen hardware decode stalls by falling back to multi-threaded
-    /// software decode if no frames render within 4 seconds.
     private func checkBlackScreenWatchdog() {
         guard !ready, !hwdecFallbackTried, let loadedAt,
               Date().timeIntervalSince(loadedAt) >= 4.0 else { return }
@@ -2371,7 +2566,6 @@ final class Playback: ObservableObject {
 
     private func syncNativeSubVisibility() {
         let hasActiveSub = subsVisible && captions != "no" && !captions.isEmpty
-        // Render subtitles inside mpv when using Blu-ray PGS image subs OR while inside Picture-in-Picture.
         let showInMpv = hasActiveSub && (currentTrackIsImageSub || inPiP)
         surface.send(["set", "sub-visibility", showInMpv ? "yes" : "no"])
     }
@@ -2589,7 +2783,6 @@ final class Playback: ObservableObject {
             return
         }
 
-        // Remember chosen audio language across episodes of the same TV show.
         if let showKey = showMemoryKey,
            let savedShowLang = defaults.string(forKey: "showAudioLang." + showKey),
            !savedShowLang.isEmpty,
@@ -2655,8 +2848,6 @@ final class Playback: ObservableObject {
                 captions = matched.id
             }
         } else if subtitle == nil && !subsVisible {
-            // Even when subtitles start hidden, auto-enable a Forced subtitle track in the preferred language
-            // so foreign-language dialogue renders automatically.
             let prefs = preferredLanguages(forKey: "language")
             if let forced = tracks.first(where: { track in
                 guard track.kind == "sub" && track.isForced else { return false }
@@ -2669,10 +2860,13 @@ final class Playback: ObservableObject {
                 captions = forced.id
             }
         }
-        let savedSubDelay = defaults.double(forKey: "subdelay." + film.key)
+        let savedSubDelay = defaults.object(forKey: subDelayKey(for: captions)) as? Double
+            ?? defaults.double(forKey: "subdelay." + film.key)
         if abs(savedSubDelay) >= 0.01 {
             subDelay = savedSubDelay
             surface.send(["set", "sub-delay", String(format: "%.2f", savedSubDelay)])
+            syncedTrack = captions
+        } else if isTrackSyncCached(captions) {
             syncedTrack = captions
         }
     }
@@ -2696,7 +2890,6 @@ final class Playback: ObservableObject {
     }
 
     private func applyCropFilter(width: Int, height: Int, inset: Int) {
-        // GPU-native video-crop keeps hardware decoding zero-copy and preserves HDR/DV metadata intact.
         surface.send(["set", "video-crop", "\(width)x\(height - 2 * inset)+0+\(inset)"])
         cropHeight = height
         cropInset = inset
@@ -2807,8 +3000,15 @@ final class Playback: ObservableObject {
             }
             subsVisible = (id != "no" && !id.isEmpty)
             if !subsVisible { subtitleText = "" }
-            syncedTrack = nil
-            resetSubDelay()
+            if subsVisible, let cachedDelay = defaults.object(forKey: subDelayKey(for: id)) as? Double {
+                subDelay = cachedDelay
+                surface.send(["set", "sub-delay", String(format: "%.2f", cachedDelay)])
+                syncedTrack = isTrackSyncCached(id) ? id : nil
+            } else {
+                subDelay = 0
+                surface.send(["set", "sub-delay", "0"])
+                syncedTrack = isTrackSyncCached(id) ? id : nil
+            }
             syncNativeSubVisibility()
         }
     }
@@ -2831,13 +3031,44 @@ final class Playback: ObservableObject {
     func adjustSubDelay(by delta: Double) {
         subDelay = ((subDelay + delta) * 100).rounded() / 100
         defaults.set(subDelay, forKey: "subdelay." + film.key)
+        if !captions.isEmpty && captions != "no" {
+            defaults.set(subDelay, forKey: subDelayKey(for: captions))
+            markTrackSyncCached(captions)
+        }
         surface.send(["set", "sub-delay", String(format: "%.2f", subDelay)])
     }
 
     func resetSubDelay() {
         subDelay = 0
         defaults.removeObject(forKey: "subdelay." + film.key)
+        if !captions.isEmpty && captions != "no" {
+            defaults.removeObject(forKey: subDelayKey(for: captions))
+        }
         surface.send(["set", "sub-delay", "0"])
+    }
+
+    private var syncedCacheKey: String { "subsynced." + film.key }
+
+    private func subDelayKey(for trackID: String) -> String {
+        "subdelay.\(film.key).\(trackID)"
+    }
+
+    private func isTrackSyncCached(_ trackID: String) -> Bool {
+        guard !trackID.isEmpty && trackID != "no" else { return false }
+        return defaults.stringArray(forKey: syncedCacheKey)?.contains(trackID) == true
+    }
+
+    private func markTrackSyncCached(_ trackID: String) {
+        guard !trackID.isEmpty && trackID != "no" else { return }
+        var existing = defaults.stringArray(forKey: syncedCacheKey) ?? []
+        if !existing.contains(trackID) {
+            existing.append(trackID)
+            defaults.set(existing, forKey: syncedCacheKey)
+        }
+    }
+
+    private func clearAllTrackSyncCache() {
+        defaults.removeObject(forKey: syncedCacheKey)
     }
 
     private func showSyncStatus(_ text: String) {
@@ -2850,8 +3081,9 @@ final class Playback: ObservableObject {
     }
 
     private func maybeAutoSync() {
-        guard started, film.url.isFileURL, !defaults.bool(forKey: "disableAutoSyncSubs"),
-              subsVisible, !captions.isEmpty, captions != "no", captions != syncedTrack else { return }
+        guard started, duration > 45, film.url.isFileURL, !defaults.bool(forKey: "disableAutoSyncSubs"),
+              subsVisible, !captions.isEmpty, captions != "no",
+              captions != syncedTrack, !isTrackSyncCached(captions) else { return }
         syncSubtitles(automatic: true)
     }
 
@@ -2876,6 +3108,7 @@ final class Playback: ObservableObject {
             }
         }
         guard !isImageSub, subPath != nil || subFFIndex != nil else {
+            markTrackSyncCached(captions)
             if !automatic { showSyncStatus("Auto-sync supports text subtitles (SRT/ASS/VTT).") }
             return
         }
@@ -2884,6 +3117,7 @@ final class Playback: ObservableObject {
         syncedTrack = trackID
         syncTask?.cancel()
         syncing = true
+        manualSyncing = !automatic
         if !automatic { syncStatus = "Syncing subtitles to dialogue…" }
         let mediaPath = film.id
         let total = duration
@@ -2895,22 +3129,24 @@ final class Playback: ObservableObject {
             )
             guard let self, !Task.isCancelled, !finished, captions == trackID else { return }
             syncing = false
+            manualSyncing = false
+            markTrackSyncCached(trackID)
             if let delay {
                 if abs(delay) >= 0.25 {
                     let rounded = (delay * 10).rounded() / 10
                     subDelay = rounded
                     defaults.set(rounded, forKey: "subdelay." + film.key)
+                    defaults.set(rounded, forKey: subDelayKey(for: trackID))
                     surface.send(["set", "sub-delay", String(format: "%.1f", rounded)])
                     showSyncStatus(String(format: "Subtitles synced (%+.1f s)", rounded))
-                } else if !automatic {
-                    showSyncStatus("Subtitles are already in sync")
                 } else {
-                    syncStatus = ""
+                    defaults.set(0.0, forKey: subDelayKey(for: trackID))
+                    if !automatic {
+                        showSyncStatus("Subtitles are already in sync")
+                    }
                 }
             } else if !automatic {
                 showSyncStatus("Could not lock onto dialogue")
-            } else {
-                syncStatus = ""
             }
         }
     }
@@ -2942,6 +3178,7 @@ final class Playback: ObservableObject {
         syncTask?.cancel()
         statusTask?.cancel()
         updateSleepAssertion(active: false)
+        audioRouteMonitor.stop()
         nowPlaying.detach()
         screenBlackout.clear()
         displaySync.restore()
@@ -2992,9 +3229,9 @@ private struct LiquidScrubber: View {
             let pill = Capsule()
             let active = hovering || drag != nil
             let trackH: CGFloat = active ? 8 : 6
-            let thumbSize: CGFloat = active ? 15 : 13
-            let usable = max(1, w - thumbSize)
-            let thumbX = thumbSize / 2 + usable * fraction
+            let thumbWidth: CGFloat = 28
+            let usable = max(1, w - thumbWidth)
+            let thumbX = thumbWidth / 2 + usable * fraction
             let fillW = max(trackH, thumbX)
 
             ZStack(alignment: .leading) {
@@ -3019,11 +3256,7 @@ private struct LiquidScrubber: View {
                 .clipShape(pill)
                 .overlay(pill.strokeBorder(.white.opacity(active ? 0.30 : 0.14), lineWidth: 0.75))
 
-                Circle()
-                    .fill(Color.white.opacity(0.98))
-                    .frame(width: thumbSize, height: thumbSize)
-                    .overlay(Circle().strokeBorder(.black.opacity(0.16), lineWidth: 0.5))
-                    .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
+                AppleSliderThumb(dragging: drag != nil, hovering: hovering, compact: true)
                     .position(x: thumbX, y: geo.size.height / 2)
             }
             .frame(maxHeight: .infinity, alignment: .center)
@@ -3032,7 +3265,7 @@ private struct LiquidScrubber: View {
                 switch phase {
                 case .active(let loc):
                     hovering = true
-                    let frac = CGFloat(min(1, max(0, (loc.x - thumbSize / 2) / usable)))
+                    let frac = CGFloat(min(1, max(0, (loc.x - thumbWidth / 2) / usable)))
                     hoverPreview = (Double(frac) * duration, frac)
                 case .ended:
                     hovering = false
@@ -3042,13 +3275,13 @@ private struct LiquidScrubber: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { gesture in
-                        let frac = CGFloat(min(1, max(0, (gesture.location.x - thumbSize / 2) / usable)))
+                        let frac = CGFloat(min(1, max(0, (gesture.location.x - thumbWidth / 2) / usable)))
                         let target = Double(frac) * duration
                         drag = target
                         hoverPreview = (target, frac)
                     }
                     .onEnded { gesture in
-                        let frac = CGFloat(min(1, max(0, (gesture.location.x - thumbSize / 2) / usable)))
+                        let frac = CGFloat(min(1, max(0, (gesture.location.x - thumbWidth / 2) / usable)))
                         let target = Double(frac) * duration
                         drag = nil
                         if !hovering { hoverPreview = nil }
@@ -3065,6 +3298,7 @@ private struct LiquidScrubber: View {
 private struct ScrubPreviewCard: View {
     let film: Film
     let time: Double
+    let duration: Double
     let cropInset: Int
     let cropHeight: Int
     let chapter: String?
@@ -3119,7 +3353,7 @@ private struct ScrubPreviewCard: View {
         .task(id: "\(bucket)-\(cropInset)") {
             guard isLocal else { return }
             if let data = await ThumbnailPreviewer.shared.thumbnail(
-                for: film, at: Double(bucket), cropInset: cropInset, cropHeight: cropHeight
+                for: film, at: Double(bucket), duration: duration, cropInset: cropInset, cropHeight: cropHeight
             ), !Task.isCancelled {
                 image = NSImage(data: data)
             }
@@ -3227,7 +3461,7 @@ struct Screening: View {
             guard !Task.isCancelled else { return }
             if !player.paused && drag == nil && !controlsHovered && !popoverHovered {
                 dismissPopovers()
-                withAnimation(.easeOut(duration: 0.18)) { hudVisible = false }
+                withAnimation(.smooth(duration: 0.28)) { hudVisible = false }
                 setCursorHidden(true)
             }
         }
@@ -3236,7 +3470,7 @@ struct Screening: View {
     private func showHUD() {
         setCursorHidden(false)
         if !hudVisible {
-            withAnimation(.easeOut(duration: 0.14)) { hudVisible = true }
+            withAnimation(.smooth(duration: 0.24)) { hudVisible = true }
         }
         scheduleAutoHide()
     }
@@ -3244,7 +3478,7 @@ struct Screening: View {
     private func hideHUD() {
         hideTask?.cancel()
         dismissPopovers()
-        withAnimation(.easeOut(duration: 0.14)) { hudVisible = false }
+        withAnimation(.smooth(duration: 0.24)) { hudVisible = false }
         if !player.paused { setCursorHidden(true) }
     }
 
@@ -3761,6 +3995,7 @@ struct Screening: View {
                     ScrubPreviewCard(
                         film: player.film,
                         time: preview.time,
+                        duration: player.duration,
                         cropInset: player.cropInset,
                         cropHeight: player.cropHeight,
                         chapter: chapterName(at: preview.time)
@@ -3802,6 +4037,17 @@ struct Screening: View {
         }
     }
 
+    private func computeSubtitleBottom(containerHeight: CGFloat, visibleHeight: CGFloat) -> (bottom: CGFloat, lifted: Bool) {
+        let bottomInset = max(0, (containerHeight - visibleHeight) / 2.0)
+        let baseBottom = max(12, bottomInset + CGFloat(subHeight))
+        let isHUDShown = hudVisible || player.paused || drag != nil
+        if isHUDShown {
+            let lifted = 126 + CGFloat(subHeight)
+            return (max(baseBottom, lifted), true)
+        }
+        return (baseBottom, false)
+    }
+
     var body: some View {
         GeometryReader { geo in
             let containerAspect = geo.size.height > 0 ? geo.size.width / geo.size.height : 16.0 / 9.0
@@ -3809,7 +4055,9 @@ struct Screening: View {
                 ? geo.size.width / max(0.2, player.videoAspect)
                 : geo.size.height
             let bottomInset = max(0, (geo.size.height - visibleHeight) / 2.0)
-            let subtitleBottom = max(12, bottomInset + CGFloat(subHeight))
+            let subLayout = computeSubtitleBottom(containerHeight: geo.size.height, visibleHeight: visibleHeight)
+            let subtitleBottom = subLayout.bottom
+            let isHUDShown = subLayout.lifted
             let subColor = (player.activePQEDR || player.activeHLGEDR)
                 ? Color(white: 0.72)
                 : (player.isHDR ? Color(white: 0.85) : Color(white: 0.97))
@@ -3821,6 +4069,34 @@ struct Screening: View {
                     .ignoresSafeArea()
                     .opacity(player.ready && !player.inPiP ? 1 : 0)
                     .animation(.easeOut(duration: 0.22), value: player.ready)
+
+                if !player.inPiP {
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            player.surface.window?.toggleFullScreen(nil)
+                        }
+                        .onTapGesture(count: 1) {
+                            if hudVisible || anyPopoverOpen {
+                                hideHUD()
+                            } else {
+                                showHUD()
+                            }
+                        }
+                        .gesture(
+                            MagnifyGesture()
+                                .onChanged { value in
+                                    guard !pinchHandled else { return }
+                                    if value.magnification > 1.18 {
+                                        pinchHandled = true
+                                        player.setFillFrame(true)
+                                    } else if value.magnification < 0.85 {
+                                        pinchHandled = true
+                                        player.setFillFrame(false)
+                                    }
+                                }
+                                .onEnded { _ in pinchHandled = false }
+                        )
+                }
 
                 if player.inPiP {
                     VStack(spacing: 14) {
@@ -3834,6 +4110,7 @@ struct Screening: View {
                             .buttonStyle(.glass)
                             .controlSize(.large)
                     }
+                    .zIndex(5)
                 } else if !player.ready {
                     VStack(spacing: 16) {
                         DefuseLoader(size: 62)
@@ -3845,32 +4122,6 @@ struct Screening: View {
                     }
                     .transition(.opacity)
                 }
-
-                Color.clear.contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        player.surface.window?.toggleFullScreen(nil)
-                    }
-                    .onTapGesture(count: 1) {
-                        if hudVisible || anyPopoverOpen {
-                            hideHUD()
-                        } else {
-                            showHUD()
-                        }
-                    }
-                    .gesture(
-                        MagnifyGesture()
-                            .onChanged { value in
-                                guard !pinchHandled else { return }
-                                if value.magnification > 1.18 {
-                                    pinchHandled = true
-                                    player.setFillFrame(true)
-                                } else if value.magnification < 0.85 {
-                                    pinchHandled = true
-                                    player.setFillFrame(false)
-                                }
-                            }
-                            .onEnded { _ in pinchHandled = false }
-                    )
 
                 if !player.inPiP && !player.secondarySubtitleText.isEmpty {
                     VStack {
@@ -3904,6 +4155,7 @@ struct Screening: View {
                             .shadow(color: .black.opacity(0.75), radius: 6, x: 0, y: 2)
                             .padding(.horizontal, 48)
                             .padding(.bottom, subtitleBottom)
+                            .animation(.smooth(duration: 0.24), value: isHUDShown)
                     }
                     .allowsHitTesting(false)
                 }
@@ -4000,10 +4252,10 @@ struct Screening: View {
                     }
                     .allowsHitTesting(false)
                     .transition(.opacity)
-                } else if !player.syncStatus.isEmpty || player.syncing {
+                } else if !player.syncStatus.isEmpty || player.manualSyncing {
                     VStack {
                         HStack(spacing: 8) {
-                            if player.syncing { DefuseLoader(size: 18) }
+                            if player.manualSyncing { DefuseLoader(size: 18) }
                             Text(player.syncStatus.isEmpty ? "Syncing subtitles…" : player.syncStatus)
                                 .font(.callout.weight(.medium))
                         }
@@ -4015,69 +4267,70 @@ struct Screening: View {
                     .allowsHitTesting(false)
                 }
 
-                if hudVisible || player.paused || drag != nil {
-                    VStack {
-                        HStack(spacing: 10) {
-                            Button { player.close() } label: { Label("Close", systemImage: "xmark") }
-                                .buttonStyle(.glass).controlSize(.large).tint(nil)
+                GlassEffectContainer(spacing: 12) {
+                    if isHUDShown {
+                        VStack {
+                            HStack(spacing: 10) {
+                                Button { player.close() } label: { Label("Close", systemImage: "xmark") }
+                                    .buttonStyle(.glass).controlSize(.large).tint(nil)
+                                    .onHover { hovering in
+                                        controlsHovered = hovering
+                                        if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
+                                    }
+                                Spacer()
+                                Button { player.toggleAlwaysOnTop() } label: {
+                                    Image(systemName: player.pinnedOnTop ? "pin.fill" : "pin")
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
+                                .help("Float Window on Top (T)")
                                 .onHover { hovering in
                                     controlsHovered = hovering
                                     if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
                                 }
-                            Spacer()
-                            Button { player.toggleAlwaysOnTop() } label: {
-                                Image(systemName: player.pinnedOnTop ? "pin.fill" : "pin")
-                                    .frame(width: 24, height: 24)
-                            }
-                            .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
-                            .help("Float Window on Top (T)")
-                            .onHover { hovering in
-                                controlsHovered = hovering
-                                if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-                            }
-                            Button { player.toggleSpecs() } label: {
-                                Image(systemName: player.showSpecs ? "info.circle.fill" : "info.circle")
-                                    .frame(width: 24, height: 24)
-                            }
-                            .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
-                            .help("Stream Info (I)")
-                            .onHover { hovering in
-                                controlsHovered = hovering
-                                if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-                            }
-                            Button { player.identifySong() } label: {
-                                Group {
-                                    if player.shazamBusy {
-                                        DefuseLoader(size: 18)
-                                    } else {
-                                        Image(systemName: "shazam.logo")
-                                    }
+                                Button { player.toggleSpecs() } label: {
+                                    Image(systemName: player.showSpecs ? "info.circle.fill" : "info.circle")
+                                        .frame(width: 24, height: 24)
                                 }
-                                .frame(width: 24, height: 24)
-                            }
-                            .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
-                            .disabled(player.shazamBusy)
-                            .help("Identify Song with Shazam (M)")
-                            .onHover { hovering in
-                                controlsHovered = hovering
-                                if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-                            }
-                            Button { player.takeScreenshot() } label: {
-                                Image(systemName: "camera")
+                                .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
+                                .help("Stream Info (I)")
+                                .onHover { hovering in
+                                    controlsHovered = hovering
+                                    if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
+                                }
+                                Button { player.identifySong() } label: {
+                                    Group {
+                                        if player.shazamBusy {
+                                            DefuseLoader(size: 18)
+                                        } else {
+                                            Image(systemName: "shazam.logo")
+                                        }
+                                    }
                                     .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
+                                .disabled(player.shazamBusy)
+                                .help("Identify Song with Shazam (M)")
+                                .onHover { hovering in
+                                    controlsHovered = hovering
+                                    if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
+                                }
+                                Button { player.takeScreenshot() } label: {
+                                    Image(systemName: "camera")
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
+                                .help("Save Screenshot (C)")
+                                .onHover { hovering in
+                                    controlsHovered = hovering
+                                    if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
+                                }
                             }
-                            .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
-                            .help("Save Screenshot (C)")
-                            .onHover { hovering in
-                                controlsHovered = hovering
-                                if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-                            }
+                            Spacer()
+                            controls
                         }
-                        Spacer()
-                        controls
+                        .padding(24).padding(.top, 20)
                     }
-                    .padding(24).padding(.top, 20)
-                    .transition(.opacity)
                 }
             }
         }

@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 let amber = Color.orange
-let ink = Color(red:0.045,green:0.054,blue:0.075)
+let ink = Color(red: 0.045, green: 0.054, blue: 0.075)
 
 /// Self-contained glass search field for the library toolbar.
 private struct DefuseSearchField: View {
@@ -31,8 +31,7 @@ private struct DefuseSearchField: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(Color.white.opacity(0.08), in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(isFocused ? 0.35 : 0.14), lineWidth: 0.75))
+        .glassEffect(.regular, in: Capsule())
     }
 }
 
@@ -68,7 +67,51 @@ struct LiquidFill: View {
     }
 }
 
-/// Smooth liquid-amber glass slider with a native circular thumb and optional hidden snap stops.
+/// Native-sized macOS 26/27 Liquid Glass capsule thumb that stays crisp white at rest
+/// and morphs into a refracting clear glass droplet while dragging.
+struct AppleSliderThumb: View {
+    var dragging: Bool
+    var hovering: Bool = false
+    var compact: Bool = false
+    var disabled: Bool = false
+
+    var body: some View {
+        let pill = Capsule()
+        let baseW: CGFloat = compact ? 28 : 34
+        let baseH: CGFloat = compact ? 16 : 20
+        let width: CGFloat = dragging ? baseW + 4 : baseW
+        let height: CGFloat = dragging ? baseH + 2 : baseH
+
+        Group {
+            if dragging && !disabled {
+                pill
+                    .fill(Color.white.opacity(0.14))
+                    .glassEffect(.clear, in: pill)
+                    .overlay(
+                        pill.strokeBorder(
+                            LinearGradient(
+                                colors: [.white.opacity(0.85), .white.opacity(0.28)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.9
+                        )
+                    )
+                    .shadow(color: .black.opacity(0.32), radius: 5, y: 2)
+            } else {
+                pill
+                    .fill(Color.white.opacity(disabled ? 0.45 : 0.98))
+                    .overlay(pill.strokeBorder(.black.opacity(0.16), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(hovering ? 0.50 : 0.38), radius: hovering ? 4 : 3, y: 1.2)
+            }
+        }
+        .frame(width: width, height: height)
+        .animation(.smooth(duration: 0.16), value: dragging)
+    }
+}
+
+/// Molten-amber liquid slider paired with Apple's native-sized Liquid Glass capsule thumb
+/// and optional hidden snap stops (no dotted tick marks).
 struct LiquidSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
@@ -81,6 +124,9 @@ struct LiquidSlider: View {
     @State private var hovering = false
     @State private var dragging = false
 
+    private var compact: Bool { trackHeight <= 5 }
+    private var thumbWidth: CGFloat { compact ? 28 : 34 }
+
     private var fraction: CGFloat {
         let span = max(0.0001, range.upperBound - range.lowerBound)
         return CGFloat(min(1, max(0, (value - range.lowerBound) / span)))
@@ -88,9 +134,8 @@ struct LiquidSlider: View {
 
     private func update(at x: CGFloat, width: CGFloat) {
         guard !disabled, width > 0 else { return }
-        let thumbSize: CGFloat = 14
-        let usable = max(1, width - thumbSize)
-        let ratio = min(1, max(0, Double((x - thumbSize / 2) / usable)))
+        let usable = max(1, width - thumbWidth)
+        let ratio = min(1, max(0, Double((x - thumbWidth / 2) / usable)))
         var next = range.lowerBound + ratio * (range.upperBound - range.lowerBound)
         if !stops.isEmpty {
             let snapRadius = (range.upperBound - range.lowerBound) * 0.03
@@ -113,33 +158,28 @@ struct LiquidSlider: View {
         GeometryReader { geo in
             let pill = Capsule()
             let active = (hovering || dragging) && !disabled
-            let thumbSize: CGFloat = active ? 15 : 13
-            let usable = max(1, geo.size.width - thumbSize)
-            let thumbX = thumbSize / 2 + usable * fraction
+            let usable = max(1, geo.size.width - thumbWidth)
+            let thumbX = thumbWidth / 2 + usable * fraction
             let fillW = max(trackHeight, thumbX)
 
             ZStack(alignment: .leading) {
                 ZStack(alignment: .leading) {
                     pill
-                        .fill(Color.white.opacity(disabled ? 0.08 : (hovering ? 0.20 : 0.15)))
+                        .fill(Color.white.opacity(disabled ? 0.08 : (hovering ? 0.22 : 0.16)))
                     if fillW > 0 {
                         LiquidFill()
                             .frame(width: fillW)
                             .opacity(disabled ? 0.35 : 1)
-                            .shadow(color: amber.opacity(disabled ? 0 : 0.45), radius: 5, x: 1)
+                            .shadow(color: amber.opacity(disabled ? 0 : 0.50), radius: 5, x: 1)
                     }
                 }
-                .frame(height: trackHeight)
+                .frame(height: active ? trackHeight + 1.5 : trackHeight)
                 .clipShape(pill)
                 .overlay(
                     pill.strokeBorder(.white.opacity(active ? 0.28 : 0.14), lineWidth: 0.75)
                 )
 
-                Circle()
-                    .fill(Color.white.opacity(disabled ? 0.45 : 0.98))
-                    .frame(width: thumbSize, height: thumbSize)
-                    .overlay(Circle().strokeBorder(.black.opacity(0.14), lineWidth: 0.5))
-                    .shadow(color: .black.opacity(0.45), radius: 2.5, y: 1)
+                AppleSliderThumb(dragging: dragging, hovering: hovering, compact: compact, disabled: disabled)
                     .position(x: thumbX, y: geo.size.height / 2)
             }
             .frame(maxHeight: .infinity, alignment: .center)
@@ -157,7 +197,7 @@ struct LiquidSlider: View {
             )
             .animation(.easeOut(duration: 0.12), value: active)
         }
-        .frame(height: 22)
+        .frame(height: compact ? 22 : 24)
         .onHover { hovering = $0 }
         .allowsHitTesting(!disabled)
     }
@@ -276,6 +316,7 @@ struct DefuseLoader: View {
                     .blendMode(.screen)
             }
             .frame(width: size, height: size)
+            .drawingGroup()
         }
         .accessibilityLabel("Loading")
     }
@@ -441,14 +482,14 @@ struct Art: View {
                         }
                     }
                 }
-            }.frame(width:rect.size.width,height:rect.size.height).clipped()
+            }.frame(width: rect.size.width, height: rect.size.height).clipped()
         }.allowsHitTesting(false)
         .task(id: film.id + (remote == nil || failedImage == remote ? ".local" : ".remote")) {
             frame = nil
             guard remote == nil || failedImage == remote else { return }
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
-            if let data = await Artwork.shared.still(film), !Task.isCancelled { frame = NSImage(data:data) }
+            if let data = await Artwork.shared.still(film), !Task.isCancelled { frame = NSImage(data: data) }
         }
     }
 }
@@ -466,7 +507,7 @@ struct LibraryTile: View {
         return Button(action: select) {
             VStack(alignment: .leading, spacing: 10) {
                 Art(film: film, remote: hit?.poster_path)
-                    .aspectRatio(hit?.poster_path == nil ? 1.65 : 2.0/3, contentMode: .fit)
+                    .aspectRatio(hit?.poster_path == nil ? 1.65 : 2.0 / 3, contentMode: .fit)
                     .overlay(alignment: .topTrailing) {
                         if let badgeText, !badgeText.isEmpty {
                             Text(badgeText)
@@ -982,7 +1023,7 @@ struct Home: View {
         return matchedSmart
     }
 
-    var visible:[Film] {
+    var visible: [Film] {
         library.films.filter { f in
             let progress = library.progress[f.id] ?? 0
             let include = filter == "Library" || (filter == "Movies" && f.episode == nil) ||
@@ -1027,7 +1068,6 @@ struct Home: View {
         }
 
         return result.sorted { a, b in
-            // In Continue Watching, automatically show the most recently watched title first.
             if filter == "Continue" {
                 let la = a.episodes.map { library.lastWatchedDate(for: $0) }.max() ?? 0
                 let lb = b.episodes.map { library.lastWatchedDate(for: $0) }.max() ?? 0
@@ -1068,7 +1108,6 @@ struct Home: View {
             }
     }
 
-    /// Couch-friendly keyboard navigation across the library poster shelf.
     private func stepSelection(by delta: Int) {
         let groups = groupedVisible
         guard !groups.isEmpty else { return }
@@ -1079,7 +1118,6 @@ struct Home: View {
         library.select(groups[nextIndex].active)
     }
 
-    /// Picks a random unwatched (or any) title from the visible library for movie night.
     private func pickSurprise() {
         let pool = groupedVisible.map(\.active).filter { $0 != library.selected }
         let unwatched = pool.filter { !library.isWatched($0) }
@@ -1260,7 +1298,7 @@ struct Home: View {
                 }
                 Button {
                     let panel = NSOpenPanel()
-                    panel.allowedContentTypes = ["srt","ass","ssa","vtt","sub","idx","sup"].compactMap { UTType(filenameExtension:$0) }
+                    panel.allowedContentTypes = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"].compactMap { UTType(filenameExtension: $0) }
                     if panel.runModal() == .OK { library.play(film, subtitle: panel.url) }
                 } label: { icon("captions.bubble") }
                 .help("Play with a subtitle file").disabled(library.playing)
@@ -1331,7 +1369,7 @@ struct Home: View {
                     RatingStrip(match: match, movie: film.episode == nil, generation: generation)
                 }
                 if library.rating > 0 {
-                    Label(String(library.rating),systemImage:"star.fill").foregroundStyle(.orange)
+                    Label(String(library.rating), systemImage: "star.fill").foregroundStyle(.orange)
                 }
             }
             .buttonStyle(.glass)
@@ -1513,8 +1551,8 @@ struct Home: View {
             stepSelection(by: 1)
             return .handled
         }
-        .onChange(of:visible) { _,list in
-            if let first = list.first, !list.contains(where:{$0 == library.selected}) { library.select(first) }
+        .onChange(of: visible) { _, list in
+            if let first = list.first, !list.contains(where: { $0 == library.selected }) { library.select(first) }
         }
         .confirmationDialog(
             pendingDelete.first?.isRemote == true
@@ -1536,9 +1574,9 @@ struct Home: View {
     }
 }
 
-struct Preferences:View {
-    @ObservedObject var library:Library
-    @ObservedObject var trakt:Trakt
+struct Preferences: View {
+    @ObservedObject var library: Library
+    @ObservedObject var trakt: Trakt
     @Environment(\.dismiss) var dismiss
     @AppStorage("hdrBrightness") var hdrBrightness = "auto"
     @AppStorage("matchRefreshRate") var matchRefreshRate = true
@@ -1565,7 +1603,7 @@ struct Preferences:View {
     @State var omdb = ""
     @State var omdbStatus = ""
     @State var omdbTesting = false
-    @State var client = defaults.string(forKey:"client") ?? ""
+    @State var client = defaults.string(forKey: "client") ?? ""
     @State var newServerKind: MediaServer.Kind = .jellyfin
     @State var newServerName = ""
     @State var newServerURL = ""
@@ -1581,8 +1619,8 @@ struct Preferences:View {
             client = cleanClient
             token = cleanToken
             omdb = cleanOMDb
-            if cleanClient != defaults.string(forKey:"client") {
-                if trakt.connected { try Vault.save("oauth",""); trakt.connected = false }
+            if cleanClient != defaults.string(forKey: "client") {
+                if trakt.connected { try Vault.save("oauth", ""); trakt.connected = false }
                 RatingLookup.clearMemory()
             }
             if cleanToken != Vault.read("tmdb") { try Vault.save("tmdb", cleanToken); library.info.removeAll() }
@@ -1590,7 +1628,7 @@ struct Preferences:View {
                 try Vault.save("omdb", cleanOMDb)
                 RatingLookup.clearMemory()
             }
-            defaults.set(cleanClient,forKey:"client")
+            defaults.set(cleanClient, forKey: "client")
             library.generation += 1
             error = ""
             return true
@@ -1945,7 +1983,7 @@ struct Preferences:View {
             audioDevices = CoreAudioProbe.allOutputDevices()
             token = Vault.read("tmdb")
             omdb = Vault.read("omdb")
-            client = defaults.string(forKey:"client") ?? ""
+            client = defaults.string(forKey: "client") ?? ""
         }
         .onDisappear { _ = save() }
     }
@@ -1956,14 +1994,14 @@ struct Preferences:View {
     @State private var streamPrompt = false
     @State private var streamURLText = ""
     @State private var streamTitleText = ""
-    init() { try? FileManager.default.createDirectory(at:cache,withIntermediateDirectories:true) }
+    init() { try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true) }
     var body: some Scene {
-        Window("Defuse",id:"main") {
+        Window("Defuse", id: "main") {
             Group {
                 if let playback = library.playback {
                     Screening(player: playback)
                 } else {
-                    Home(library:library)
+                    Home(library: library)
                 }
             }
             .frame(minWidth: 950, minHeight: 680)
@@ -2013,7 +2051,7 @@ struct Preferences:View {
             }
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width:1350,height:850)
+        .defaultSize(width: 1350, height: 850)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Add Files or Folders…", action: library.browse).keyboardShortcut("o")

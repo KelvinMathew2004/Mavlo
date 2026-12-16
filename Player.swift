@@ -37,6 +37,92 @@ private enum SpotlightIndexer {
     }
 }
 
+/// Automatically inspects connected displays (including mirrored HDMI projectors/TVs) and
+/// CoreAudio/Audio MIDI devices so playback adapts to the active hardware without manual steps.
+enum AutomaticDeviceEnvironment {
+    struct DisplaySnapshot: Sendable {
+        let displayID: CGDirectDisplayID
+        let isExternal: Bool
+        let isMirroredToExternal: Bool
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let supportsP3: Bool
+        let currentEDR: Double
+        let potentialEDR: Double
+    }
+
+    @MainActor
+    static func currentDisplay(for windowScreen: NSScreen?) -> DisplaySnapshot {
+        let fallback = windowScreen ?? NSScreen.main
+        let primaryID: CGDirectDisplayID = {
+            if let num = fallback?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                return CGDirectDisplayID(num.uint32Value)
+            }
+            return CGMainDisplayID()
+        }()
+
+        var targetID = primaryID
+        var mirroredToExternal = false
+
+        // When mirroring to an HDMI projector/TV (e.g. through an A/V receiver or soundbar),
+        // target the external display's EDID mode rather than the MacBook panel.
+        if CGDisplayIsInMirrorSet(primaryID) != 0 {
+            var online = [CGDirectDisplayID](repeating: 0, count: 16)
+            var count: UInt32 = 0
+            if CGGetOnlineDisplayList(16, &online, &count) == .success {
+                for i in 0..<Int(count) {
+                    let cand = online[i]
+                    if CGDisplayIsInMirrorSet(cand) != 0 && CGDisplayIsBuiltin(cand) == 0 {
+                        targetID = cand
+                        mirroredToExternal = true
+                        break
+                    }
+                }
+            }
+        }
+
+        let matchedScreen = NSScreen.screens.first { screen in
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+            return CGDirectDisplayID(num.uint32Value) == targetID
+        } ?? fallback
+
+        let activeMode = CGDisplayCopyDisplayMode(targetID)
+        let pixelWidth = activeMode?.pixelWidth ?? Int(CGDisplayPixelsWide(targetID))
+        let pixelHeight = activeMode?.pixelHeight ?? Int(CGDisplayPixelsHigh(targetID))
+        let supportsP3 = matchedScreen?.colorSpace?.cgColorSpace?.isWideGamutRGB ?? false
+        let currentEDR = Double(matchedScreen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let potentialEDR = Double(matchedScreen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0)
+
+        return DisplaySnapshot(
+            displayID: targetID,
+            isExternal: CGDisplayIsBuiltin(targetID) == 0,
+            isMirroredToExternal: mirroredToExternal,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            supportsP3: supportsP3,
+            currentEDR: currentEDR,
+            potentialEDR: potentialEDR
+        )
+    }
+
+    /// Returns a compact label describing the current display and audio hardware for quick diagnostics.
+    @MainActor
+    static func summary(for windowScreen: NSScreen?) -> String {
+        let disp = currentDisplay(for: windowScreen)
+        let route = CoreAudioProbe.resolveRoute(
+            mode: defaults.string(forKey: "audioMode") ?? "auto",
+            preferredDeviceName: defaults.string(forKey: "preferredAudioDevice") ?? "auto"
+        )
+        let dispLabel = disp.isExternal
+            ? "HDMI \(disp.pixelWidth)×\(disp.pixelHeight)\(disp.isMirroredToExternal ? " (Mirrored)" : "")"
+            : "Built-In \(disp.pixelWidth)×\(disp.pixelHeight)"
+        let audioLabel = route.device.map { dev in
+            route.bitstream ? "\(dev.name) · \(dev.bitstreamSummary)" : "\(dev.name) · \(dev.midiSummary)"
+        } ?? "Automatic Audio"
+        return "\(dispLabel) · \(audioLabel)"
+    }
+}
+
 @MainActor
 final class Library: ObservableObject {
     @Published var films = [Film]()
@@ -47,6 +133,7 @@ final class Library: ObservableObject {
     var playing: Bool { playback != nil }
     @Published var message = ""
     @Published var rating = 0
+    @Published var hardwareSummary = ""
     let trakt = Trakt()
     @Published var generation = 0
     @Published private(set) var roots = defaults.stringArray(forKey: "roots") ?? []
@@ -60,6 +147,11 @@ final class Library: ObservableObject {
     private var scanner: Task<Void, Never>?
     private var barPreloader: Task<Void, Never>?
     private var lastScan = Date.distantPast
+
+    func refreshHardwareSummary(for window: NSWindow? = nil) {
+        let win = window ?? NSApp.mainWindow
+        hardwareSummary = AutomaticDeviceEnvironment.summary(for: win?.screen)
+    }
 
     func addServer(_ server: MediaServer) {
         servers.append(server)
@@ -129,7 +221,6 @@ final class Library: ObservableObject {
     }
 
     private func remember(_ url: URL) {
-        // Outside the App Sandbox, ordinary bookmarks preserve implicit security scope.
         do {
             bookmarks[url.path] = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         } catch {
@@ -146,12 +237,14 @@ final class Library: ObservableObject {
 
     /// Rescans library folders when the app becomes active (debounced so quick app switches stay lightweight).
     func rescanIfNeeded() {
+        refreshHardwareSummary()
         guard !playing, (!roots.isEmpty || !servers.isEmpty), Date().timeIntervalSince(lastScan) >= 3 else { return }
         scan()
     }
 
     func scan() {
         lastScan = Date()
+        refreshHardwareSummary()
         scanner?.cancel()
         var paths = [String]()
         var locations = roots
@@ -214,7 +307,7 @@ final class Library: ObservableObject {
         let fm = FileManager.default
 
         for key in keySet {
-            for prefix in ["resume.", "duration.", "rating.", "watched.", "lastWatched.", "audio.", "sub.", "subdelay.", "audiodelay."] {
+            for prefix in ["resume.", "duration.", "rating.", "watched.", "lastWatched.", "audio.", "sub.", "subdelay.", "subsynced.", "audiodelay."] {
                 defaults.removeObject(forKey: prefix + key)
             }
             try? fm.removeItem(at: cache.appendingPathComponent(key + ".jpg"))
@@ -266,7 +359,6 @@ final class Library: ObservableObject {
                 removedIDs.append(path)
                 continue
             }
-            // Only purge if the parent folder is still mounted/accessible (or no longer in watched roots).
             let parentMounted = scannedPaths.contains { path.hasPrefix($0) && fm.fileExists(atPath: $0) }
             let stillInRoots = roots.contains { path.hasPrefix($0) }
             if parentMounted || !stillInRoots {
@@ -357,14 +449,15 @@ final class Library: ObservableObject {
         if !playing { play(film) }
     }
 
-    /// Pre-calculates and caches black-bar crop values in the background so playback starts cropped immediately.
+    /// Pre-calculates black-bar crops AND tiny (~400 KB) scrubbing preview strips in the background
+    /// while on the Home screen so playback starts cropped with instant hover previews from second 0.
     func precomputeLetterbox() {
         barPreloader?.cancel()
-        guard !playing, !defaults.bool(forKey: "keepBlackBars") else { return }
+        guard !playing else { return }
         let queue = films.filter { !$0.isRemote }
         guard !queue.isEmpty else { return }
+        let keepBars = defaults.bool(forKey: "keepBlackBars")
         barPreloader = Task(priority: .background) { [weak self] in
-            // Prioritize the currently selected film first, then scan remaining library items.
             let prioritized: [Film]
             if let current = self?.selected {
                 prioritized = [current] + queue.filter { $0 != current }
@@ -372,9 +465,14 @@ final class Library: ObservableObject {
                 prioritized = queue
             }
             for film in prioritized {
-                guard !Task.isCancelled, self?.playing == false,
-                      !defaults.bool(forKey: "keepBlackBars") else { return }
-                await Letterbox.shared.precompute(for: film)
+                guard !Task.isCancelled, self?.playing == false else { return }
+                if !keepBars {
+                    await Letterbox.shared.precompute(for: film)
+                } else if defaults.double(forKey: "duration." + film.key) <= 0 {
+                    _ = await Artwork.shared.duration(film)
+                }
+                guard !Task.isCancelled, self?.playing == false else { return }
+                await ThumbnailPreviewer.shared.prewarmFromLibrary(film: film)
             }
         }
     }
@@ -433,6 +531,7 @@ final class Library: ObservableObject {
     func play(_ film:Film, restart:Bool = false, subtitle:URL? = nil) {
         guard !playing else { return }
         barPreloader?.cancel()
+        refreshHardwareSummary()
         message = ""
         select(film)
         defaults.set(film.id, forKey: "last")

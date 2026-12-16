@@ -12,6 +12,7 @@
 #import <math.h>
 #import <mpv/client.h>
 #import <mpv/render_gl.h>
+#import <stdatomic.h>
 
 // FourCC for 64-bit IEEE half-float RGBA (kCVPixelFormatType_64RGBAHalf = 'RGhA').
 static const uint32_t kDefusePixelFormat64RGBAHalf = 0x52476841;
@@ -182,9 +183,13 @@ static NSString *const kMetalShadersSource =
     double hdrMaxLuma;
     BOOL hdrIsHLG;
 
-    // Frame scheduling flags
-    BOOL renderScheduled;
-    BOOL shuttingDown;
+    // Dedicated serial render queue & atomic flags so Metal/OpenGL compilation and rendering
+    // never block the Main Thread (keeps DefuseLoader animating smoothly at 120fps).
+    dispatch_queue_t renderQueue;
+    atomic_bool renderPending;
+    atomic_bool shuttingDown;
+    int cachedDrawableWidth;
+    int cachedDrawableHeight;
 }
 
 #pragma mark - Layer & View Lifecycle
@@ -208,6 +213,12 @@ static NSString *const kMetalShadersSource =
     hdrMinLuma = 0.005;
     hdrMaxLuma = 1000.0;
 
+    renderQueue = dispatch_queue_create("com.defuse.metal.render", DISPATCH_QUEUE_SERIAL);
+    atomic_init(&renderPending, false);
+    atomic_init(&shuttingDown, false);
+    cachedDrawableWidth = 0;
+    cachedDrawableHeight = 0;
+
     metalDevice = MTLCreateSystemDefaultDevice();
     commandQueue = [metalDevice newCommandQueue];
 
@@ -222,8 +233,11 @@ static NSString *const kMetalShadersSource =
     CGFloat scale = NSScreen.mainScreen.backingScaleFactor;
     layer.contentsScale = (scale > 0.0) ? scale : 2.0;
 
-    [self setupMetalPipelines];
     [self updateLayerColorSpaceAndMetadata];
+    // Compile Metal shader pipelines off the main thread so MovieView() returns immediately.
+    dispatch_async(renderQueue, ^{
+        [self setupMetalPipelines];
+    });
     return self;
 }
 
@@ -249,16 +263,32 @@ static NSString *const kMetalShadersSource =
     [self scheduleRender];
 }
 
+- (void)layout {
+    [super layout];
+    [self syncLayerMetrics];
+    [self scheduleRender];
+}
+
 - (void)syncLayerMetrics {
     CGFloat scale = self.window.backingScaleFactor;
     if (scale <= 0.0) scale = NSScreen.mainScreen.backingScaleFactor;
     if (scale <= 0.0) scale = 2.0;
     CAMetalLayer *layer = [self metalLayer];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.frame = self.bounds;
     layer.contentsScale = scale;
     CGSize px = CGSizeMake(round(self.bounds.size.width * scale), round(self.bounds.size.height * scale));
     if (px.width > 0 && px.height > 0) {
         layer.drawableSize = px;
+        int w = (int)px.width;
+        int h = (int)px.height;
+        dispatch_async(renderQueue, ^{
+            self->cachedDrawableWidth = w;
+            self->cachedDrawableHeight = h;
+        });
     }
+    [CATransaction commit];
 }
 
 #pragma mark - Metal Pipeline Setup
@@ -350,9 +380,13 @@ static NSString *const kMetalShadersSource =
 }
 
 - (void)setAmbientEnabled:(BOOL)enabled brightness:(double)brightness spread:(double)spread {
-    ambientEnabled = enabled;
-    ambientBrightness = (float)fmax(0.0, fmin(2.0, brightness));
-    ambientSpread = (float)fmax(0.15, fmin(2.0, spread));
+    float clampedB = (float)fmax(0.0, fmin(2.0, brightness));
+    float clampedS = (float)fmax(0.15, fmin(2.0, spread));
+    dispatch_async(renderQueue, ^{
+        self->ambientEnabled = enabled;
+        self->ambientBrightness = clampedB;
+        self->ambientSpread = clampedS;
+    });
     [self scheduleRender];
 }
 
@@ -480,7 +514,7 @@ static NSString *const kMetalShadersSource =
       options:(NSDictionary<NSString *, NSString *> *)options
   audioDevice:(nullable NSString *)audioDevice
 enableBitstream:(BOOL)enableBitstream {
-    shuttingDown = NO;
+    atomic_store(&shuttingDown, false);
     player = mpv_create();
     if (!player) return NO;
 
@@ -555,6 +589,29 @@ enableBitstream:(BOOL)enableBitstream {
     return YES;
 }
 
+- (void)start:(NSString *)path
+      options:(NSDictionary<NSString *, NSString *> *)options
+  audioDevice:(nullable NSString *)audioDevice
+enableBitstream:(BOOL)enableBitstream
+   completion:(void (^)(BOOL ok))completion {
+    NSString *pathCopy = [path copy];
+    NSDictionary<NSString *, NSString *> *optsCopy = [options copy];
+    NSString *devCopy = [audioDevice copy];
+    // Initialize libmpv + offscreen OpenGL context strictly on renderQueue so the UI thread never blocks.
+    dispatch_async(renderQueue, ^{
+        if (atomic_load(&self->shuttingDown)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(NO);
+            });
+            return;
+        }
+        BOOL ok = [self start:pathCopy options:optsCopy audioDevice:devCopy enableBitstream:enableBitstream];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(ok && !atomic_load(&self->shuttingDown));
+        });
+    });
+}
+
 #pragma mark - Metal Frame Composition
 
 - (double)videoAspect {
@@ -573,10 +630,14 @@ enableBitstream:(BOOL)enableBitstream {
 }
 
 - (void)scheduleRender {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self->shuttingDown || !self->renderer || self->renderScheduled) return;
-        self->renderScheduled = YES;
-        [self renderFrame];
+    if (atomic_load(&shuttingDown)) return;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&renderPending, &expected, true)) {
+        return;
+    }
+    dispatch_async(renderQueue, ^{
+        atomic_store(&self->renderPending, false);
+        [self renderFrameOnRenderQueue];
     });
 }
 
@@ -603,19 +664,23 @@ enableBitstream:(BOOL)enableBitstream {
     [enc endEncoding];
 }
 
-- (void)renderFrame {
-    renderScheduled = NO;
-    if (shuttingDown || !renderer || !cglContext || !commandQueue || !pipePassthrough) return;
+- (void)renderFrameOnRenderQueue {
+    if (atomic_load(&shuttingDown) || !renderer || !cglContext || !commandQueue || !pipePassthrough) return;
 
-    [self syncLayerMetrics];
-    CAMetalLayer *layer = [self metalLayer];
-    int width = (int)layer.drawableSize.width;
-    int height = (int)layer.drawableSize.height;
-    if (width <= 0 || height <= 0) return;
+    int width = cachedDrawableWidth;
+    int height = cachedDrawableHeight;
+    if (width <= 0 || height <= 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self syncLayerMetrics];
+            [self scheduleRender];
+        });
+        return;
+    }
 
     if (![self ensureIOSurfaceWidth:width height:height]) return;
 
-    // 1. Render crisp mpv frame into the zero-copy 16-bit half-float IOSurface via offscreen OpenGL.
+    // 1. Render crisp mpv frame into the zero-copy 16-bit half-float IOSurface on renderQueue
+    //    (mpv's initial OpenGL shader compilation happens here without stalling SwiftUI animations).
     CGLSetCurrentContext(cglContext);
     mpv_render_context_update(renderer);
     int flip = 0; // Top-down memory layout matches Metal texture coordinates directly.
@@ -631,6 +696,7 @@ enableBitstream:(BOOL)enableBitstream {
     CGLSetCurrentContext(NULL);
 
     // 2. Composite to triple-buffered Metal CAMetalLayer (with Metal Gaussian ambient glow when letterboxed).
+    CAMetalLayer *layer = [self metalLayer];
     @autoreleasepool {
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (!drawable) return;
@@ -740,18 +806,22 @@ enableBitstream:(BOOL)enableBitstream {
 }
 
 - (void)shutdown {
-    shuttingDown = YES;
-    if (renderer) {
-        mpv_render_context_set_update_callback(renderer, NULL, NULL);
-        if (cglContext) CGLSetCurrentContext(cglContext);
-        mpv_render_context_free(renderer);
-        renderer = NULL;
-        CGLSetCurrentContext(NULL);
-    }
-    [self destroyIOSurfaceBridge];
-    if (cglContext) {
-        CGLDestroyContext(cglContext);
-        cglContext = NULL;
+    atomic_store(&shuttingDown, true);
+    if (renderQueue) {
+        dispatch_sync(renderQueue, ^{
+            if (self->renderer) {
+                mpv_render_context_set_update_callback(self->renderer, NULL, NULL);
+                if (self->cglContext) CGLSetCurrentContext(self->cglContext);
+                mpv_render_context_free(self->renderer);
+                self->renderer = NULL;
+                CGLSetCurrentContext(NULL);
+            }
+            [self destroyIOSurfaceBridge];
+            if (self->cglContext) {
+                CGLDestroyContext(self->cglContext);
+                self->cglContext = NULL;
+            }
+        });
     }
     if (player) {
         mpv_handle *old = player;
