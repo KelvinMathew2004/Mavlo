@@ -1,41 +1,56 @@
-import IOKit
-import Foundation
-import CoreMedia
-import AudioToolbox
-import AppKit
 import Accelerate
+import AppKit
+import AudioToolbox
 import AVFoundation
 import CoreAudio
+import CoreMedia
+import Foundation
+import IOKit
 import IOSurface
 import MediaPlayer
 import Metal
 import QuartzCore
 import ShazamKit
 import SwiftUI
+import Translation
 import UniformTypeIdentifiers
+import VideoToolbox
 import Vision
+import VisionKit
 
-/// Reads macOS's built-in AppleLMUController ambient light sensor when available (returns 0.0 dark room to 1.0 bright room).
+/// Reads macOS's built-in `AppleLMUController` ambient light sensor when available
+/// (returns `0.0` for a dark cinema room up to `1.0` for a sunlit room).
 enum AmbientLightProbe {
+    private static func displayBrightnessProxy() -> Double? {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY),
+              let sym = dlsym(handle, "DisplayServicesGetBrightness") else { return nil }
+        typealias Fn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+        let fn = unsafeBitCast(sym, to: Fn.self)
+        var level: Float = 0
+        guard fn(CGMainDisplayID(), &level) == 0, level.isFinite else { return nil }
+        return min(1.0, max(0.0, Double(level)))
+    }
+
     static func normalizedRoomBrightness() -> Double? {
-        guard let matching = IOServiceMatching("AppleLMUController") else { return nil }
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
-        guard service != 0 else { return nil }
-        defer { IOObjectRelease(service) }
-
-        var conn: io_connect_t = 0
-        guard IOServiceOpen(service, mach_task_self_, 0, &conn) == KERN_SUCCESS else { return nil }
-        defer { IOServiceClose(conn) }
-
-        var outputCount: UInt32 = 2
-        var values: [UInt64] = [0, 0]
-        let status = IOConnectCallMethod(conn, 0, nil, 0, nil, 0, &values, &outputCount, nil, nil)
-        guard status == KERN_SUCCESS, outputCount > 0 else { return nil }
-
-        let avg = outputCount >= 2 ? Double(values[0] + values[1]) * 0.5 : Double(values[0])
-        // Empirical AppleLMU log scale: ~0–400k = dark cinema room, ~1.5M = dim lamp, ~8M+ = sunlit room.
-        let logNorm = log10(max(1.0, avg) / 150_000.0 + 1.0) / log10(60.0)
-        return min(1.0, max(0.0, logNorm))
+        if let matching = IOServiceMatching("AppleLMUController") {
+            let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+            if service != 0 {
+                defer { IOObjectRelease(service) }
+                var conn: io_connect_t = 0
+                if IOServiceOpen(service, mach_task_self_, 0, &conn) == KERN_SUCCESS {
+                    defer { IOServiceClose(conn) }
+                    var outputCount: UInt32 = 2
+                    var values: [UInt64] = [0, 0]
+                    let status = IOConnectCallMethod(conn, 0, nil, 0, nil, 0, &values, &outputCount, nil, nil)
+                    if status == KERN_SUCCESS, outputCount > 0 {
+                        let avg = outputCount >= 2 ? Double(values[0] + values[1]) * 0.5 : Double(values[0])
+                        let logNorm = log10(max(1.0, avg) / 150_000.0 + 1.0) / log10(60.0)
+                        return min(1.0, max(0.0, logNorm))
+                    }
+                }
+            }
+        }
+        return displayBrightnessProxy()
     }
 }
 
@@ -140,7 +155,6 @@ actor AudioSpeechEnvelope {
     }
 }
 
-
 /// Snapshot of a real macOS CoreAudio output device & its live Audio MIDI Setup configuration.
 struct CoreAudioDevice: Identifiable, Hashable, Sendable {
     let deviceID: AudioDeviceID
@@ -158,6 +172,12 @@ struct CoreAudioDevice: Identifiable, Hashable, Sendable {
     let supportsEAC3Atmos: Bool
 
     var id: String { uid }
+
+    /// Classic ARC receiver (supports compressed AC-3/DD+ bitstream but not 768 kHz TrueHD MAT / multichannel LPCM).
+    /// Requires `supportsBitstream` so stereo HDMI projectors (like the Epson 710Ui) are never misclassified.
+    var isClassicARC: Bool {
+        isDigitalVideoAudio && supportsBitstream && !supportsTrueHDAtmos && midiChannels <= 2
+    }
 
     var channelLabel: String {
         switch midiChannels {
@@ -188,7 +208,7 @@ struct CoreAudioDevice: Identifiable, Hashable, Sendable {
     }
 }
 
-/// Inspects macOS CoreAudio & Audio MIDI Setup automatically so Defuse adapts to any
+/// Inspects macOS CoreAudio & Audio MIDI Setup automatically so Mavlo adapts to any
 /// TV, projector, soundbar, AVR, USB DAC, wired headphones/IEMs, AirPods, or Mac speakers
 /// with zero manual configuration.
 enum CoreAudioProbe {
@@ -410,14 +430,14 @@ enum CoreAudioProbe {
 
         switch mode {
         case "pcm":
-            let shouldMatch = target.isDigitalVideoAudio || target.transport == "USB"
+            let shouldMatch = target.isDigitalVideoAudio || target.transport == "USB" || target.transport == "Thunderbolt"
             return (target, false, shouldMatch)
         case "bitstream":
             let canPass = target.supportsBitstream || target.isDigitalVideoAudio
-            return (target, canPass, !canPass && target.transport == "USB")
+            return (target, canPass, !canPass && (target.transport == "USB" || target.transport == "Thunderbolt"))
         default:
             let autoBitstream = target.isDigitalVideoAudio && target.supportsBitstream
-            let shouldMatch = !autoBitstream && (target.isDigitalVideoAudio || target.transport == "USB")
+            let shouldMatch = !autoBitstream && (target.isDigitalVideoAudio || target.transport == "USB" || target.transport == "Thunderbolt")
             return (target, autoBitstream, shouldMatch)
         }
     }
@@ -430,7 +450,7 @@ final class CoreAudioRouteMonitor {
     private var devicesBlock: AudioObjectPropertyListenerBlock?
     private var dataSourceBlock: AudioObjectPropertyListenerBlock?
     private var watchedDeviceID: AudioDeviceID = 0
-    private let queue = DispatchQueue(label: "com.defuse.coreaudio.monitor", qos: .utility)
+    private let queue = DispatchQueue(label: "com.mavlo.coreaudio.monitor", qos: .utility)
 
     func start(onChange: @escaping @Sendable () -> Void) {
         stop()
@@ -565,6 +585,14 @@ struct MovieSurface: NSViewRepresentable {
     }
 }
 
+private final class PiPPassThroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private final class PiPPassThroughLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// Manages native macOS Picture-in-Picture via system `PIP.framework` (`PIPViewController`),
 /// pinning `MovieView` edge-to-edge with Auto Layout and cleanly restoring back to the main window.
 @MainActor
@@ -573,12 +601,116 @@ final class PiPController: NSObject {
     private var pipVC: NSViewController?
     private var contentVC: NSViewController?
     private var fallbackPanel: NSPanel?
+    private var subtitleBox: PiPPassThroughView?
+    private var subtitleLabel: PiPPassThroughLabel?
     private weak var hostView: SurfaceHostView?
     private weak var movieView: MovieView?
     private var onTogglePlayPause: (() -> Void)?
     private var onStateChange: ((Bool) -> Void)?
 
     private(set) var active = false
+    private var isDismissing = false
+    private var closedByStopButton = false
+    private var shouldActivateOnClose = false
+    private var closeFallbackWork: DispatchWorkItem?
+    var mainWindow: NSWindow? { hostView?.window }
+
+    private func configureReplacement(on pip: NSViewController, clearForCrossSpace: Bool = true) {
+        if let win = hostView?.window,
+           win.isVisible,
+           !win.isMiniaturized,
+           win.isOnActiveSpace,
+           (!clearForCrossSpace || !win.styleMask.contains(.fullScreen)) {
+            let rectInWin = hostView.map { $0.convert($0.bounds, to: nil) } ?? win.contentLayoutRect
+            pip.setValue(win, forKey: "replacementWindow")
+            if rectInWin.width > 10, rectInWin.height > 10 {
+                pip.setValue(NSValue(rect: rectInWin), forKey: "replacementRect")
+            }
+        } else {
+            pip.setValue(nil, forKey: "replacementWindow")
+            pip.setValue(NSValue(rect: .zero), forKey: "replacementRect")
+        }
+    }
+
+    private func armCloseFallback() {
+        closeFallbackWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.finishExit()
+        }
+        closeFallbackWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
+    }
+
+    private func attachSubtitleOverlay(to parent: NSView) {
+        let box = PiPPassThroughView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 6
+        box.layer?.masksToBounds = true
+        box.layer?.backgroundColor = NSColor.clear.cgColor
+        box.isHidden = true
+
+        let label = PiPPassThroughLabel(wrappingLabelWithString: "")
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.alignment = .center
+        label.textColor = .white
+        label.backgroundColor = .clear
+        label.drawsBackground = false
+        label.isBezeled = false
+        label.isEditable = false
+        label.isSelectable = false
+        label.maximumNumberOfLines = 3
+        label.lineBreakMode = .byWordWrapping
+        label.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
+
+        box.addSubview(label)
+        parent.addSubview(box)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
+            label.topAnchor.constraint(equalTo: box.topAnchor, constant: 4),
+            label.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -4),
+            box.centerXAnchor.constraint(equalTo: parent.centerXAnchor),
+            box.leadingAnchor.constraint(greaterThanOrEqualTo: parent.leadingAnchor, constant: 14),
+            box.trailingAnchor.constraint(lessThanOrEqualTo: parent.trailingAnchor, constant: -14),
+            box.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -14)
+        ])
+        self.subtitleBox = box
+        self.subtitleLabel = label
+    }
+
+    func updateSubtitle(_ text: String, italic: Bool, backdrop: Bool) {
+        guard let box = subtitleBox, let label = subtitleLabel else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            box.isHidden = true
+            label.stringValue = ""
+            return
+        }
+        let baseFont = NSFont.systemFont(ofSize: 16, weight: .semibold)
+        let font = italic
+            ? NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
+            : baseFont
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.95)
+        shadow.shadowOffset = NSSize(width: 0, height: -1.2)
+        shadow.shadowBlurRadius = 3.2
+        label.attributedStringValue = NSAttributedString(
+            string: trimmed,
+            attributes: [
+                .font: font,
+                .foregroundColor: NSColor.white,
+                .paragraphStyle: para,
+                .shadow: shadow
+            ]
+        )
+        box.layer?.backgroundColor = backdrop
+            ? NSColor.black.withAlphaComponent(0.62).cgColor
+            : NSColor.clear.cgColor
+        box.isHidden = false
+    }
 
     func enter(movieView: MovieView,
                aspect: Double,
@@ -586,6 +718,11 @@ final class PiPController: NSObject {
                onTogglePlayPause: @escaping () -> Void,
                onStateChange: @escaping (Bool) -> Void) {
         guard !active else { return }
+        closeFallbackWork?.cancel()
+        closeFallbackWork = nil
+        isDismissing = false
+        closedByStopButton = false
+        shouldActivateOnClose = false
         self.movieView = movieView
         self.hostView = movieView.superview as? SurfaceHostView
         self.onTogglePlayPause = onTogglePlayPause
@@ -602,6 +739,9 @@ final class PiPController: NSObject {
             let pip = pipClass.init()
             let presentSel = NSSelectorFromString("presentViewControllerAsPictureInPicture:")
             if pip.responds(to: presentSel) {
+                let sourceWin = hostView?.window
+                let sourceRect = hostView.map { $0.convert($0.bounds, to: nil) } ?? sourceWin?.contentLayoutRect
+
                 let container = NSViewController()
                 let wrapper = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: round(480 / safeAspect)))
                 wrapper.wantsLayer = true
@@ -615,15 +755,20 @@ final class PiPController: NSObject {
                     movieView.topAnchor.constraint(equalTo: wrapper.topAnchor),
                     movieView.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor)
                 ])
+                attachSubtitleOverlay(to: wrapper)
                 container.view = wrapper
 
                 pip.setValue(self, forKey: "delegate")
                 pip.setValue(NSValue(size: ratio), forKey: "aspectRatio")
                 pip.setValue(!paused, forKey: "playing")
-                if let win = hostView?.window {
+                if let win = sourceWin, win.isOnActiveSpace, !win.styleMask.contains(.fullScreen) {
                     pip.setValue(win, forKey: "replacementWindow")
-                    let rectInWin = hostView.map { $0.convert($0.bounds, to: nil) } ?? win.contentLayoutRect
-                    pip.setValue(NSValue(rect: rectInWin), forKey: "replacementRect")
+                    if let rect = sourceRect, rect.width > 10, rect.height > 10 {
+                        pip.setValue(NSValue(rect: rect), forKey: "replacementRect")
+                    }
+                } else {
+                    pip.setValue(nil, forKey: "replacementWindow")
+                    pip.setValue(NSValue(rect: .zero), forKey: "replacementRect")
                 }
 
                 self.pipVC = pip
@@ -665,6 +810,7 @@ final class PiPController: NSObject {
                 movieView.topAnchor.constraint(equalTo: content.topAnchor),
                 movieView.bottomAnchor.constraint(equalTo: content.bottomAnchor)
             ])
+            attachSubtitleOverlay(to: content)
         }
         panel.orderFrontRegardless()
 
@@ -684,17 +830,28 @@ final class PiPController: NSObject {
         fallbackPanel?.aspectRatio = ratio
     }
 
-    func exit() {
+    func exit(activateWindow: Bool = false, immediate: Bool = false) {
         guard active else { return }
+        if activateWindow { shouldActivateOnClose = true }
+
         if let pipVC, let contentVC {
             let dismissSel = NSSelectorFromString("dismissViewController:")
-            if pipVC.responds(to: dismissSel) {
-                if let win = hostView?.window {
-                    pipVC.setValue(win, forKey: "replacementWindow")
-                    let rectInWin = hostView.map { $0.convert($0.bounds, to: nil) } ?? win.contentLayoutRect
-                    pipVC.setValue(NSValue(rect: rectInWin), forKey: "replacementRect")
+            if !isDismissing, pipVC.responds(to: dismissSel) {
+                isDismissing = true
+                if immediate {
+                    pipVC.setValue(nil, forKey: "replacementWindow")
+                    pipVC.setValue(NSValue(rect: .zero), forKey: "replacementRect")
+                } else {
+                    configureReplacement(on: pipVC)
                 }
                 _ = pipVC.perform(dismissSel, with: contentVC)
+                if !immediate {
+                    armCloseFallback()
+                    return
+                }
+            } else if !immediate {
+                armCloseFallback()
+                return
             }
         }
         finishExit()
@@ -702,7 +859,17 @@ final class PiPController: NSObject {
 
     private func finishExit() {
         guard active else { return }
+        closeFallbackWork?.cancel()
+        closeFallbackWork = nil
+        let shouldActivate = shouldActivateOnClose
+        let targetWin = hostView?.window
         active = false
+        isDismissing = false
+        closedByStopButton = false
+        shouldActivateOnClose = false
+        subtitleBox?.removeFromSuperview()
+        subtitleBox = nil
+        subtitleLabel = nil
         fallbackPanel?.delegate = nil
         fallbackPanel?.orderOut(nil)
         fallbackPanel = nil
@@ -712,14 +879,53 @@ final class PiPController: NSObject {
             hostView.attach(movieView)
         }
         onStateChange?(false)
+        if shouldActivate, let targetWin {
+            NSApp.activate(ignoringOtherApps: true)
+            targetWin.makeKeyAndOrderFront(nil)
+        }
     }
 
-    @objc func pipShouldClose(_ pip: AnyObject) -> Bool { true }
-    @objc func pipWillClose(_ pip: AnyObject) { finishExit() }
-    @objc func pipDidClose(_ pip: AnyObject) { finishExit() }
+    @objc func pipShouldClose(_ pip: AnyObject) -> Bool {
+        if let vc = pip as? NSViewController {
+            configureReplacement(on: vc)
+        }
+        if !closedByStopButton {
+            shouldActivateOnClose = true
+        }
+        return true
+    }
+
+    @objc func pipWillClose(_ pip: AnyObject) {
+        isDismissing = true
+        if let vc = pip as? NSViewController {
+            configureReplacement(on: vc)
+        }
+        armCloseFallback()
+    }
+
+    @objc func pipDidClose(_ pip: AnyObject) {
+        finishExit()
+    }
+
+    @objc func pipActionReturn(_ pip: AnyObject) {
+        closedByStopButton = false
+        exit(activateWindow: true)
+    }
+
     @objc func pipActionPlay(_ pip: AnyObject) { onTogglePlayPause?() }
     @objc func pipActionPause(_ pip: AnyObject) { onTogglePlayPause?() }
-    @objc func pipActionStop(_ pip: AnyObject) { finishExit() }
+
+    @objc func pipActionStop(_ pip: AnyObject) {
+        closedByStopButton = true
+        shouldActivateOnClose = false
+        if let vc = pip as? NSViewController {
+            vc.setValue(nil, forKey: "replacementWindow")
+            vc.setValue(NSValue(rect: .zero), forKey: "replacementRect")
+        }
+        if !isDismissing {
+            exit(activateWindow: false)
+        }
+    }
 }
 
 extension PiPController: NSWindowDelegate {
@@ -861,6 +1067,7 @@ final class DisplaySync {
     }
 }
 
+/// Dims secondary monitors with black curtains when playing full-screen in a dark room.
 @MainActor
 final class ScreenBlackout {
     private var curtains = [NSWindow]()
@@ -903,7 +1110,7 @@ final class ScreenBlackout {
     }
 }
 
-/// Integrates Defuse with macOS hardware media keys, AirPods play/pause, and Control Center Now Playing.
+/// Integrates Mavlo with macOS hardware media keys, AirPods play/pause, and Control Center Now Playing.
 @MainActor
 final class NowPlayingController {
     private var tokens = [Any]()
@@ -966,6 +1173,18 @@ final class NowPlayingController {
         tokens.removeAll()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
+    }
+}
+
+struct EmbeddedSubCueStyle: Equatable, Sendable {
+    var alignment: Int? = nil      // ASS \an1..\an9 (2 = standard bottom-center)
+    var normPosition: CGPoint? = nil // Normalized 0..1 video-frame coordinate from \pos / \move
+    var italic: Bool = false
+
+    var hasCustomPosition: Bool {
+        if normPosition != nil { return true }
+        if let a = alignment, a != 2 { return true }
+        return false
     }
 }
 
@@ -1113,8 +1332,21 @@ actor ThumbnailPreviewer {
     private var stepSeconds = [String: Double]()
     private let limit = 240
 
-    private func cacheKey(filmKey: String, cropInset: Int) -> String {
-        "\(filmKey)-\(cropInset)"
+    private static let hasZscaleTonemap: Bool = {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        task.arguments = ["-hide_banner", "-filters"]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return false }
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        task.waitUntilExit()
+        return out.contains(" zscale ") && out.contains(" tonemap ")
+    }()
+
+    private func cacheKey(filmKey: String, cropInset: Int, isHDR: Bool) -> String {
+        "\(filmKey)-\(cropInset)-\(isHDR && Self.hasZscaleTonemap ? "hdr" : "sdr")"
     }
 
     private func store(_ data: Data, key: String) {
@@ -1163,9 +1395,10 @@ actor ThumbnailPreviewer {
         )
     }
 
-    func prewarm(for film: Film, duration: Double, cropInset: Int, cropHeight: Int) async {
+    func prewarm(for film: Film, duration: Double, cropInset: Int, cropHeight: Int, isHDR: Bool = false) async {
         guard film.url.isFileURL, duration > 15 else { return }
-        let cKey = cacheKey(filmKey: film.key, cropInset: cropInset)
+        let useTonemap = isHDR && Self.hasZscaleTonemap
+        let cKey = cacheKey(filmKey: film.key, cropInset: cropInset, isHDR: useTonemap)
         let step = computeStep(for: duration)
         stepSeconds[cKey] = step
 
@@ -1177,33 +1410,39 @@ actor ThumbnailPreviewer {
             return
         }
 
-        let filmPath = film.id
+        let filmPath = film.url.path
         let success = await Task.detached(priority: .background) { () -> Bool in
             let fm = FileManager.default
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            var vfParts = [String]()
-            if cropInset > 0 && cropHeight > cropInset * 2 {
-                vfParts.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
+            func runPass(tonemap: Bool) -> Bool {
+                var vfParts = [String]()
+                if cropInset > 0 && cropHeight > cropInset * 2 {
+                    vfParts.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
+                }
+                vfParts.append("fps=1/\(Int(step))")
+                vfParts.append("scale=240:-2:flags=fast_bilinear")
+                if tonemap {
+                    vfParts.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+                }
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                task.qualityOfService = .background
+                task.arguments = [
+                    "-nostdin", "-v", "error", "-an", "-sn", "-dn",
+                    "-skip_frame", "nokey",
+                    "-i", filmPath,
+                    "-vf", vfParts.joined(separator: ","),
+                    "-q:v", "11", "-y",
+                    dir.appendingPathComponent("%04d.jpg").path
+                ]
+                task.standardOutput = FileHandle.nullDevice
+                task.standardError = FileHandle.nullDevice
+                do { try task.run() } catch { return false }
+                task.waitUntilExit()
+                return task.terminationStatus == 0
             }
-            vfParts.append("fps=1/\(Int(step))")
-            vfParts.append("scale=240:-2:flags=fast_bilinear")
-
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
-            task.qualityOfService = .background
-            task.arguments = [
-                "-nostdin", "-v", "error", "-an", "-sn", "-dn",
-                "-skip_frame", "nokey",
-                "-i", filmPath,
-                "-vf", vfParts.joined(separator: ","),
-                "-q:v", "11", "-y",
-                dir.appendingPathComponent("%04d.jpg").path
-            ]
-            task.standardOutput = FileHandle.nullDevice
-            task.standardError = FileHandle.nullDevice
-            do { try task.run() } catch { return false }
-            task.waitUntilExit()
-            return task.terminationStatus == 0
+            if useTonemap && runPass(tonemap: true) { return true }
+            return runPass(tonemap: false)
         }.value
 
         if success && !Task.isCancelled {
@@ -1213,9 +1452,10 @@ actor ThumbnailPreviewer {
         }
     }
 
-    func thumbnail(for film: Film, at seconds: Double, cropInset: Int, cropHeight: Int) async -> Data? {
+    func thumbnail(for film: Film, at seconds: Double, cropInset: Int, cropHeight: Int, isHDR: Bool = false) async -> Data? {
         guard film.url.isFileURL else { return nil }
-        let cKey = cacheKey(filmKey: film.key, cropInset: cropInset)
+        let useTonemap = isHDR && Self.hasZscaleTonemap
+        let cKey = cacheKey(filmKey: film.key, cropInset: cropInset, isHDR: useTonemap)
 
         // 1. Instant lookup from prewarmed memory cache (or already-written disk strip).
         if let step = stepSeconds[cKey], step > 0 {
@@ -1243,31 +1483,37 @@ actor ThumbnailPreviewer {
         guard !Task.isCancelled else { return nil }
 
         // 3. Fast single-keyframe extraction run detached so concurrent hovers never block each other.
-        let filmPath = film.id
+        let filmPath = film.url.path
         let data = await Task.detached(priority: .userInitiated) { () -> Data? in
-            var vfParts = [String]()
-            if cropInset > 0 && cropHeight > cropInset * 2 {
-                vfParts.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
+            func runSingle(tonemap: Bool) -> Data? {
+                var vfParts = [String]()
+                if cropInset > 0 && cropHeight > cropInset * 2 {
+                    vfParts.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
+                }
+                vfParts.append("scale=240:-2:flags=fast_bilinear")
+                if tonemap {
+                    vfParts.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+                }
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                task.qualityOfService = .userInitiated
+                task.arguments = [
+                    "-nostdin", "-v", "error", "-an", "-sn", "-dn",
+                    "-ss", String(bucket), "-i", filmPath,
+                    "-frames:v", "1", "-vf", vfParts.joined(separator: ","),
+                    "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "10", "-"
+                ]
+                let pipe = Pipe()
+                task.standardOutput = pipe
+                task.standardError = FileHandle.nullDevice
+                do { try task.run() } catch { return nil }
+                let out = pipe.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                guard task.terminationStatus == 0, !out.isEmpty else { return nil }
+                return out
             }
-            vfParts.append("scale=240:-2:flags=fast_bilinear")
-
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
-            task.qualityOfService = .userInitiated
-            task.arguments = [
-                "-nostdin", "-v", "error", "-an", "-sn", "-dn",
-                "-ss", String(bucket), "-i", filmPath,
-                "-frames:v", "1", "-vf", vfParts.joined(separator: ","),
-                "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "10", "-"
-            ]
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            task.standardError = FileHandle.nullDevice
-            do { try task.run() } catch { return nil }
-            let out = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            guard task.terminationStatus == 0, !out.isEmpty else { return nil }
-            return out
+            if useTonemap, let mapped = runSingle(tonemap: true) { return mapped }
+            return runSingle(tonemap: false)
         }.value
 
         guard !Task.isCancelled, let data else { return nil }
@@ -1503,9 +1749,14 @@ enum OnlineSubtitleClient {
             return OnlineSubtitle(id: item.id, lang: item.lang.lowercased(), displayLang: name, url: subURL)
         }
 
+        func rankStyledFirst(_ list: [OnlineSubtitle]) -> [OnlineSubtitle] {
+            let styled = list.filter { let e = $0.url.pathExtension.lowercased(); return e == "ass" || e == "ssa" }
+            let plain = list.filter { let e = $0.url.pathExtension.lowercased(); return e != "ass" && e != "ssa" }
+            return styled + plain
+        }
         let prefs = Set(preferredLangs.map { $0.lowercased() })
-        let preferred = items.filter { prefs.contains($0.lang) || prefs.contains(String($0.lang.prefix(2))) }
-        let others = items.filter { !(prefs.contains($0.lang) || prefs.contains(String($0.lang.prefix(2)))) }
+        let preferred = rankStyledFirst(items.filter { prefs.contains($0.lang) || prefs.contains(String($0.lang.prefix(2))) })
+        let others = rankStyledFirst(items.filter { !(prefs.contains($0.lang) || prefs.contains(String($0.lang.prefix(2)))) })
         return preferred + others
     }
 
@@ -1513,7 +1764,17 @@ enum OnlineSubtitleClient {
         guard let (data, resp) = try? await URLSession.shared.data(from: sub.url),
               (resp as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty else { return nil }
         let safeID = sub.id.filter { $0.isLetter || $0.isNumber }
-        let dest = cache.appendingPathComponent("osub-\(filmKey)-\(safeID).srt")
+        let urlExt = sub.url.pathExtension.lowercased()
+        let preview = String(decoding: data.prefix(2048), as: UTF8.self)
+        let ext: String
+        if urlExt == "ass" || urlExt == "ssa" || preview.contains("[Script Info]") || preview.contains("Dialogue:") {
+            ext = urlExt == "ssa" ? "ssa" : "ass"
+        } else if urlExt == "vtt" || preview.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("WEBVTT") {
+            ext = "vtt"
+        } else {
+            ext = "srt"
+        }
+        let dest = cache.appendingPathComponent("osub-\(filmKey)-\(safeID).\(ext)")
         do {
             try data.write(to: dest, options: .atomic)
             return dest
@@ -1566,7 +1827,7 @@ actor SubtitleSync {
 
     private func extractSubtitle(mediaPath: String, streamIndex: Int) -> URL? {
         let temp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("defuse-sync-\(UUID().uuidString).srt")
+            .appendingPathComponent("mavlo-sync-\(UUID().uuidString).srt")
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
         task.qualityOfService = .utility
@@ -1856,7 +2117,7 @@ actor SpeakerSubtitleTracker {
         }
         defer { prevFrameLumaHist = grid }
         guard let prev = prevFrameLumaHist else { return false }
-        return meanAbsDiff(grid, prev) >= 0.18
+        return meanAbsDiff(grid, prev) >= 0.24
     }
 
     private func computeMouthMetrics(for obs: VNFaceObservation) -> (innerMAR: Double, outerMAR: Double, mouthNorm: CGPoint, reliable: Bool) {
@@ -1999,10 +2260,15 @@ actor SpeakerSubtitleTracker {
         }
 
         guard !observations.isEmpty else {
-            let hadTracks = !tracks.isEmpty
-            tracks.removeAll()
-            activeSpeakerID = nil
-            return SpeakerLayout(activeSpeaker: nil, allFaceBoxes: [], isSceneCut: globalCut || hadTracks)
+            tracks.removeAll { now - $0.lastSeenTime >= 0.65 }
+            if tracks.isEmpty {
+                activeSpeakerID = nil
+                return SpeakerLayout(activeSpeaker: nil, allFaceBoxes: [], isSceneCut: globalCut)
+            }
+            let held = activeSpeakerID.flatMap { id in tracks.first(where: { $0.id == id }) }.map {
+                ActiveSpeaker(speakerID: $0.id, speakerBox: $0.box, mouthPoint: $0.mouthPoint, confidence: $0.speechConfidence)
+            }
+            return SpeakerLayout(activeSpeaker: held, allFaceBoxes: tracks.map(\.box), isSceneCut: false)
         }
 
         let shouldRunCoreMLThisTick = useCoreML && mfccWindow != nil && (now - lastCoreMLRunTime >= 0.14)
@@ -2034,7 +2300,7 @@ actor SpeakerSubtitleTracker {
             let crop112 = useCoreML ? extractFaceCrop112(from: image, faceBox: box) : nil
 
             var bestIdx: Int?
-            var bestDist = 0.16
+            var bestDist = 0.22
             for (idx, tr) in tracks.enumerated() where !matchedTrackIndices.contains(idx) {
                 let d = hypot(Double(box.midX - tr.box.midX), Double(box.midY - tr.box.midY))
                 let sizeRatio = max(box.height, 0.01) / max(tr.box.height, 0.01)
@@ -2084,7 +2350,7 @@ actor SpeakerSubtitleTracker {
                     if tr.faceCrops112.count > 25 { tr.faceCrops112.removeFirst() }
                 }
 
-                // 1. Run Apple Neural Engine CoreML LR-ASD when model is installed & 25-frame buffer is filled.
+                // 1. Run Apple Neural Engine CoreML LR-ASD when model is installed & temporal buffer is filled.
                 if let mfccSlice, tr.faceCrops112.count >= 12 {
                     var padded = tr.faceCrops112
                     if padded.count < 25, let first = padded.first {
@@ -2181,6 +2447,11 @@ actor SpeakerSubtitleTracker {
             }
         }
 
+        if matchedAnyPrevious {
+            for (idx, tr) in tracks.enumerated() where !matchedTrackIndices.contains(idx) && (now - tr.lastSeenTime) < 0.45 {
+                updatedTracks.append(tr)
+            }
+        }
         let isSceneCut = globalCut || (!tracks.isEmpty && !matchedAnyPrevious)
         tracks = updatedTracks
         if isSceneCut {
@@ -2189,12 +2460,12 @@ actor SpeakerSubtitleTracker {
 
         let allBoxes = tracks.map(\.box)
         let promoteThreshold = useCoreML ? 0.54 : 0.56
-        let holdThreshold = 0.32
+        let holdThreshold = 0.20
         let activeCandidates = tracks.filter { $0.speechConfidence >= promoteThreshold }
 
         if let currentID = activeSpeakerID,
            let current = tracks.first(where: { $0.id == currentID }) {
-            let stillSpeaking = current.speechConfidence >= holdThreshold || (now - current.lastHighConfTime) < 0.65
+            let stillSpeaking = current.speechConfidence >= holdThreshold || (now - current.lastHighConfTime) < 1.8
             if let challenger = activeCandidates
                 .filter({ $0.id != currentID })
                 .max(by: { $0.speechConfidence < $1.speechConfidence }),
@@ -2265,6 +2536,8 @@ final class Playback: ObservableObject {
     private let dacController = AudiophileDACController()
     private let hdmiChannelLayout = HDMIAutoChannelLayout()
     let airPlay = AirPlayVideoEngine()
+    let nativeHDR = NativeAppleHDREngine()
+
     private var sleepActivity: NSObjectProtocol?
     private var started = false
     private var letterboxStarted = false
@@ -2292,13 +2565,23 @@ final class Playback: ObservableObject {
     private var speakerTask: Task<Void, Never>?
     private var routeChangeTask: Task<Void, Never>?
     private var dynamicHDRTask: Task<Void, Never>?
+    private var nativeHDRTask: Task<Void, Never>?
+    private var nativeHDRToken: UInt64 = 0
     private var dacTask: Task<Void, Never>?
+    private var loudnessTask: Task<Void, Never>?
+    private var sofaDownloadTask: Task<Void, Never>?
+    private var airPlaySubTask: Task<Void, Never>?
+    private var aiSubTask: Task<Void, Never>?
+    private var aiRecapTask: Task<Void, Never>?
+    private var aiChaptersTask: Task<Void, Never>?
+    private var gpuNextActive = false
     private var dynamicHDRProfile: DynamicHDRProfile?
     private var dynamicHDRTimeline: [DynamicHDRScenePoint] = []
     private var lastDynamicSceneIndex = -1
     private var lastSpatialTrackID = ""
     private var spatialStartToken: UInt64 = 0
     private var spatialStarting = false
+    private var spatialVideoSpeedFactor = 1.0
     private var activeLUTPath: String?
     private var activeShaderSummary = ""
     private var metalFXActive = false
@@ -2306,15 +2589,17 @@ final class Playback: ObservableObject {
     private var coreMLSpeakerActive = false
     private var hi10pFallbackApplied = false
     private var mpvSupportsDoP = false
+    private var mpvSupportsSubHDRPeak = false
+    private var creditsCompletedSent = false
+    private var lastEDRCheckAt = Date.distantPast
+    private var assPlayRes = CGSize(width: 384, height: 288)
     private var libplaceboVersion = ""
     private var activeToneMapper = "bt.2390"
-    private var loudnessTask: Task<Void, Never>?
     private var loudnessGain = 0.0
     private var lastShaderPaths = [String]()
-    let nativeHDR = NativeAppleHDREngine()
-    @Published var nativeAppleHDRActive = false
     private var nativeHDRFailed = false
     private var debandChecked = false
+    private var bwdifApplied = false
     private var segmentsLoaded = false
     private var autoSubChecked = false
     private var refreshSynced = false
@@ -2347,6 +2632,7 @@ final class Playback: ObservableObject {
     @Published var activePQEDR = false
     @Published var activeHLGEDR = false
     @Published var activeEDRMultiplier = 1.0
+    @Published var nativeAppleHDRActive = false
     @Published var spatialAudioMode: SpatialAudioEngine.Mode = .none
     @Published var dacStatus = ""
     @Published var inAirPlayVideo = false
@@ -2367,7 +2653,24 @@ final class Playback: ObservableObject {
     @Published var secondaryCaptions = "no"
     @Published var subsVisible = true
     @Published var subtitleText = ""
+    @Published var subtitleRawAss = ""
+    @Published var subtitleCueStyle = EmbeddedSubCueStyle()
     @Published var secondarySubtitleText = ""
+    @Published var secondarySubtitleRawAss = ""
+    @Published var editions: [(id: Int, title: String)] = []
+    @Published var currentEdition = 0
+    @Published var aspectOverride = "auto"
+    @Published var videoRotation = 0
+    @Published var picBrightness = 0.0
+    @Published var picContrast = 0.0
+    @Published var picSaturation = 0.0
+    @Published var picGamma = 0.0
+    @Published var aiGeneratingSubs = false
+    @Published var aiTranslatingSubs = false
+    @Published var aiRecapBusy = false
+    @Published var aiChaptersBusy = false
+    @Published var aiRecapText = ""
+    @Published var showRecapSheet = false
     @Published var speakerLayout: SpeakerLayout?
     @Published var pinnedOnTop = false
     @Published var videoAspect = 16.0 / 9.0
@@ -2399,6 +2702,8 @@ final class Playback: ObservableObject {
         }
         return film.url.isFileURL ? film.url.path : film.id
     }
+
+    var liveTextMediaPath: String { primaryMediaPath }
 
     private var playbackTargetPath: String {
         if let bd = activeBluRayTitle, !bd.streamPaths.isEmpty {
@@ -2455,25 +2760,80 @@ final class Playback: ObservableObject {
         tracks.first { $0.kind == "sub" && $0.id == captions }?.isImage ?? false
     }
 
-    /// Routes styled ASS/SSA anime & cinema typography natively through mpv's libass renderer
-    /// (preserving signs, colors, and custom positioning) while keeping clean SRT/VTT in SwiftUI.
-    private var currentTrackUsesMpvSubRenderer: Bool {
-        guard let track = tracks.first(where: { $0.kind == "sub" && $0.id == captions }) else { return false }
-        if track.isImage { return true }
-        let c = track.codec.lowercased()
-        let isStyledASS = (c == "ass" || c == "ssa")
-        return isStyledASS && subPlacementMode != "speaker"
+    private func updateAssPlayRes() {
+        let extra = surface.read("sub-ass-extradata")
+        var w = 384.0
+        var h = 288.0
+        for rawLine in extra.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces).lowercased()
+            if line.hasPrefix("playresx:"), let val = Double(line.dropFirst(9).trimmingCharacters(in: .whitespaces)), val > 0 {
+                w = val
+            } else if line.hasPrefix("playresy:"), let val = Double(line.dropFirst(9).trimmingCharacters(in: .whitespaces)), val > 0 {
+                h = val
+            }
+        }
+        assPlayRes = CGSize(width: w, height: h)
     }
-    private var subtitleStylePrefixes: [String] { ["subMode.", "subSize.", "subPosScreen.", "subPosPicture.", "subBackdrop."] }
+
+    private func parseCueStyle(from rawAss: String) -> EmbeddedSubCueStyle {
+        guard !rawAss.isEmpty else { return EmbeddedSubCueStyle() }
+        var style = EmbeddedSubCueStyle()
+        if rawAss.contains("\\i1") { style.italic = true }
+        if let m = rawAss.firstMatch(of: /\\an([1-9])/), let an = Int(m.1) {
+            style.alignment = an
+        }
+        if let m = rawAss.firstMatch(of: /\\(?:pos|move)\(\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)/),
+           let x = Double(m.1), let y = Double(m.2), assPlayRes.width > 0, assPlayRes.height > 0 {
+            let nx = min(0.94, max(0.06, x / Double(assPlayRes.width)))
+            let ny = min(0.94, max(0.06, y / Double(assPlayRes.height)))
+            style.normPosition = CGPoint(x: nx, y: ny)
+        }
+        return style
+    }
+
+    /// Bitmap tracks (PGS/VobSub) render via mpv; all text tracks (SRT/VTT/ASS/SSA) render crisply
+    /// in SwiftUI with native \pos/\move/\an parsing, avoiding Apple Silicon OpenGL libass atlas corruption.
+    private var currentTrackUsesMpvSubRenderer: Bool {
+        tracks.first(where: { $0.kind == "sub" && $0.id == captions })?.isImage ?? false
+    }
+
+    private var subtitleStylePrefixes: [String] {
+        ["subMode.", "subSize.", "subPosScreen.", "subPosPicture.", "subBackdrop."]
+    }
 
     private func loadSubtitleStyle() {
         let key = film.key
         hasCustomSubtitleStyle = subtitleStylePrefixes.contains { defaults.object(forKey: $0 + key) != nil }
-        subPlacementMode = defaults.string(forKey: "subMode." + key) ?? defaults.string(forKey: "subPlacementMode") ?? "screen"
-        subtitleFontSize = min(64, max(22, defaults.object(forKey: "subSize." + key) as? Int ?? defaults.object(forKey: "size") as? Int ?? 28))
-        subPosPicture = min(100, max(0, defaults.object(forKey: "subPosPicture." + key) as? Double ?? defaults.object(forKey: "subPosPercentPicture") as? Double ?? 4))
-        subPosScreen = min(100, max(0, defaults.object(forKey: "subPosScreen." + key) as? Double ?? defaults.object(forKey: "subPosPercentScreen") as? Double ?? 5))
-        subBackdrop = defaults.object(forKey: "subBackdrop." + key) as? Bool ?? defaults.bool(forKey: "subBackdrop")
+        subPlacementMode = defaults.string(forKey: "subMode." + key)
+            ?? defaults.string(forKey: "subPlacementMode")
+            ?? "screen"
+        subtitleFontSize = min(64, max(22,
+            defaults.object(forKey: "subSize." + key) as? Int
+            ?? defaults.object(forKey: "size") as? Int
+            ?? 28
+        ))
+        subPosPicture = min(100, max(0,
+            defaults.object(forKey: "subPosPicture." + key) as? Double
+            ?? defaults.object(forKey: "subPosPercentPicture") as? Double
+            ?? 4.0
+        ))
+        subPosScreen = min(100, max(0,
+            defaults.object(forKey: "subPosScreen." + key) as? Double
+            ?? defaults.object(forKey: "subPosPercentScreen") as? Double
+            ?? 5.0
+        ))
+        subBackdrop = defaults.object(forKey: "subBackdrop." + key) as? Bool
+            ?? defaults.bool(forKey: "subBackdrop")
+    }
+
+    /// Refreshes global subtitle defaults live if this movie hasn't been given custom per-movie overrides.
+    func reloadGlobalSubtitleStyleIfUnset() {
+        guard !hasCustomSubtitleStyle else { return }
+        loadSubtitleStyle()
+        applyMpvSubtitleStyle()
+        syncNativeSubVisibility()
+        updateSpeakerTracking()
+        updateNativeAppleHDREngine()
     }
 
     func saveSubtitleStyle() {
@@ -2491,7 +2851,9 @@ final class Playback: ObservableObject {
     }
 
     func resetSubtitleStyle() {
-        for prefix in subtitleStylePrefixes { defaults.removeObject(forKey: prefix + film.key) }
+        for prefix in subtitleStylePrefixes {
+            defaults.removeObject(forKey: prefix + film.key)
+        }
         loadSubtitleStyle()
         applyMpvSubtitleStyle()
         syncNativeSubVisibility()
@@ -2523,14 +2885,14 @@ final class Playback: ObservableObject {
         surface.send(["set", "sub-font-size", String(size)])
         surface.send(["set", "sub-margin-y", "0"])
         let position = subPlacementMode == "picture" ? subPosPicture : subPosScreen
-        surface.send(["set", "sub-pos", String(Int((100 - position).rounded()))])
-        surface.send(["set", "sub-back-color", subBackdrop ? "#00000090" : "#00000000"])
+        surface.send(["set", "sub-pos", String(Int((100.0 - position).rounded()))])
+        surface.send(["set", "sub-back-color", subBackdrop ? "#90000000" : "#00000000"])
     }
 
-    /// Starts or stops the lightweight Apple Vision lip-movement loop based on subtitle mode and playback state.
+    /// Starts or stops the lightweight CoreML LR-ASD / Apple Vision lip-movement loop based on subtitle mode and playback state.
     func updateSpeakerTracking() {
         let modeActive = subPlacementMode == "speaker"
-        let hasTextSubs = subsVisible && !captions.isEmpty && captions != "no" && !currentTrackIsImageSub
+        let hasTextSubs = subsVisible && !captions.isEmpty && captions != "no" && !currentTrackUsesMpvSubRenderer
         let shouldRun = started && !finished && !paused && !inPiP && !inAirPlayVideo && modeActive && hasTextSubs
 
         surface.setSpeakerTrackingEnabled(shouldRun)
@@ -2594,7 +2956,7 @@ final class Playback: ObservableObject {
     }
 
     /// Writes a lightweight GPU shader that converts Dolby Vision Profile 5 (IPTPQc2) to BT.2020 PQ
-    /// before mpv's 16-bit BT.2390 tone mapper runs, preventing neon green/purple tint.
+    /// before mpv's 16-bit tone mapper runs, preventing neon green/purple tint.
     private static func dvProfile5ShaderPath() -> String? {
         let file = cache.appendingPathComponent("dv5-ipt-recovery.glsl")
         let source = """
@@ -2653,15 +3015,35 @@ final class Playback: ObservableObject {
         }
     }
 
+    private static let hasSoxr: Bool = {
+        FileManager.default.fileExists(atPath: "/opt/homebrew/opt/libsoxr/lib/libsoxr.dylib")
+            || FileManager.default.fileExists(atPath: "/opt/homebrew/lib/libsoxr.dylib")
+    }()
+
     private func swresampleOption(for device: CoreAudioDevice?) -> String {
-        // ITU-R BS.775 clean downmix: zero LFE clipping across all outputs, gentle center-channel dialogue clarity
-        // on built-in MacBook or mono projector speakers, and pure neutral 0.707 center on headphones/DACs/HDMI.
-        guard let device else { return "lfe_mix_level=0,center_mix_level=0.707,surround_mix_level=0.707" }
+        let soxr = Self.hasSoxr ? ",resampler=soxr,precision=28" : ""
+        guard let device else { return "lfe_mix_level=0,center_mix_level=0.707,surround_mix_level=0.707" + soxr }
         let isSmallOrMonoSpeaker = (device.midiChannels == 1)
             || (!device.isDigitalVideoAudio && !device.isBluetooth && !device.isHeadphones && device.midiChannels <= 2)
-        return isSmallOrMonoSpeaker
+        let base = isSmallOrMonoSpeaker
             ? "lfe_mix_level=0,center_mix_level=0.85,surround_mix_level=0.707"
             : "lfe_mix_level=0,center_mix_level=0.707,surround_mix_level=0.707"
+        return base + soxr
+    }
+
+    private func spdifCodecs(for device: CoreAudioDevice?) -> String {
+        device?.isClassicARC == true ? "ac3,dts,eac3" : "ac3,eac3,truehd"
+    }
+
+    private func shouldUseExclusiveDAC(device: CoreAudioDevice?, bitstream: Bool) -> Bool {
+        guard !bitstream,
+              defaults.object(forKey: "enableDACIntegerMode") as? Bool ?? true,
+              let dev = device else { return false }
+        return dev.transport == "USB" || dev.transport == "Thunderbolt"
+    }
+
+    private var isDSDSource: Bool {
+        ["dsf", "dff"].contains(film.url.pathExtension.lowercased())
     }
 
     /// Chooses an appropriate target contrast floor so SDR projectors avoid dark-scene shadow crush
@@ -2670,12 +3052,14 @@ final class Playback: ObservableObject {
         switch output.displayClass {
         case .projector: return "1800"
         case .sdrExternal: return "2200"
+        case .oledTV, .xdrBuiltIn: return "auto"
         default: return "auto"
         }
     }
 
-    /// Computes optimal HDR->SDR target-peak for the active display class & room brightness,
-    /// reading the Mac's built-in ambient light sensor when Room Brightness is set to Auto.
+    /// Computes optimal HDR->SDR `target-peak` for the active display class & room brightness.
+    /// In mpv's bt.2390/spline tone mapper, a lower `target-peak` lifts midtones brighter (Bright Room)
+    /// and a higher `target-peak` preserves deeper cinema contrast (Dark Room).
     private func resolvedSDRTargetPeak(for output: DisplaySync.OutputProfile) -> (peak: Int, maxBoost: String) {
         let mode = defaults.string(forKey: "hdrBrightness") ?? "auto"
         switch mode {
@@ -2723,19 +3107,25 @@ final class Playback: ObservableObject {
             let previousBitstream = bitstream
             resolvedAudioDevice = route.device
             currentAudioDeviceName = route.device?.name ?? ""
-            guard previousUID != route.device?.uid || previousHeadphones != route.device?.isHeadphones || previousBitstream != route.bitstream else { return }
+            guard previousUID != route.device?.uid
+                || previousHeadphones != route.device?.isHeadphones
+                || previousBitstream != route.bitstream else { return }
+
             bitstream = route.bitstream
+            let exclusiveDAC = shouldUseExclusiveDAC(device: route.device, bitstream: route.bitstream)
             configureHDMIChannelLayout()
             surface.send(["set", "audio-swresample-o", swresampleOption(for: route.device)])
-            surface.send(["set", "coreaudio-change-physical-format", route.matchMIDIFormat ? "yes" : "no"])
+            surface.send(["set", "coreaudio-change-physical-format", (route.matchMIDIFormat || exclusiveDAC) ? "yes" : "no"])
             surface.send(["set", "audio-stream-silence", route.bitstream ? "yes" : "no"])
             surface.send(["set", "audio-wait-open", route.bitstream ? "0.35" : "0"])
             let motionSmoothing = defaults.bool(forKey: "motionSmoothing")
             surface.send(["set", "video-sync", (!route.bitstream || motionSmoothing) ? "display-resample" : "audio"])
             surface.send(["set", "interpolation", (motionSmoothing || (autoCadencePacingActive && !route.bitstream)) ? "yes" : "no"])
-            surface.send(["set", "audio-spdif", route.bitstream ? "ac3,dts,eac3,truehd,dts-hd" : ""])
-            surface.send(["set", "audio-exclusive", route.bitstream ? "yes" : "no"])
-            surface.send(["set", "audio-format", route.bitstream ? "no" : "float"])
+            let spdifVal = route.bitstream ? spdifCodecs(for: route.device) : (exclusiveDAC && isDSDSource && mpvSupportsDoP ? "dsd" : "")
+            surface.send(["set", "audio-spdif", spdifVal])
+            surface.send(["set", "audio-exclusive", (route.bitstream || exclusiveDAC) ? "yes" : "no"])
+            surface.send(["set", "audio-format", (route.bitstream || exclusiveDAC) ? "no" : "float"])
+
             var selectedDevice = "auto"
             if let dev = route.device {
                 for i in 0..<(Int(surface.read("audio-device-list/count")) ?? 0) {
@@ -2743,21 +3133,36 @@ final class Playback: ObservableObject {
                     let name = surface.read(prefix + "name")
                     let desc = surface.read(prefix + "description")
                     if name.hasPrefix("coreaudio/"), desc == dev.name || name.contains(dev.name) || name.contains(dev.uid) {
-                        selectedDevice = route.bitstream ? name.replacingOccurrences(of: "coreaudio/", with: "coreaudio_exclusive/") : name
+                        selectedDevice = (route.bitstream || exclusiveDAC)
+                            ? name.replacingOccurrences(of: "coreaudio/", with: "coreaudio_exclusive/")
+                            : name
                         break
                     }
                 }
             }
             surface.send(["set", "audio-device", selectedDevice])
-            if defaults.object(forKey: "audiodelay." + film.key) == nil {
-                audioDelay = route.device.map { defaults.double(forKey: "deviceAudioDelay." + $0.uid) } ?? 0
-                surface.send(["set", "audio-delay", String(format: "%.3f", audioDelay)])
-            }
+
+            let devBase = route.device.map { defaults.double(forKey: "deviceAudioDelay." + $0.uid) } ?? 0
+            let movieOff = defaults.double(forKey: "movieAudioOffset." + film.key)
+            audioDelay = ((devBase + movieOff) * 1000).rounded() / 1000
+            surface.send(["set", "audio-delay", String(format: "%.3f", audioDelay)])
             applyAudioFilterChain()
             updateSpatialAudioState(forceRestart: true)
             updateAudiophileDAC()
             if showSpecs { refreshSpecs() }
         }
+    }
+
+    /// Re-applies live audio filter/engine settings when toggled in Settings mid-movie.
+    func refreshLiveAudioSettings() {
+        guard started, !finished else { return }
+        applyAudioFilterChain()
+        updateSpatialAudioState()
+        updateAudiophileDAC()
+        if defaults.bool(forKey: "enableLoudnessNorm"), loudnessGain == 0 {
+            startLoudnessAnalysis()
+        }
+        if showSpecs { refreshSpecs() }
     }
 
     /// Automatically routes multichannel 5.1/7.1 and DD+ Atmos audio on AirPods & Beats through
@@ -2794,6 +3199,10 @@ final class Playback: ObservableObject {
                 spatialAudio.stop()
                 spatialAudioMode = .none
                 lastSpatialTrackID = ""
+                if spatialVideoSpeedFactor != 1.0 {
+                    spatialVideoSpeedFactor = 1.0
+                    surface.send(["set", "speed", String(speed)])
+                }
                 surface.send(["set", "mute", muted ? "yes" : "no"])
                 applyAudioFilterChain()
                 if showSpecs { refreshSpecs() }
@@ -2854,15 +3263,13 @@ final class Playback: ObservableObject {
         )
     }
 
-    /// Engages bit-perfect CoreAudio Integer + Hog Mode automatically when playing to an external
-    /// USB or Thunderbolt audiophile DAC, and releases cleanly on unplug or playback close.
+    /// Reports bit-perfect Exclusive Integer / DoP status managed natively by libmpv's `coreaudio_exclusive`
+    /// without double-hogging the USB/Thunderbolt DAC.
     private func updateAudiophileDAC() {
         dacTask?.cancel()
-        let enabled = defaults.object(forKey: "enableDACIntegerMode") as? Bool ?? true
-        guard enabled, !bitstream, !spatialAudioActive, !finished,
-              let dev = resolvedAudioDevice,
-              (dev.transport == "USB" || dev.transport == "Thunderbolt") else {
-            dacController.release()
+        dacController.release()
+        guard shouldUseExclusiveDAC(device: resolvedAudioDevice, bitstream: bitstream),
+              !spatialAudioActive, !finished else {
             if !dacStatus.isEmpty {
                 dacStatus = ""
                 if showSpecs { refreshSpecs() }
@@ -2870,18 +3277,16 @@ final class Playback: ObservableObject {
             return
         }
 
-        let sourceRate = Double(surface.read("audio-params/samplerate"))
-            ?? Double(surface.read("audio-out-params/samplerate"))
+        let outRate = Double(surface.read("audio-out-params/samplerate"))
+            ?? Double(surface.read("audio-params/samplerate"))
             ?? 48000.0
-        let controller = dacController
-        let devID = dev.deviceID
-        dacTask = Task.detached(priority: .utility) { [weak self] in
-            let result = controller.engage(deviceID: devID, preferredSampleRate: sourceRate)
-            await MainActor.run {
-                guard let self, !self.finished else { return }
-                self.dacStatus = result.engaged ? result.summary : ""
-                if self.showSpecs { self.refreshSpecs() }
-            }
+        let rateStr = String(format: "%.1f kHz", outRate / 1000.0).replacingOccurrences(of: ".0 ", with: " ")
+        let nextStatus = (isDSDSource && mpvSupportsDoP)
+            ? "Exclusive DoP · \(rateStr)"
+            : "Exclusive Integer · \(rateStr)"
+        if dacStatus != nextStatus {
+            dacStatus = nextStatus
+            if showSpecs { refreshSpecs() }
         }
     }
 
@@ -2993,7 +3398,7 @@ final class Playback: ObservableObject {
         surface.setEDREnabled(false)
         surface.setColorSpacePQ(false, wideGamut: output.supportsP3)
 
-        // Probe CoreAudio off the main thread so DefuseLoader animates smoothly without a single dropped frame.
+        // Probe CoreAudio off the main thread so MavloLoader animates smoothly without a single dropped frame.
         let storedAudioMode = defaults.string(forKey: "audioMode") ?? (defaults.bool(forKey: "pcm") ? "pcm" : "auto")
         let preferredDevice = defaults.string(forKey: "preferredAudioDevice") ?? "auto"
         let route = await Task.detached(priority: .userInitiated) {
@@ -3016,9 +3421,11 @@ final class Playback: ObservableObject {
         let hideSubs = subtitle == nil && defaults.bool(forKey: "hideSubs")
         subsVisible = !hideSubs
 
+        let av1HW = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
+        let exclusiveDAC = shouldUseExclusiveDAC(device: route.device, bitstream: route.bitstream)
         var options: [String: String] = [
-            "vo": "libmpv", "hwdec": "videotoolbox,videotoolbox-copy",
-            "hwdec-codecs": "all", "hwdec-extra-frames": "8", "vd-lavc-threads": "0",
+            "vo": "libmpv", "opengl-pbo": "no", "hwdec": "videotoolbox,videotoolbox-copy",
+            "hwdec-codecs": av1HW ? "all" : "h264,hevc,vp9,prores,mpeg2video", "hwdec-extra-frames": "8", "vd-lavc-threads": "0",
             "osc": "no", "config": "no",
             "keepaspect": "yes", "keepaspect-window": "no",
             // Content-aware cinema vs. animation scaling, refined 0.6 anti-ringing, 16-bit precision & auto deinterlacing
@@ -3056,14 +3463,14 @@ final class Playback: ObservableObject {
             // 4K UHD remux buffering, zero hidden Dolby DRC, neutral headphone / speaker downmix & CoreAudio integration
             "cache": "yes", "demuxer-max-bytes": "400MiB", "demuxer-max-back-bytes": "100MiB",
             "demuxer-readahead-secs": "30",
-            "audio-channels": "auto-safe", "audio-normalize-downmix": "no",
-            "ad-lavc-downmix": "no", "ad-lavc-o": "drc_scale=0", "volume-max": "100",
+            "audio-channels": "auto-safe", "audio-normalize-downmix": "no", "audio-buffer": "0.5",
+            "ad-lavc-downmix": "no", "ad-lavc-o": "drc_scale=0", "volume-max": "200",
             "audio-pitch-correction": "yes",
             "audio-swresample-o": swresampleOption(for: route.device),
             "audio-stream-silence": route.bitstream ? "yes" : "no",
             "audio-wait-open": route.bitstream ? "0.35" : "0",
-            "audio-exclusive": route.bitstream ? "yes" : "no",
-            "coreaudio-change-physical-format": route.matchMIDIFormat ? "yes" : "no",
+            "audio-exclusive": (route.bitstream || exclusiveDAC) ? "yes" : "no",
+            "coreaudio-change-physical-format": (route.matchMIDIFormat || exclusiveDAC) ? "yes" : "no",
             "video-sync": (!route.bitstream || motionSmoothing) ? "display-resample" : "audio",
             "video-sync-max-video-change": "5",
             // Subtitle defaults
@@ -3073,18 +3480,27 @@ final class Playback: ObservableObject {
             "sub-color": "#FFFFFFFF", "sub-border-color": "#B8000000", "sub-border-size": "1.6",
             "sub-shadow-color": "#80000000", "sub-shadow-offset": "1.2",
             "sub-use-margins": subMode == "picture" ? "no" : "yes",
-            "sub-margin-y": "0", "sub-pos": String(Int((100 - (subMode == "picture" ? subPosPicture : subPosScreen)).rounded())), "sub-align-y": "bottom",
+            "sub-margin-y": "0",
+            "sub-pos": String(Int((100.0 - (subMode == "picture" ? subPosPicture : subPosScreen)).rounded())),
+            "sub-align-y": "bottom",
             "sub-file-paths": "Subs:Subtitles:subs:subtitles",
             "sub-font-size": String(subSize),
             "sub-visibility": "no",
             "secondary-sub-visibility": "no",
             "log-file": cache.appendingPathComponent("playback.log").path
         ]
-        if defaults.bool(forKey: "enableIVTC") { options["vf"] = "lavfi=[pullup]"; options["deinterlace"] = "no" }
+        if defaults.bool(forKey: "enableIVTC") {
+            options["vf"] = "lavfi=[pullup]"
+            options["deinterlace"] = "no"
+        }
         if !alang.isEmpty { options["alang"] = alang }
         if !slang.isEmpty { options["slang"] = slang }
-        // macOS 27 CoreAudio safety: force float PCM on non-bitstream outputs so mono/planar tracks never hit error -50.
-        if !route.bitstream {
+        if route.bitstream {
+            options["audio-spdif"] = spdifCodecs(for: route.device)
+        } else if exclusiveDAC {
+            options["audio-format"] = "no"
+        } else {
+            // macOS 27 CoreAudio safety: force float PCM on non-bitstream outputs so mono/planar tracks never hit error -50.
             options["audio-format"] = "float"
         }
         // Network resilience for Jellyfin / Emby / Plex / WebDAV / M3U / HTTP streams.
@@ -3098,13 +3514,15 @@ final class Playback: ObservableObject {
         if hideSubs { options["sid"] = "no" }
         guard !finished else { return }
 
-        let targetName = (preferredDevice != "auto" || route.bitstream) ? route.device?.name : nil
+        let targetName = (preferredDevice != "auto" || route.bitstream || exclusiveDAC) ? route.device?.name : nil
         let targetPath = playbackTargetPath
-        let startedOK = await withCheckedContinuation { cont in
-            surface.start(targetPath, options: options, audioDevice: targetName, enableBitstream: route.bitstream) { ok in
-                cont.resume(returning: ok)
+        let wantGpuNext = defaults.bool(forKey: "enableGpuNext")
+        let (startedOK, usingGpuNext): (Bool, Bool) = await withCheckedContinuation { cont in
+            surface.start(targetPath, options: options, audioDevice: targetName, enableBitstream: route.bitstream, useGpuNext: wantGpuNext) { ok, usedGN in
+                cont.resume(returning: (ok, usedGN))
             }
         }
+        gpuNextActive = usingGpuNext
         guard startedOK, !finished, !Task.isCancelled else {
             if !finished { close(error: true) }
             return
@@ -3158,8 +3576,10 @@ final class Playback: ObservableObject {
         var audioChannels = 0
         var subPath: String?
         var subFFIndex: Int?
+        var selectedImageSubLang: String?
 
-        for i in 0..<(Int(surface.read("track-list/count")) ?? 0) {
+        let trackCount = Int(surface.read("track-list/count")) ?? 0
+        for i in 0..<trackCount {
             let prefix = "track-list/\(i)/"
             let kind = surface.read(prefix + "type")
             let selected = surface.read(prefix + "selected") == "yes"
@@ -3167,25 +3587,89 @@ final class Playback: ObservableObject {
                 audioFFIndex = Int(surface.read(prefix + "ff-index"))
                 audioCodec = surface.read(prefix + "codec")
                 audioChannels = Int(surface.read(prefix + "demux-channel-count")) ?? 0
-            } else if kind == "sub" && selected && subsVisible && surface.read(prefix + "image") != "yes" {
-                let ext = surface.read(prefix + "external-filename")
-                if !ext.isEmpty { subPath = ext }
-                else { subFFIndex = Int(surface.read(prefix + "ff-index")) }
+            } else if kind == "sub" && selected && subsVisible {
+                if surface.read(prefix + "image") == "yes" {
+                    selectedImageSubLang = surface.read(prefix + "lang").lowercased()
+                } else {
+                    let ext = surface.read(prefix + "external-filename")
+                    if !ext.isEmpty { subPath = ext }
+                    else { subFFIndex = Int(surface.read(prefix + "ff-index")) }
+                }
+            }
+        }
+
+        // If a Blu-ray bitmap PGS/VobSub track is active, first try matching an embedded text track in the same language.
+        if subPath == nil && subFFIndex == nil, let imgLang = selectedImageSubLang {
+            let base = imgLang.split(separator: "-").first.map(String.init) ?? imgLang
+            for i in 0..<trackCount {
+                let prefix = "track-list/\(i)/"
+                guard surface.read(prefix + "type") == "sub",
+                      surface.read(prefix + "image") != "yes" else { continue }
+                let l = surface.read(prefix + "lang").lowercased()
+                let lBase = l.split(separator: "-").first.map(String.init) ?? l
+                if imgLang.isEmpty || l == imgLang || lBase == base {
+                    let ext = surface.read(prefix + "external-filename")
+                    if !ext.isEmpty { subPath = ext }
+                    else { subFFIndex = Int(surface.read(prefix + "ff-index")) }
+                    break
+                }
             }
         }
 
         let targetURL = film.url.isFileURL ? URL(fileURLWithPath: primaryMediaPath) : film.url
+        let vCodec = surface.read("video-codec-name")
+        let isDV = dynamicHDRProfile?.hasDV_RPU == true || surface.read("video-params/dolby-vision") == "yes"
         airPlay.prepare(
             mediaURL: targetURL,
-            videoCodec: surface.read("video-codec-name"),
+            videoCodec: vCodec,
             audioCodec: audioCodec,
             audioFFIndex: audioFFIndex,
             audioChannels: audioChannels,
             subtitlePath: subPath,
             subtitleFFIndex: subFFIndex,
+            isDolbyVision: isDV,
             startSeconds: time,
             totalDuration: duration
         )
+
+        // If Blu-ray PGS had no text fallback locally, silently fetch the top OpenSubtitles text track for AirPlay WebVTT.
+        if subPath == nil && subFFIndex == nil, let imgLang = selectedImageSubLang, let matchID = match?.id {
+            airPlaySubTask?.cancel()
+            let isMovie = film.episode == nil
+            let season = film.season
+            let episode = film.episode
+            let key = film.key
+            let langs = imgLang.isEmpty ? preferredLanguages(forKey: "language") : [imgLang, String(imgLang.prefix(2))]
+            let aIdx = audioFFIndex
+            let aCodec = audioCodec
+            let aCh = audioChannels
+            airPlaySubTask = Task(priority: .userInitiated) { [weak self] in
+                let imdbID: String?
+                if let cached = RatingLookup.cached(id: matchID, movie: isMovie)?.scores.imdbID {
+                    imdbID = cached
+                } else {
+                    imdbID = await RatingLookup.ratings(id: matchID, movie: isMovie).imdbID
+                }
+                guard let self, let imdbID, !Task.isCancelled, !self.finished else { return }
+                let results = await OnlineSubtitleClient.search(imdbID: imdbID, season: season, episode: episode, preferredLangs: langs)
+                guard let best = results.first,
+                      let file = await OnlineSubtitleClient.download(best, filmKey: key),
+                      !Task.isCancelled, !self.finished else { return }
+                self.airPlay.prepare(
+                    mediaURL: targetURL,
+                    videoCodec: vCodec,
+                    audioCodec: aCodec,
+                    audioFFIndex: aIdx,
+                    audioChannels: aCh,
+                    subtitlePath: file.path,
+                    subtitleFFIndex: nil,
+                    isDolbyVision: isDV,
+                    startSeconds: self.time,
+                    totalDuration: self.duration,
+                    forceRestart: true
+                )
+            }
+        }
     }
 
     private func handleAirPlayVideoStateChanged(_ active: Bool) {
@@ -3199,6 +3683,7 @@ final class Playback: ObservableObject {
             dacController.release()
             dacStatus = ""
             updateSpeakerTracking()
+            updateNativeAppleHDREngine()
             let b = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
             let s = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
             surface.setAmbientEnabled(false, brightness: b, spread: s)
@@ -3218,6 +3703,7 @@ final class Playback: ObservableObject {
             updateSpatialAudioState(forceRestart: true)
             updateAudiophileDAC()
             updateSpeakerTracking()
+            updateNativeAppleHDREngine()
             if showSpecs { refreshSpecs() }
         }
     }
@@ -3235,6 +3721,7 @@ final class Playback: ObservableObject {
         updateSpatialAudioState(forceRestart: true)
         updateAudiophileDAC()
         updateSpeakerTracking()
+        updateNativeAppleHDREngine()
         if showSpecs { refreshSpecs() }
     }
 
@@ -3255,7 +3742,7 @@ final class Playback: ObservableObject {
     }
 
     func seek(to target: Double) {
-        let clamped = max(0, min(max(0, duration), target))
+        let clamped = duration > 0 ? max(0, min(duration, target)) : max(0, target)
         pendingSeek = (clamped, Date().addingTimeInterval(0.9))
         time = clamped
         if inAirPlayVideo {
@@ -3287,6 +3774,7 @@ final class Playback: ObservableObject {
         if inAirPlayVideo {
             airPlay.setRate(Float(clamped))
         } else {
+            spatialVideoSpeedFactor = 1.0
             surface.send(["set", "speed", String(clamped)])
             spatialAudio.setRate(Float(clamped))
             updateSpatialAudioState()
@@ -3297,7 +3785,9 @@ final class Playback: ObservableObject {
 
     func setVolume(_ value: Double) {
         guard !bitstream else { return }
-        let clamped = min(100, max(0, value))
+        let maxVol: Double = (inAirPlayVideo || spatialAudioActive) ? 100 : 200
+        let wasBoosted = volume > 100.5
+        let clamped = min(maxVol, max(0, value))
         volume = clamped
         if inAirPlayVideo {
             airPlay.setVolume(Float(clamped / 100.0), muted: muted)
@@ -3305,6 +3795,9 @@ final class Playback: ObservableObject {
             spatialAudio.setVolume(muted ? 0.0 : Float(clamped / 100.0))
         } else {
             surface.send(["set", "volume", String(clamped)])
+            if wasBoosted != (clamped > 100.5) {
+                applyAudioFilterChain()
+            }
         }
     }
 
@@ -3329,26 +3822,69 @@ final class Playback: ObservableObject {
     private func configureHDMIChannelLayout() {
         if !bitstream, let dev = resolvedAudioDevice, dev.isDigitalVideoAudio, dev.midiChannels >= 6 {
             hdmiChannelLayout.apply(deviceID: dev.deviceID, channels: dev.midiChannels)
-        } else { hdmiChannelLayout.restore() }
+        } else {
+            hdmiChannelLayout.restore()
+        }
     }
 
     private func applyAudioFilterChain() {
-        guard !bitstream, !spatialAudioActive else { surface.send(["set", "af", ""]); return }
+        var sourceChannels = 0
+        var sourceCodec = ""
+        for i in 0..<(Int(surface.read("track-list/count")) ?? 0) {
+            let prefix = "track-list/\(i)/"
+            if surface.read(prefix + "type") == "audio", surface.read(prefix + "selected") == "yes" {
+                sourceChannels = Int(surface.read(prefix + "demux-channel-count")) ?? 0
+                sourceCodec = surface.read(prefix + "codec").lowercased()
+                break
+            }
+        }
+
+        if bitstream {
+            let alreadyCompressed = ["ac3", "eac3", "dts"].contains(sourceCodec)
+            if resolvedAudioDevice?.isClassicARC == true && sourceChannels >= 6 && !alreadyCompressed {
+                surface.send(["set", "af", "lavcac3enc=yes:640:3"])
+            } else {
+                surface.send(["set", "af", ""])
+            }
+            return
+        }
+        guard !spatialAudioActive else {
+            surface.send(["set", "af", ""])
+            return
+        }
         var filters = [String]()
         if let dev = resolvedAudioDevice {
-            if dev.midiChannels == 1 { filters.append("highpass=f=110") }
+            if dev.midiChannels == 1 {
+                filters.append("highpass=f=110")
+            }
             if dev.isHeadphones && !dev.isBluetooth {
-                if let eq = AutoEQStore.profile(forDeviceUID: dev.uid) { filters.append(eq.filterString) }
+                if let eq = AutoEQStore.profile(forDeviceUID: dev.uid) {
+                    filters.append(eq.filterString)
+                }
                 switch defaults.string(forKey: "headphoneSpatialMode") ?? "off" {
-                case "crossfeed": filters.append("crossfeed=strength=0.25:range=0.35")
+                case "crossfeed":
+                    filters.append("crossfeed=strength=0.25:range=0.35")
                 case "cinema":
-                    if let sofa = CinemaShaderCatalog.sofaPath() {
+                    if let sofa = CinemaShaderCatalog.effectiveSOFAPath() {
                         let escaped = sofa.replacingOccurrences(of: "'", with: "'\\''")
                         filters.append("sofalizer=sofa='\(escaped)'")
                     } else {
                         filters.append("crossfeed=strength=0.45:range=0.55")
+                        if sofaDownloadTask == nil {
+                            sofaDownloadTask = Task(priority: .utility) { [weak self] in
+                                let path = await CinemaShaderCatalog.ensureBuiltInSOFA()
+                                await MainActor.run {
+                                    guard let self else { return }
+                                    self.sofaDownloadTask = nil
+                                    if path != nil, !self.finished {
+                                        self.applyAudioFilterChain()
+                                    }
+                                }
+                            }
+                        }
                     }
-                default: break
+                default:
+                    break
                 }
             }
             let lfe = defaults.integer(forKey: "lpcmLfeBoost")
@@ -3356,11 +3892,23 @@ final class Playback: ObservableObject {
                 filters.append("anequalizer=c3 f=80 w=150 g=\(max(-10, min(10, lfe)))")
             }
         }
-        if defaults.bool(forKey: "enableLoudnessNorm"), abs(loudnessGain) >= 0.1 { filters.append(String(format: "volume=%.2fdB", loudnessGain)) }
+        if defaults.bool(forKey: "enableLoudnessNorm"), abs(loudnessGain) >= 0.1 {
+            filters.append(String(format: "volume=%.2fdB", loudnessGain))
+        }
         switch audioProfile {
-        case "dialogue": filters.append("highpass=f=120,equalizer=f=2400:width_type=q:width=1.2:g=4.5,acompressor=threshold=-20dB:ratio=2.5:attack=15:release=180")
-        case "night": filters.append("dynaudnorm=f=150:g=15:p=0.9")
-        default: break
+        case "dialogue":
+            if sourceChannels >= 6 && (resolvedAudioDevice?.midiChannels ?? 2) <= 2 {
+                filters.append("pan=stereo|FL=0.50*FL+0.95*FC+0.35*BL+0.35*SL|FR=0.50*FR+0.95*FC+0.35*BR+0.35*SR,highpass=f=100")
+            } else {
+                filters.append("highpass=f=120,equalizer=f=2400:width_type=q:width=1.2:g=4.5,acompressor=threshold=-20dB:ratio=2.5:attack=15:release=180")
+            }
+        case "night":
+            filters.append("lowshelf=f=90:g=-3,dynaudnorm=f=250:g=31:r=0.35:m=8:s=15:c=1")
+        default:
+            break
+        }
+        if volume > 100.5 {
+            filters.append("alimiter=limit=0.95:attack=5:release=50")
         }
         surface.send(["set", "af", filters.isEmpty ? "" : "lavfi=[" + filters.joined(separator: ",") + "]"])
     }
@@ -3368,11 +3916,21 @@ final class Playback: ObservableObject {
     private func startLoudnessAnalysis() {
         guard defaults.bool(forKey: "enableLoudnessNorm"), film.url.isFileURL, !bitstream else { return }
         loudnessTask?.cancel()
-        let key = film.key, path = primaryMediaPath, length = duration
+        sofaDownloadTask?.cancel()
+        airPlaySubTask?.cancel()
+        aiSubTask?.cancel()
+        aiRecapTask?.cancel()
+        aiChaptersTask?.cancel()
+        let key = film.key
+        let path = primaryMediaPath
+        let length = duration
         var index: Int?
         for i in 0..<(Int(surface.read("track-list/count")) ?? 0) {
             let prefix = "track-list/\(i)/"
-            if surface.read(prefix + "type") == "audio", surface.read(prefix + "selected") == "yes" { index = Int(surface.read(prefix + "ff-index")); break }
+            if surface.read(prefix + "type") == "audio", surface.read(prefix + "selected") == "yes" {
+                index = Int(surface.read(prefix + "ff-index"))
+                break
+            }
         }
         loudnessTask = Task { [weak self] in
             let measured = await LoudnessAnalyzer.shared.measure(mediaPath: path, filmKey: key, audioFFIndex: index, duration: length)
@@ -3384,7 +3942,14 @@ final class Playback: ObservableObject {
 
     func setAudioDelay(_ value: Double) {
         audioDelay = (value * 1000).rounded() / 1000
-        defaults.set(audioDelay, forKey: "audiodelay." + film.key)
+        let devBase = resolvedAudioDevice.map { defaults.double(forKey: "deviceAudioDelay." + $0.uid) } ?? 0
+        let movieDelta = ((audioDelay - devBase) * 1000).rounded() / 1000
+        if abs(movieDelta) >= 0.005 {
+            defaults.set(movieDelta, forKey: "movieAudioOffset." + film.key)
+        } else {
+            defaults.removeObject(forKey: "movieAudioOffset." + film.key)
+        }
+        defaults.removeObject(forKey: "audiodelay." + film.key)
         surface.send(["set", "audio-delay", String(format: "%.3f", audioDelay)])
         if spatialAudioActive {
             spatialAudio.seek(to: max(0, time - audioDelay))
@@ -3396,13 +3961,16 @@ final class Playback: ObservableObject {
     }
 
     func resetAudioDelay() {
-        setAudioDelay(0)
+        let devBase = resolvedAudioDevice.map { defaults.double(forKey: "deviceAudioDelay." + $0.uid) } ?? 0
+        setAudioDelay(devBase)
     }
 
     /// Saves the current Audio Sync (Lip-Sync) offset as the automatic baseline for the active audio device
     /// (e.g., HDMI soundbar, Epson projector, or Bluetooth headphones) across all future movies.
     func saveAudioDelayForCurrentDevice() {
         guard let dev = resolvedAudioDevice else { return }
+        defaults.removeObject(forKey: "movieAudioOffset." + film.key)
+        defaults.removeObject(forKey: "audiodelay." + film.key)
         if abs(audioDelay) >= 0.005 {
             defaults.set(audioDelay, forKey: "deviceAudioDelay." + dev.uid)
             showSyncStatus(String(format: "Saved %+dms for %@", Int((audioDelay * 1000).rounded()), dev.name))
@@ -3415,6 +3983,23 @@ final class Playback: ObservableObject {
     func toggleSpecs() {
         showSpecs.toggle()
         if showSpecs { refreshSpecs() }
+    }
+
+    var mainWindow: NSWindow? {
+        pipController.mainWindow
+            ?? surface.window
+            ?? NSApp.mainWindow
+            ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain }
+    }
+
+    private func syncPiPSubtitle() {
+        guard inPiP else { return }
+        let showText = subsVisible && !currentTrackUsesMpvSubRenderer && captions != "no" && !captions.isEmpty
+        pipController.updateSubtitle(
+            showText ? subtitleText : "",
+            italic: subtitleCueStyle.italic,
+            backdrop: subBackdrop
+        )
     }
 
     func togglePiP() {
@@ -3433,6 +4018,7 @@ final class Playback: ObservableObject {
                     let s = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
                     self.surface.setAmbientEnabled(!isActive && !self.fillFrame && self.ambientEnabled, brightness: b, spread: s)
                     self.syncNativeSubVisibility()
+                    self.syncPiPSubtitle()
                     self.updateSpeakerTracking()
                     self.updateNativeAppleHDREngine()
                 }
@@ -3582,13 +4168,13 @@ final class Playback: ObservableObject {
                 for step in stride(from: 10, through: 0, by: -1) {
                     guard !Task.isCancelled else { return }
                     let v = originalVolume * Double(step) / 10.0
-                    surface.send(["set", "volume", String(v)])
+                    setVolume(v)
                     try? await Task.sleep(for: .milliseconds(350))
                 }
             }
-            surface.send(["set", "pause", "yes"])
+            setPausedState(true)
             if !bitstream {
-                surface.send(["set", "volume", String(originalVolume)])
+                setVolume(originalVolume)
             }
             sleepTimerLabel = ""
             showSyncStatus("Sleep timer paused playback")
@@ -3629,7 +4215,10 @@ final class Playback: ObservableObject {
         let inset = cropInset
         let cropH = cropHeight
         showSyncStatus("Scanning on-screen text…")
-        Task.detached(priority: .userInitiated) { [weak self] in
+        let reportStatus: @MainActor @Sendable (String) -> Void = { [weak self] msg in
+            self?.showSyncStatus(msg)
+        }
+        Task.detached(priority: .userInitiated) {
             var vf = [String]()
             if inset > 0 && cropH > inset * 2 {
                 vf.append("crop=iw:\(cropH - 2 * inset):0:\(inset)")
@@ -3649,7 +4238,7 @@ final class Playback: ObservableObject {
             task.standardOutput = pipe
             task.standardError = FileHandle.nullDevice
             do { try task.run() } catch {
-                await MainActor.run { self?.showSyncStatus("Could not read frame") }
+                await reportStatus("Could not read frame")
                 return
             }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -3657,7 +4246,7 @@ final class Playback: ObservableObject {
             guard task.terminationStatus == 0,
                   let nsImg = NSImage(data: data),
                   let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-                await MainActor.run { self?.showSyncStatus("Could not decode frame for OCR") }
+                await reportStatus("Could not decode frame for OCR")
                 return
             }
 
@@ -3671,16 +4260,16 @@ final class Playback: ObservableObject {
                 let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                 await MainActor.run {
                     if joined.isEmpty {
-                        self?.showSyncStatus("No text detected on screen")
+                        reportStatus("No text detected on screen")
                     } else {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(joined, forType: .string)
                         let preview = lines.first.map { String($0.prefix(38)) } ?? "Text"
-                        self?.showSyncStatus("Copied: \"\(preview)\"")
+                        reportStatus("Copied: \"\(preview)\"")
                     }
                 }
             } catch {
-                await MainActor.run { self?.showSyncStatus("Text recognition failed") }
+                await reportStatus("Text recognition failed")
             }
         }
     }
@@ -3842,6 +4431,7 @@ final class Playback: ObservableObject {
         let output = DisplaySync.resolveOutput(for: winScreen)
         let outRes: String = {
             if output.pixelWidth >= 3800 || output.pixelHeight >= 2100 { return "4K" }
+            if output.pixelWidth == 1920 && output.pixelHeight == 1200 { return "1200p" }
             if output.pixelWidth == 1920 || output.pixelHeight == 1080 { return "1080p" }
             if output.pixelWidth == 2560 || output.pixelHeight == 1440 { return "1440p" }
             if output.pixelHeight == 720 { return "720p" }
@@ -3870,6 +4460,7 @@ final class Playback: ObservableObject {
         }()
         let fps = Double(surface.read("container-fps")) ?? Double(surface.read("estimated-vf-fps")) ?? 0
         let fpsStr = fps > 0 ? String(format: "%.3g fps", fps) : ""
+        let cadenceTag = autoCadencePacingActive ? "Oversample 24p" : ""
         let interlaced = surface.read("video-frame-info/interlaced") == "yes" ? "Deinterlaced" : ""
         let profileTag = (match?.genreNames ?? []).contains { $0.caseInsensitiveCompare("Animation") == .orderedSame } ? "Animation" : ""
         let activeAudio = tracks.first { $0.kind == "audio" && $0.id == audio }?.title ?? ""
@@ -3893,7 +4484,7 @@ final class Playback: ObservableObject {
             return "PCM"
         }()
         let speakerTag = (subPlacementMode == "speaker")
-            ? (coreMLSpeakerActive ? "Speaker: CoreML ANE" : "Speaker: AV-Sync")
+            ? (subtitleCueStyle.hasCustomPosition ? "Speaker: Embedded Pos" : (coreMLSpeakerActive ? "Speaker: CoreML ANE" : "Speaker: AV-Sync"))
             : ""
         let dropped = Int(surface.read("frame-drop-count")) ?? 0
         let cacheSec = Int((Double(surface.read("demuxer-cache-duration")) ?? 0).rounded())
@@ -3902,6 +4493,7 @@ final class Playback: ObservableObject {
             cacheSec > 0 ? "Buf: \(cacheSec)s" : nil
         ].compactMap { $0 }.joined(separator: " · ")
         let engine: String = {
+            if gpuNextActive { return "libplacebo Vulkan (gpu-next)" }
             if nativeAppleHDRActive && !nativeHDR.activeLabel.isEmpty {
                 return nativeHDR.activeLabel
             }
@@ -3909,9 +4501,9 @@ final class Playback: ObservableObject {
             let lutSuffix = activeLUTPath != nil ? " · 3D LUT" : ""
             if activeHLGEDR { return String(format: "Metal HLG %.1f×", activeEDRMultiplier) + shaderSuffix + lutSuffix }
             if activePQEDR { return String(format: "Metal EDR %.1f×", activeEDRMultiplier) + shaderSuffix + lutSuffix }
-            return "Metal" + shaderSuffix + lutSuffix
+            return "Metal (\(activeToneMapper))" + shaderSuffix + lutSuffix
         }()
-        streamSpecs = [engine, resBadge, hdr, codec, fpsStr, interlaced, profileTag, activeAudio, outSummary, speakerTag, telemetry]
+        streamSpecs = [engine, resBadge, hdr, codec, fpsStr, cadenceTag, interlaced, profileTag, activeAudio, outSummary, speakerTag, telemetry]
             .filter { !$0.isEmpty }
             .joined(separator: "  ·  ")
     }
@@ -3927,6 +4519,10 @@ final class Playback: ObservableObject {
         }
         let spdifChoices = surface.read("option-info/audio-spdif/choices").lowercased()
         mpvSupportsDoP = spdifChoices.contains("dsd") || spdifChoices.contains("dop")
+        mpvSupportsSubHDRPeak = !surface.read("option-info/sub-hdr-peak/name").isEmpty
+        if isDSDSource && mpvSupportsDoP && shouldUseExclusiveDAC(device: resolvedAudioDevice, bitstream: bitstream) {
+            surface.send(["set", "audio-spdif", "dsd"])
+        }
     }
 
     /// Instantly routes 10-bit H.264 (Hi10P anime, unsupported by VideoToolbox) to multi-threaded CPU decode
@@ -3940,7 +4536,6 @@ final class Playback: ObservableObject {
             surface.send(["set", "hwdec", "no"])
         }
     }
-
 
     private func checkDolbyVisionProfile5(forceMasteringUpdate: Bool = false) {
         let matrix = surface.read("video-params/colormatrix").lowercased()
@@ -3967,11 +4562,28 @@ final class Playback: ObservableObject {
             activePQEDR = usePQEDR
             activeHLGEDR = useHLGEDR
             activeEDRMultiplier = effectiveHeadroom
-            surface.setHDRMastering(displayInfo: dynamicHDRProfile?.displayInfo, contentInfo: dynamicHDRProfile?.contentInfo, minLuma: dynamicHDRProfile?.minLuma ?? minLuma, maxLuma: dynamicHDRProfile?.maxLuma ?? maxLuma, isHLG: useHLGEDR)
+            surface.setHDRMastering(
+                displayInfo: dynamicHDRProfile?.displayInfo,
+                contentInfo: dynamicHDRProfile?.contentInfo,
+                minLuma: dynamicHDRProfile?.minLuma ?? minLuma,
+                maxLuma: dynamicHDRProfile?.maxLuma ?? maxLuma,
+                isHLG: useHLGEDR
+            )
             surface.setColorSpacePQ(usePQEDR, wideGamut: output.supportsP3)
             surface.setEDREnabled(canEDR)
             surface.send(["set", "target-contrast", targetContrastValue(for: output)])
             surface.send(["set", "blend-subtitles", hdrActive ? "video" : "no"])
+            if mpvSupportsSubHDRPeak {
+                surface.send(["set", "sub-hdr-peak", (usePQEDR || useHLGEDR) ? "203" : "auto"])
+            }
+            if dynamicHDRTimeline.isEmpty {
+                if usePQEDR || useHLGEDR {
+                    let fall = dynamicHDRProfile?.maxFALL ?? 100.0
+                    hdrSubtitleDimScale = fall < 60.0 ? 0.86 : 0.91
+                } else {
+                    hdrSubtitleDimScale = hdrActive ? 0.94 : 1.0
+                }
+            }
 
             // ITU-R BT.2408 203-nit SDR reference white scaled by display EDR headroom.
             let edrPeak = min(1600, max(250, Int((effectiveHeadroom * 203.0).rounded())))
@@ -3981,14 +4593,16 @@ final class Playback: ObservableObject {
                 surface.send(["set", "target-trc", "hlg"])
                 surface.send(["set", "target-peak", String(edrPeak)])
                 surface.send(["set", "tone-mapping-max-boost", "1.0"])
-                surface.send(["set", "sub-color", "#C8C8C8FF"])
+                surface.send(["set", "hdr-compute-peak", "no"])
+                surface.send(["set", "sub-color", "#FFC8C8C8"])
             } else if usePQEDR {
                 surface.send(["set", "icc-profile-auto", "no"])
                 surface.send(["set", "target-prim", "bt.2020"])
                 surface.send(["set", "target-trc", "pq"])
                 surface.send(["set", "target-peak", String(edrPeak)])
                 surface.send(["set", "tone-mapping-max-boost", "1.0"])
-                surface.send(["set", "sub-color", "#B8B8B8FF"])
+                surface.send(["set", "hdr-compute-peak", "no"])
+                surface.send(["set", "sub-color", "#FFB8B8B8"])
             } else {
                 let sdrTone = resolvedSDRTargetPeak(for: output)
                 surface.send(["set", "icc-profile-auto", output.isExternal ? "no" : "yes"])
@@ -3997,60 +4611,144 @@ final class Playback: ObservableObject {
                     : (output.supportsP3 ? "display-p3" : "bt.709")])
                 surface.send(["set", "target-trc", output.isExternal ? "bt.1886" : "srgb"])
                 surface.send(["set", "target-peak", String(sdrTone.peak)])
+                let hasDynamicMeta = dynamicHDRProfile?.hasHDR10Plus == true || dynamicHDRProfile?.hasDV_RPU == true
                 surface.send(["set", "tone-mapping-max-boost", hdrActive ? sdrTone.maxBoost : "1.0"])
-                surface.send(["set", "sub-color", hdrActive ? "#DCDCDCDC" : "#F5F5F5FF"])
+                surface.send(["set", "hdr-compute-peak", (hdrActive && !hasDynamicMeta) ? "yes" : "no"])
+                surface.send(["set", "sub-color", hdrActive ? "#FFDCDCDC" : "#FFF5F5F5"])
             }
             if showSpecs { refreshSpecs() }
         }
         if matrix == "dolbyvision" && !dv5ShaderActive {
-            if let shader = Self.dvProfile5ShaderPath() {
+            if Self.dvProfile5ShaderPath() != nil {
                 dv5ShaderActive = true
                 dvProfile5Corrected = true
-                surface.send(["change-list", "glsl-shaders", "set", shader])
                 if showSpecs { refreshSpecs() }
             }
         }
-        if dynamicHDRProfile?.hasHDR10Plus == true || dynamicHDRProfile?.hasDV_RPU == true { surface.send(["set", "hdr-compute-peak", activePQEDR ? "no" : "yes"]) }
         applyVideoShaderChain()
         updateNativeAppleHDREngine()
     }
 
     private func applyVideoShaderChain() {
         let output = DisplaySync.resolveOutput(for: surface.window?.screen ?? NSApp.mainWindow?.screen)
+        let wantUpscale = defaults.bool(forKey: "enableCinemaUpscaling")
         var paths = [String]()
-        if dv5ShaderActive, let shader = Self.dvProfile5ShaderPath() { paths.append(shader) }
-        if defaults.bool(forKey: "enableCinemaUpscaling") {
-            if let shader = CinemaShaderCatalog.cflChromaShaderPath() { paths.append(shader) }
-            if let shader = CinemaShaderCatalog.ssimDownscalerShaderPath() { paths.append(shader) }
-            if let shader = CinemaShaderCatalog.cinemaUpscalerShaderPath() { paths.append(shader) }
+        if dv5ShaderActive, let shader = Self.dvProfile5ShaderPath() {
+            paths.append(shader)
         }
+        // Always enable CfL 4:4:4 chroma reconstruction & perceptual SSim 4K->1080p/1200p downscaling under the hood.
+        if let shader = CinemaShaderCatalog.cflChromaShaderPath() { paths.append(shader) }
+        if let shader = CinemaShaderCatalog.ssimDownscalerShaderPath() { paths.append(shader) }
+        if wantUpscale, let shader = CinemaShaderCatalog.cinemaUpscalerShaderPath() { paths.append(shader) }
+
         if paths != lastShaderPaths {
             surface.send(["change-list", "glsl-shaders", "clr"])
             for path in paths { surface.send(["change-list", "glsl-shaders", "append", path]) }
             lastShaderPaths = paths
         }
-        activeShaderSummary = defaults.bool(forKey: "enableCinemaUpscaling") ? "Cinema Scaling" : ""
+
         let lut = CinemaShaderCatalog.lutPath(for: output.displayID)
-        if lut != activeLUTPath { activeLUTPath = lut; surface.send(["set", "lut", lut ?? ""]) }
+        if lut != activeLUTPath {
+            activeLUTPath = lut
+            surface.send(["set", "lut", lut ?? ""])
+        }
+
         let width = Int32(surface.read("video-params/w")) ?? 0
         let height = Int32(surface.read("video-params/h")) ?? 0
-        let upscale = defaults.bool(forKey: "enableCinemaUpscaling") && width > 0 && height > 0 && Int(width) < output.pixelWidth
-        if upscale != metalFXActive { metalFXActive = upscale; surface.setMetalFX(enabled: upscale, sourceWidth: width, sourceHeight: height) }
+        let upscale = wantUpscale && width > 0 && height > 0 && Int(width) < output.pixelWidth
+        if upscale != metalFXActive {
+            metalFXActive = upscale
+            surface.setMetalFX(enabled: upscale, sourceWidth: width, sourceHeight: height)
+        }
+
+        if upscale {
+            activeShaderSummary = "MetalFX + CfL"
+        } else if width > 0 && Int(width) > output.pixelWidth {
+            activeShaderSummary = "SSim + CfL"
+        } else {
+            activeShaderSummary = "CfL 4:4:4"
+        }
     }
 
+    /// Engages Apple's native VideoToolbox Dolby Vision / HDR10+ pipeline off the main thread
+    /// so starting playback never hitches the UI.
     private func updateNativeAppleHDREngine() {
         let profile = dynamicHDRProfile
         let dynamic = profile?.hasHDR10Plus == true || profile?.hasDV_RPU == true
-        let shouldUse = (defaults.object(forKey: "enableNativeAppleHDR") as? Bool ?? true) && dynamic && (activePQEDR || activeHLGEDR) && film.url.isFileURL && !film.isBluRayDisc && !inPiP && !inAirPlayVideo && abs(speed - 1) < 0.01 && !nativeHDRFailed && !cropped && !currentTrackUsesMpvSubRenderer && subPlacementMode != "speaker"
+        let shouldUse = (defaults.object(forKey: "enableNativeAppleHDR") as? Bool ?? true)
+            && dynamic
+            && (activePQEDR || activeHLGEDR)
+            && film.url.isFileURL
+            && !film.isBluRayDisc
+            && !inPiP
+            && !inAirPlayVideo
+            && abs(speed - 1.0) < 0.01
+            && !nativeHDRFailed
+            && !currentTrackUsesMpvSubRenderer
+            && subPlacementMode != "speaker"
+
         if !shouldUse {
-            if nativeAppleHDRActive { nativeHDR.stop(); nativeAppleHDRActive = false }
+            nativeHDRToken &+= 1
+            nativeHDRTask?.cancel()
+            nativeHDRTask = nil
+            if nativeAppleHDRActive {
+                nativeAppleHDRActive = false
+                let engine = nativeHDR
+                Task.detached(priority: .utility) { engine.stop() }
+                if showSpecs { refreshSpecs() }
+            }
             return
         }
-        guard !nativeAppleHDRActive, started, !finished else { return }
-        nativeAppleHDRActive = nativeHDR.start(mediaPath: primaryMediaPath, isDolbyVision: profile?.hasDV_RPU == true, displayInfo: profile?.displayInfo, contentInfo: profile?.contentInfo, startSeconds: time, paused: paused) { [weak self] in
-            Task { @MainActor in self?.nativeHDRFailed = true; self?.nativeAppleHDRActive = false; self?.nativeHDR.stop() }
+
+        guard !nativeAppleHDRActive, nativeHDRTask == nil, started, !finished else { return }
+        nativeHDRToken &+= 1
+        let token = nativeHDRToken
+        let engine = nativeHDR
+        let path = primaryMediaPath
+        let isDV = profile?.hasDV_RPU == true
+        let dispInfo = profile?.displayInfo
+        let contInfo = profile?.contentInfo
+        let startSec = time
+        let startPaused = paused
+        let fill = fillFrame
+
+        nativeHDRTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let ok = engine.start(
+                mediaPath: path,
+                isDolbyVision: isDV,
+                displayInfo: dispInfo,
+                contentInfo: contInfo,
+                startSeconds: startSec,
+                paused: startPaused
+            ) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.nativeHDRFailed = true
+                    self.nativeAppleHDRActive = false
+                    Task.detached(priority: .utility) { engine.stop() }
+                    if self.showSpecs { self.refreshSpecs() }
+                }
+            }
+            await MainActor.run {
+                guard let self else {
+                    if ok { engine.stop() }
+                    return
+                }
+                self.nativeHDRTask = nil
+                guard !Task.isCancelled, !self.finished, self.nativeHDRToken == token else {
+                    if ok { Task.detached(priority: .utility) { engine.stop() } }
+                    return
+                }
+                if ok {
+                    self.nativeAppleHDRActive = true
+                    engine.setFillFrame(fill)
+                    engine.syncToMasterClock(self.time, paused: self.paused)
+                } else {
+                    self.nativeHDRFailed = true
+                }
+                if self.showSpecs { self.refreshSpecs() }
+            }
         }
-        if nativeAppleHDRActive { nativeHDR.setFillFrame(fillFrame) } else { nativeHDRFailed = true }
     }
 
     private func checkBlackScreenWatchdog() {
@@ -4066,7 +4764,7 @@ final class Playback: ObservableObject {
         if active && sleepActivity == nil {
             sleepActivity = ProcessInfo.processInfo.beginActivity(
                 options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiatedAllowingIdleSystemSleep],
-                reason: "Defuse cinema playback"
+                reason: "Mavlo cinema playback"
             )
         } else if !active, let token = sleepActivity {
             ProcessInfo.processInfo.endActivity(token)
@@ -4088,6 +4786,7 @@ final class Playback: ObservableObject {
         if !subsVisible { subtitleText = "" }
         syncNativeSubVisibility()
         updateSpeakerTracking()
+        updateNativeAppleHDREngine()
     }
 
     func cycleSubtitleTrack() {
@@ -4111,11 +4810,12 @@ final class Playback: ObservableObject {
 
     private func syncNativeSubVisibility() {
         let hasActiveSub = subsVisible && captions != "no" && !captions.isEmpty
-        let showInMpv = hasActiveSub && (currentTrackUsesMpvSubRenderer || inPiP)
+        let showInMpv = hasActiveSub && currentTrackUsesMpvSubRenderer
         surface.send(["set", "sub-visibility", showInMpv ? "yes" : "no"])
         if showInMpv && !subtitleText.isEmpty {
             subtitleText = ""
         }
+        syncPiPSubtitle()
     }
 
     private func tick() {
@@ -4128,6 +4828,7 @@ final class Playback: ObservableObject {
                 loadedAt = Date()
                 chapters = (Int(surface.read("chapters")) ?? 0) > 0
                 refreshChapters()
+                refreshEditions()
                 if let subtitle {
                     subsVisible = true
                     surface.send(["sub-add", subtitle.path, "select"])
@@ -4135,6 +4836,7 @@ final class Playback: ObservableObject {
                 refreshTracks()
                 applyPreferredAudio()
                 applySavedSubtitleAndAudioDelay()
+                applySmartForcedSubtitles()
                 applyMpvSubtitleStyle()
                 syncNativeSubVisibility()
                 maybeAutoFetchMissingSubtitles()
@@ -4147,7 +4849,7 @@ final class Playback: ObservableObject {
                 syncNativeSubVisibility()
                 updateNativeAppleHDREngine()
                 updateSpeakerTracking()
-                updateSpatialAudioState(forceRestart: true)
+                updateSpatialAudioState(forceRestart: false)
                 updateAudiophileDAC()
                 maybeAutoSync()
                 if showSpecs { refreshSpecs() }
@@ -4200,6 +4902,7 @@ final class Playback: ObservableObject {
         readTime()
         readVideoAspect()
         if !debandChecked { checkAutoDeband() }
+        if !bwdifApplied { checkAutoBWDIF() }
         if !refreshSynced { checkRefreshRate() }
         if !segmentsLoaded && duration > 30 { loadSkipSegments() }
         if !letterboxStarted && !letterboxVerified && duration > 0 { checkLetterbox() }
@@ -4209,8 +4912,9 @@ final class Playback: ObservableObject {
             let dur = duration
             let inset = cropInset
             let h = cropHeight
+            let hdrFlag = isHDR
             prewarmTask = Task(priority: .utility) {
-                await ThumbnailPreviewer.shared.prewarm(for: f, duration: dur, cropInset: inset, cropHeight: h)
+                await ThumbnailPreviewer.shared.prewarm(for: f, duration: dur, cropInset: inset, cropHeight: h, isHDR: hdrFlag)
             }
         }
         let isPaused = surface.read("pause") == "yes"
@@ -4227,10 +4931,40 @@ final class Playback: ObservableObject {
             report(paused ? "pause" : "start", percent)
         }
         if spatialAudioActive {
-            spatialAudio.syncToVideoTime(max(0, time - audioDelay), paused: paused)
+            let expectedAudio = max(0, time - audioDelay)
+            spatialAudio.syncToVideoTime(expectedAudio, paused: paused)
+            if !paused, pendingSeek == nil, let audioNow = spatialAudio.currentAudioTime() {
+                let drift = audioNow - expectedAudio
+                let desiredFactor: Double
+                if abs(drift) > 0.06 && abs(drift) < 1.5 {
+                    desiredFactor = drift > 0 ? 1.005 : 0.995
+                } else if abs(drift) < 0.025 {
+                    desiredFactor = 1.0
+                } else {
+                    desiredFactor = spatialVideoSpeedFactor
+                }
+                if abs(desiredFactor - spatialVideoSpeedFactor) > 0.0005 {
+                    spatialVideoSpeedFactor = desiredFactor
+                    surface.send(["set", "speed", String(format: "%.4f", speed * desiredFactor)])
+                }
+            }
         }
         if nativeAppleHDRActive { nativeHDR.syncToMasterClock(time, paused: paused) }
         updateDynamicHDRForCurrentTime()
+        if isHDR && Date().timeIntervalSince(lastEDRCheckAt) >= 2.0 {
+            lastEDRCheckAt = Date()
+            let winScreen = surface.window?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
+            let liveHeadroom = DisplaySync.resolveOutput(for: winScreen).edrHeadroom
+            if abs(liveHeadroom - activeEDRMultiplier) >= 0.25 {
+                checkDolbyVisionProfile5()
+            }
+        }
+        if !creditsCompletedSent,
+           let cred = segments.first(where: { $0.kind == .credits }),
+           time >= cred.start {
+            creditsCompletedSent = true
+            report("credits", 100)
+        }
         if Date().timeIntervalSince(savedAt) >= 3 {
             savedAt = Date()
             nowPlaying.update(time: time, duration: duration, paused: paused)
@@ -4244,16 +4978,29 @@ final class Playback: ObservableObject {
 
         if subsVisible && !currentTrackUsesMpvSubRenderer && captions != "no" && !captions.isEmpty {
             let text = surface.read("sub-text").trimmingCharacters(in: .whitespacesAndNewlines)
-            if text != subtitleText { subtitleText = text }
-        } else if !subtitleText.isEmpty {
-            subtitleText = ""
+            if text != subtitleText {
+                subtitleText = text
+                let rawAss = text.isEmpty ? "" : surface.read("sub-text/ass")
+                subtitleRawAss = rawAss
+                subtitleCueStyle = text.isEmpty ? EmbeddedSubCueStyle() : parseCueStyle(from: rawAss)
+                syncPiPSubtitle()
+            }
+        } else {
+            let cleared = !subtitleText.isEmpty
+            if cleared { subtitleText = ""; subtitleRawAss = "" }
+            if subtitleCueStyle != EmbeddedSubCueStyle() { subtitleCueStyle = EmbeddedSubCueStyle() }
+            if cleared { syncPiPSubtitle() }
         }
 
         if secondaryCaptions != "no" && !secondaryCaptions.isEmpty {
             let secText = surface.read("secondary-sub-text").trimmingCharacters(in: .whitespacesAndNewlines)
-            if secText != secondarySubtitleText { secondarySubtitleText = secText }
+            if secText != secondarySubtitleText {
+                secondarySubtitleText = secText
+                secondarySubtitleRawAss = secText.isEmpty ? "" : surface.read("secondary-sub-text/ass")
+            }
         } else if !secondarySubtitleText.isEmpty {
             secondarySubtitleText = ""
+            secondarySubtitleRawAss = ""
         }
 
         if defaults.bool(forKey: "autoSkipIntro"),
@@ -4309,6 +5056,18 @@ final class Playback: ObservableObject {
         chapters = !marks.isEmpty
     }
 
+    private func checkAutoBWDIF() {
+        guard !defaults.bool(forKey: "enableIVTC") else {
+            bwdifApplied = true
+            return
+        }
+        guard surface.read("video-frame-info/interlaced") == "yes" else { return }
+        bwdifApplied = true
+        surface.send(["set", "deinterlace", "no"])
+        surface.send(["vf", "add", "lavfi=[bwdif=mode=send_frame:parity=auto:deint=interlaced]"])
+        if showSpecs { refreshSpecs() }
+    }
+
     private func checkAutoDeband() {
         let fmt = surface.read("video-params/pixelformat").lowercased()
         guard !fmt.isEmpty else { return }
@@ -4325,7 +5084,11 @@ final class Playback: ObservableObject {
     }
 
     private func checkRefreshRate() {
-        guard defaults.object(forKey: "matchRefreshRate") as? Bool ?? true else { refreshSynced = true; return }
+        guard defaults.object(forKey: "matchRefreshRate") as? Bool ?? true else {
+            refreshSynced = true
+            applySmartCadencePacing(exactRefreshMatched: true)
+            return
+        }
         let fps = Double(surface.read("container-fps")) ?? Double(surface.read("estimated-vf-fps")) ?? 0
         guard fps >= 20 else { return }
         refreshSynced = true
@@ -4343,6 +5106,7 @@ final class Playback: ObservableObject {
         let needOversample = matchEnabled && !exactRefreshMatched && !userSmoothing && !bitstream
         autoCadencePacingActive = needOversample
         if userSmoothing {
+            surface.send(["set", "video-sync", "display-resample"])
             surface.send(["set", "interpolation", "yes"])
             surface.send(["set", "tscale", "oversample"])
         } else if needOversample {
@@ -4350,12 +5114,13 @@ final class Playback: ObservableObject {
             surface.send(["set", "interpolation", "yes"])
             surface.send(["set", "tscale", "oversample"])
         } else {
+            surface.send(["set", "video-sync", bitstream ? "audio" : "display-resample"])
             surface.send(["set", "interpolation", "no"])
         }
     }
 
-
     func updateDisplayEffects() {
+        guard started, !finished else { return }
         let win = surface.window ?? NSApp.mainWindow
         let blackout = defaults.object(forKey: "blackoutOtherScreens") as? Bool ?? true
         screenBlackout.update(enabled: blackout, activeWindow: win)
@@ -4366,6 +5131,9 @@ final class Playback: ObservableObject {
                 let exact = displaySync.match(fps: fps, on: win?.screen, fullScreen: fullScreen)
                 applySmartCadencePacing(exactRefreshMatched: exact)
             }
+        } else {
+            displaySync.restore()
+            applySmartCadencePacing(exactRefreshMatched: true)
         }
         checkDolbyVisionProfile5(forceMasteringUpdate: true)
         if showSpecs { refreshSpecs() }
@@ -4472,14 +5240,16 @@ final class Playback: ObservableObject {
     }
 
     private func applySavedSubtitleAndAudioDelay() {
-        let savedAudioDelay: Double
-        if defaults.object(forKey: "audiodelay." + film.key) != nil {
-            savedAudioDelay = defaults.double(forKey: "audiodelay." + film.key)
-        } else if let uid = resolvedAudioDevice?.uid {
-            savedAudioDelay = defaults.double(forKey: "deviceAudioDelay." + uid)
+        let devBase = resolvedAudioDevice.map { defaults.double(forKey: "deviceAudioDelay." + $0.uid) } ?? 0
+        let movieOff: Double
+        if defaults.object(forKey: "movieAudioOffset." + film.key) != nil {
+            movieOff = defaults.double(forKey: "movieAudioOffset." + film.key)
+        } else if defaults.object(forKey: "audiodelay." + film.key) != nil {
+            movieOff = defaults.double(forKey: "audiodelay." + film.key) - devBase
         } else {
-            savedAudioDelay = 0
+            movieOff = 0
         }
+        let savedAudioDelay = ((devBase + movieOff) * 1000).rounded() / 1000
         if abs(savedAudioDelay) >= 0.005 {
             audioDelay = savedAudioDelay
             surface.send(["set", "audio-delay", String(format: "%.3f", savedAudioDelay)])
@@ -4542,15 +5312,21 @@ final class Playback: ObservableObject {
         }
     }
 
+    // MARK: - Letterbox Cropping, Track Selection & Subtitle Sync
+
     private func applyCropFilter(width: Int, height: Int, inset: Int) {
         surface.send(["set", "video-crop", "\(width)x\(height - 2 * inset)+0+\(inset)"])
         cropHeight = height
         cropInset = inset
         cropped = true
+        updateNativeAppleHDREngine()
     }
 
     private func checkLetterbox() {
-        guard film.url.isFileURL, !defaults.bool(forKey: "keepBlackBars") else { letterboxStarted = true; return }
+        guard film.url.isFileURL, !defaults.bool(forKey: "keepBlackBars") else {
+            letterboxStarted = true
+            return
+        }
         let width = preCroppedWidth ?? Int(surface.read("video-dec-params/w")) ?? Int(surface.read("video-params/w")) ?? 0
         let height = preCroppedHeight ?? Int(surface.read("video-dec-params/h")) ?? Int(surface.read("video-params/h")) ?? 0
         guard width >= 160, height >= 120 else { return }
@@ -4559,7 +5335,13 @@ final class Playback: ObservableObject {
         let currentFilm = film
         let length = duration
         letterboxTask = Task(priority: .background) { [weak self] in
-            let verified = await Letterbox.shared.verifyInset(for: currentFilm, stream: index, width: width, height: height, duration: length)
+            let verified = await Letterbox.shared.verifyInset(
+                for: currentFilm,
+                stream: index,
+                width: width,
+                height: height,
+                duration: length
+            )
             guard let self, !Task.isCancelled, !finished, !defaults.bool(forKey: "keepBlackBars") else { return }
             letterboxVerified = true
             if verified > 0 && verified <= height / 4 {
@@ -4584,6 +5366,7 @@ final class Playback: ObservableObject {
         surface.send(["set", "video-crop", ""])
         cropInset = 0
         cropped = false
+        updateNativeAppleHDREngine()
     }
 
     private func readTime() {
@@ -4621,11 +5404,21 @@ final class Playback: ObservableObject {
             let label = kind == "audio"
                 ? TrackFormatter.audioLabel(lang: lang, title: rawTitle, codec: codec, channels: channels, fallbackID: id)
                 : TrackFormatter.subtitleLabel(lang: lang, title: rawTitle, forced: forced, fallbackID: id)
-            list.append(Track(id: id, title: label, kind: kind, lang: lang, rawTitle: rawTitle, codec: codec, isImage: isImage, isForced: forced))
+            list.append(Track(
+                id: id,
+                title: label,
+                kind: kind,
+                lang: lang,
+                rawTitle: rawTitle,
+                codec: codec,
+                isImage: isImage,
+                isForced: forced
+            ))
         }
         tracks = list
         audio = surface.read("aid")
         captions = surface.read("sid")
+        updateAssPlayRes()
         if let delay = Double(surface.read("sub-delay")) { subDelay = delay }
     }
 
@@ -4660,12 +5453,14 @@ final class Playback: ObservableObject {
             applyStoredSubDelay(for: id)
             syncNativeSubVisibility()
             updateSpeakerTracking()
+            updateNativeAppleHDREngine()
         }
     }
 
     func adjustVolume(by delta: Double) {
         guard !bitstream else { return }
-        let next = min(100, max(0, (volume + delta).rounded()))
+        let maxVol: Double = (inAirPlayVideo || spatialAudioActive) ? 100 : 200
+        let next = min(maxVol, max(0, (volume + delta).rounded()))
         guard abs(next - volume) >= 1 else { return }
         setVolume(next)
         showSyncStatus("Volume \(Int(next))%")
@@ -4791,6 +5586,269 @@ final class Playback: ObservableObject {
         }
     }
 
+    func loadExternalAudio(_ url: URL) {
+        surface.send(["audio-add", url.path, "select"])
+        showSyncStatus("Loaded audio: " + url.lastPathComponent)
+    }
+
+    func addAudioTrack() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = ["mka", "ac3", "eac3", "dts", "flac", "aac", "m4a", "mp3", "opus", "wav", "ogg"].compactMap { UTType(filenameExtension: $0) }
+        if panel.runModal() == .OK, let url = panel.url {
+            loadExternalAudio(url)
+        }
+    }
+
+    func setAspectOverride(_ value: String) {
+        aspectOverride = value
+        surface.send(["set", "video-aspect-override", value == "auto" ? "-1" : value])
+        showSyncStatus(value == "auto" ? "Aspect Ratio: Auto" : "Aspect Ratio: \(value)")
+    }
+
+    func rotateVideo90() {
+        videoRotation = (videoRotation + 90) % 360
+        surface.send(["set", "video-rotate", String(videoRotation)])
+        showSyncStatus(videoRotation == 0 ? "Rotation: 0°" : "Rotation: \(videoRotation)°")
+    }
+
+    func applyPictureAdjustments() {
+        surface.send(["set", "brightness", String(Int(picBrightness.rounded()))])
+        surface.send(["set", "contrast", String(Int(picContrast.rounded()))])
+        surface.send(["set", "saturation", String(Int(picSaturation.rounded()))])
+        surface.send(["set", "gamma", String(Int(picGamma.rounded()))])
+    }
+
+    func resetPictureAdjustments() {
+        aspectOverride = "auto"
+        videoRotation = 0
+        picBrightness = 0
+        picContrast = 0
+        picSaturation = 0
+        picGamma = 0
+        surface.send(["set", "video-aspect-override", "-1"])
+        surface.send(["set", "video-rotate", "0"])
+        applyPictureAdjustments()
+        showSyncStatus("Picture adjustments reset")
+    }
+
+    private func refreshEditions() {
+        let count = Int(surface.read("edition-list/count")) ?? 0
+        guard count > 1 else { editions = []; return }
+        var list = [(id: Int, title: String)]()
+        for i in 0..<count {
+            let t = surface.read("edition-list/\(i)/title").trimmingCharacters(in: .whitespacesAndNewlines)
+            list.append((i, t.isEmpty ? "Edition \(i + 1)" : t))
+        }
+        editions = list
+        currentEdition = Int(surface.read("current-edition")) ?? 0
+    }
+
+    func chooseEdition(_ id: Int) {
+        currentEdition = id
+        surface.send(["set", "edition", String(id)])
+        showSyncStatus(editions.first(where: { $0.id == id })?.title ?? "Switched edition")
+    }
+
+    func activeSubtitleSource() -> (path: String?, ffIndex: Int?, audioFFIndex: Int?, audioChannels: Int) {
+        var subPath: String?
+        var subIdx: Int?
+        var audioIdx: Int?
+        var audioCh = 2
+        for i in 0..<(Int(surface.read("track-list/count")) ?? 0) {
+            let k = "track-list/\(i)/"
+            let kind = surface.read(k + "type")
+            let sel = surface.read(k + "selected") == "yes"
+            if kind == "audio" && sel {
+                audioIdx = Int(surface.read(k + "ff-index"))
+                audioCh = Int(surface.read(k + "demux-channel-count")) ?? 2
+            } else if kind == "sub" && sel && surface.read(k + "image") != "yes" {
+                let ext = surface.read(k + "external-filename")
+                if !ext.isEmpty { subPath = ext }
+                else { subIdx = Int(surface.read(k + "ff-index")) }
+            }
+        }
+        return (subPath, subIdx, audioIdx, audioCh)
+    }
+
+    func generateAISubtitles() {
+        guard !aiGeneratingSubs, film.url.isFileURL else { return }
+        aiSubTask?.cancel()
+        aiGeneratingSubs = true
+        let src = activeSubtitleSource()
+        let path = primaryMediaPath
+        let key = film.key
+        let langTag = preferredLanguages(forKey: "language").first ?? "en"
+        let localeMap: [String: String] = [
+            "eng": "en-US", "en": "en-US", "spa": "es-ES", "es": "es-ES",
+            "fre": "fr-FR", "fra": "fr-FR", "fr": "fr-FR", "ger": "de-DE", "deu": "de-DE", "de": "de-DE",
+            "ita": "it-IT", "it": "it-IT", "por": "pt-BR", "pt": "pt-BR",
+            "jpn": "ja-JP", "ja": "ja-JP", "kor": "ko-KR", "ko": "ko-KR",
+            "chi": "zh-CN", "zho": "zh-CN", "zh": "zh-CN"
+        ]
+        let localeID = localeMap[langTag] ?? Locale.current.identifier
+        let reportStatus: @MainActor @Sendable (String) -> Void = { [weak self] msg in
+            self?.showSyncStatus(msg)
+        }
+        aiSubTask = Task(priority: .userInitiated) { [weak self] in
+            let url = await OnDeviceSubtitleGenerator.shared.generate(
+                mediaPath: path,
+                filmKey: key,
+                audioFFIndex: src.audioFFIndex,
+                sourceChannels: src.audioChannels,
+                localeIdentifier: localeID,
+                onStatus: { msg in Task { @MainActor in reportStatus(msg) } }
+            )
+            await MainActor.run {
+                guard let self, !self.finished else { return }
+                self.aiGeneratingSubs = false
+                if let url {
+                    self.loadExternalSubtitle(url)
+                }
+            }
+        }
+    }
+
+    func performOfflineTranslation(session: TranslationSession, targetCode: String, asDual: Bool) async {
+        guard !aiTranslatingSubs else { return }
+        aiTranslatingSubs = true
+        defer { aiTranslatingSubs = false }
+        let src = activeSubtitleSource()
+        showSyncStatus("Preparing subtitles for offline translation…")
+        let cues = await SubtitleCueIO.loadCues(mediaPath: primaryMediaPath, subPath: src.path, subFFIndex: src.ffIndex)
+        guard !cues.isEmpty else {
+            showSyncStatus("No text subtitle track to translate")
+            return
+        }
+
+        let safeTarget = targetCode.filter { $0.isLetter || $0.isNumber || $0 == "-" }
+        let destURL = cache.appendingPathComponent("trans-\(film.key)-\(safeTarget).srt")
+        if !FileManager.default.fileExists(atPath: destURL.path) {
+            var translated = [SubtitleCueItem]()
+            translated.reserveCapacity(cues.count)
+            let total = cues.count
+            for (idx, cue) in cues.enumerated() {
+                if Task.isCancelled || finished { return }
+                if idx % 40 == 0 {
+                    showSyncStatus("Translating offline (\(Int(Double(idx) / Double(max(1, total)) * 100))%)…")
+                }
+                do {
+                    let resp = try await session.translate(cue.text)
+                    translated.append(SubtitleCueItem(start: cue.start, end: cue.end, text: resp.targetText))
+                } catch {
+                    translated.append(cue)
+                }
+            }
+            do {
+                try SubtitleCueIO.writeSRT(translated, to: destURL)
+            } catch {
+                showSyncStatus("Could not save translated subtitles")
+                return
+            }
+        }
+
+        if asDual {
+            let originalSid = captions
+            surface.send(["sub-add", destURL.path, "select"])
+            try? await Task.sleep(for: .milliseconds(200))
+            if !originalSid.isEmpty && originalSid != "no" {
+                chooseSecondarySubtitle(originalSid)
+            }
+            showSyncStatus("Dual translated subtitles ready")
+        } else {
+            loadExternalSubtitle(destURL)
+            showSyncStatus("Loaded offline translation")
+        }
+    }
+
+    func generateCatchMeUp() {
+        guard !aiRecapBusy else { return }
+        aiRecapTask?.cancel()
+        aiRecapBusy = true
+        let src = activeSubtitleSource()
+        let title = match?.title ?? match?.name ?? film.title
+        let path = primaryMediaPath
+        let nowSec = time
+        showSyncStatus("Building spoiler-free recap…")
+        aiRecapTask = Task(priority: .userInitiated) { [weak self] in
+            let summary = await OnDeviceCinemaAI.shared.catchMeUp(
+                title: title,
+                mediaPath: path,
+                subPath: src.path,
+                subFFIndex: src.ffIndex,
+                upToSeconds: nowSec
+            )
+            await MainActor.run {
+                guard let self, !self.finished else { return }
+                self.aiRecapBusy = false
+                self.aiRecapText = summary
+                self.showRecapSheet = true
+            }
+        }
+    }
+
+    func nameGenericChaptersWithAI() {
+        guard !aiChaptersBusy, !chapterMarks.isEmpty else { return }
+        aiChaptersTask?.cancel()
+        aiChaptersBusy = true
+        let src = activeSubtitleSource()
+        let currentChapters = chapterMarks
+        let path = primaryMediaPath
+        showSyncStatus("Naming chapters on-device…")
+        aiChaptersTask = Task(priority: .userInitiated) { [weak self] in
+            let renamed = await OnDeviceCinemaAI.shared.nameGenericChapters(
+                chapters: currentChapters,
+                mediaPath: path,
+                subPath: src.path,
+                subFFIndex: src.ffIndex
+            )
+            await MainActor.run {
+                guard let self, !self.finished else { return }
+                self.aiChaptersBusy = false
+                if let renamed {
+                    self.chapterMarks = renamed
+                    self.showSyncStatus("Chapters named with Apple Intelligence")
+                } else {
+                    self.showSyncStatus("Could not name chapters (need text subs & Apple Intelligence)")
+                }
+            }
+        }
+    }
+
+    private func applySmartForcedSubtitles() {
+        guard defaults.bool(forKey: "smartForcedSubs"),
+              subtitle == nil,
+              defaults.string(forKey: "sub." + film.key) == nil else { return }
+        let prefs = preferredLanguages(forKey: "language")
+        guard !prefs.isEmpty else { return }
+        let activeAudioLang = tracks.first(where: { $0.kind == "audio" && $0.id == audio })?.lang.lowercased() ?? ""
+        let audioBase = activeAudioLang.split(separator: "-").first.map(String.init) ?? activeAudioLang
+        let audioMatchesPref = !activeAudioLang.isEmpty && (prefs.contains(activeAudioLang) || prefs.contains(audioBase))
+        let subTracks = tracks.filter { $0.kind == "sub" }
+
+        func matchesPref(_ t: Track) -> Bool {
+            let l = t.lang.lowercased()
+            let b = l.split(separator: "-").first.map(String.init) ?? l
+            return prefs.contains(l) || prefs.contains(b)
+        }
+
+        if audioMatchesPref {
+            if let forced = subTracks.first(where: { $0.isForced && matchesPref($0) }) {
+                subsVisible = true
+                captions = forced.id
+                surface.send(["set", "sid", forced.id])
+            } else {
+                subsVisible = false
+                captions = "no"
+                surface.send(["set", "sid", "no"])
+            }
+        } else if let full = subTracks.first(where: { !$0.isForced && matchesPref($0) }) {
+            subsVisible = true
+            captions = full.id
+            surface.send(["set", "sid", full.id])
+        }
+        syncNativeSubVisibility()
+    }
+
     func addSubtitle() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"].compactMap { UTType(filenameExtension: $0) }
@@ -4805,6 +5863,9 @@ final class Playback: ObservableObject {
         routeMonitor.stop()
         routeChangeTask?.cancel()
         dynamicHDRTask?.cancel()
+        nativeHDRToken &+= 1
+        nativeHDRTask?.cancel()
+        nativeHDRTask = nil
         dacTask?.cancel()
         airPlay.stop()
         inAirPlayVideo = false
@@ -4815,11 +5876,15 @@ final class Playback: ObservableObject {
         dacStatus = ""
         speakerTask?.cancel()
         surface.setSpeakerTrackingEnabled(false)
-        Task { await AudioSpeechEnvelope.shared.reset(); await NativeMFCCExtractor.shared.reset() }
+        Task {
+            await AudioSpeechEnvelope.shared.reset()
+            await NativeMFCCExtractor.shared.reset()
+        }
         loudnessTask?.cancel()
         hdmiChannelLayout.restore()
+        nativeAppleHDRActive = false
         nativeHDR.stop()
-        pipController.exit()
+        pipController.exit(immediate: true)
         if pinnedOnTop {
             pinnedOnTop = false
             (surface.window ?? NSApp.mainWindow)?.level = .normal
@@ -4838,7 +5903,7 @@ final class Playback: ObservableObject {
         nowPlaying.detach()
         screenBlackout.clear()
         displaySync.restore()
-        let position = completed ? 100 : percent
+        let position = (completed || creditsCompletedSent) ? 100 : percent
         surface.shutdown()
         if error { report("error", position) }
         else if started { report("stop", position) }
@@ -4958,6 +6023,7 @@ private struct ScrubPreviewCard: View {
     let time: Double
     let cropInset: Int
     let cropHeight: Int
+    let isHDR: Bool
     let chapter: String?
 
     @State private var image: NSImage?
@@ -4984,7 +6050,7 @@ private struct ScrubPreviewCard: View {
                             .scaledToFit()
                             .frame(maxWidth: cardW, maxHeight: 112)
                     } else {
-                        DefuseLoader(size: 24)
+                        MavloLoader(size: 24)
                             .frame(width: cardW, height: 96)
                     }
                 }
@@ -5010,7 +6076,7 @@ private struct ScrubPreviewCard: View {
         .task(id: "\(bucket)-\(cropInset)") {
             guard isLocal else { return }
             if let data = await ThumbnailPreviewer.shared.thumbnail(
-                for: film, at: Double(bucket), cropInset: cropInset, cropHeight: cropHeight
+                for: film, at: Double(bucket), cropInset: cropInset, cropHeight: cropHeight, isHDR: isHDR
             ), !Task.isCancelled {
                 image = NSImage(data: data)
             }
@@ -5072,6 +6138,214 @@ private struct LiquidActionPill: View {
     }
 }
 
+/// Measures how much of a window is actually unobstructed on screen (0.0 = hidden/covered, 1.0 = whole window in view).
+@MainActor
+private enum WindowVisibilityHelper {
+    static func visibleFraction(of window: NSWindow) -> Double {
+        guard window.isVisible,
+              !window.isMiniaturized,
+              window.isOnActiveSpace,
+              window.occlusionState.contains(.visible) else { return 0.0 }
+        let frame = window.frame
+        guard frame.width > 20, frame.height > 20,
+              let primaryH = NSScreen.screens.first?.frame.height else { return 1.0 }
+        let winQ = CGRect(x: frame.minX, y: primaryH - frame.maxY, width: frame.width, height: frame.height)
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenAboveWindow, .excludeDesktopElements],
+            CGWindowID(window.windowNumber)
+        ) as? [[String: Any]] else { return 1.0 }
+
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let ignoredOwners: Set<String> = ["PIPAgent", "Dock", "Window Server", "Control Center", "Notification Center"]
+        var occluders = [CGRect]()
+        for info in list {
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+            let pid = info[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            let owner = info[kCGWindowOwnerName as String] as? String ?? ""
+            guard layer == 0, alpha > 0.05, pid != myPID, !ignoredOwners.contains(owner),
+                  let bDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bDict),
+                  rect.intersects(winQ) else { continue }
+            occluders.append(rect)
+        }
+
+        let screenRects = NSScreen.screens.map { sc -> CGRect in
+            let sf = sc.frame
+            return CGRect(x: sf.minX, y: primaryH - sf.maxY, width: sf.width, height: sf.height)
+        }
+        let inset = winQ.insetBy(dx: 6, dy: 6)
+        guard inset.width > 4, inset.height > 4 else { return 1.0 }
+        var visiblePts = 0
+        for row in 0..<5 {
+            let py = inset.minY + (CGFloat(row) + 0.5) / 5.0 * inset.height
+            for col in 0..<5 {
+                let px = inset.minX + (CGFloat(col) + 0.5) / 5.0 * inset.width
+                let pt = CGPoint(x: px, y: py)
+                let onScreen = screenRects.isEmpty || screenRects.contains(where: { $0.contains(pt) })
+                if onScreen && !occluders.contains(where: { $0.contains(pt) }) {
+                    visiblePts += 1
+                }
+            }
+        }
+        return Double(visiblePts) / 25.0
+    }
+}
+
+/// Lazy chapter thumbnail cell used in the Chapter Picker popover.
+private struct ChapterThumbView: View {
+    let film: Film
+    let time: Double
+    let cropInset: Int
+    let cropHeight: Int
+    let isHDR: Bool
+    @State private var image: NSImage?
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08))
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "film")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.35))
+            }
+        }
+        .frame(width: 72, height: 40)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .task(id: Int(time)) {
+            guard film.url.isFileURL else { return }
+            if let data = await ThumbnailPreviewer.shared.thumbnail(
+                for: film, at: time, cropInset: cropInset, cropHeight: cropHeight, isHDR: isHDR
+            ), !Task.isCancelled {
+                image = NSImage(data: data)
+            }
+        }
+    }
+}
+
+/// Interactive VisionKit Live Text overlay active only while paused; passes clicks through on non-text areas
+/// so single-click HUD toggle and double-click fullscreen continue working seamlessly.
+private struct PausedLiveTextOverlay: NSViewRepresentable {
+    let mediaPath: String
+    let time: Double
+    let cropInset: Int
+    let cropHeight: Int
+
+    @MainActor
+    final class HostView: NSView {
+        let imageView = NSImageView()
+        let overlay = ImageAnalysisOverlayView()
+        var analyzeTask: Task<Void, Never>?
+        var lastKey = ""
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            imageView.imageScaling = .scaleAxesIndependently
+            imageView.alphaValue = 0.001
+            overlay.trackingImageView = imageView
+            overlay.isSupplementaryInterfaceHidden = true
+            addSubview(imageView)
+            addSubview(overlay)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                analyzeTask?.cancel()
+                analyzeTask = nil
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            imageView.frame = bounds
+            overlay.frame = bounds
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            let local = convert(point, from: superview)
+            guard bounds.contains(local), overlay.analysis != nil else { return nil }
+            if overlay.hasActiveTextSelection || overlay.analysisHasText(at: local) || overlay.hasInteractiveItem(at: local) {
+                return overlay.hitTest(local)
+            }
+            return nil
+        }
+
+        func update(mediaPath: String, time: Double, cropInset: Int, cropHeight: Int) {
+            guard ImageAnalyzer.isSupported else { return }
+            let bucket = Int((time * 5.0).rounded())
+            let key = "\(mediaPath)|\(bucket)|\(cropInset)"
+            guard key != lastKey else { return }
+            lastKey = key
+            analyzeTask?.cancel()
+            overlay.analysis = nil
+            imageView.image = nil
+
+            analyzeTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(160))
+                guard !Task.isCancelled else { return }
+                let img: (ns: NSImage, cg: CGImage)? = await Task.detached(priority: .utility) { () -> (NSImage, CGImage)? in
+                    var vf = [String]()
+                    if cropInset > 0 && cropHeight > cropInset * 2 {
+                        vf.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
+                    }
+                    vf.append("scale=1280:-2:flags=bilinear")
+                    let task = Process()
+                    task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                    task.qualityOfService = .utility
+                    task.arguments = [
+                        "-nostdin", "-v", "error", "-an", "-sn", "-dn",
+                        "-ss", String(format: "%.2f", max(0, time)),
+                        "-i", mediaPath, "-frames:v", "1",
+                        "-vf", vf.joined(separator: ","),
+                        "-f", "image2pipe", "-vcodec", "png", "-"
+                    ]
+                    let pipe = Pipe()
+                    task.standardOutput = pipe
+                    task.standardError = FileHandle.nullDevice
+                    do { try task.run() } catch { return nil }
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    task.waitUntilExit()
+                    guard task.terminationStatus == 0,
+                          let nsImg = NSImage(data: data),
+                          let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+                    return (nsImg, cgImg)
+                }.value
+
+                guard !Task.isCancelled, let img else { return }
+                let analyzer = ImageAnalyzer()
+                let config = ImageAnalyzer.Configuration([.text])
+                guard let analysis = try? await analyzer.analyze(img.cg, orientation: .up, configuration: config),
+                      !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.lastKey == key else { return }
+                    self.imageView.image = img.ns
+                    self.overlay.analysis = analysis
+                    self.overlay.preferredInteractionTypes = [.textSelection]
+                    self.overlay.isSupplementaryInterfaceHidden = true
+                }
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> HostView {
+        let host = HostView(frame: .zero)
+        host.update(mediaPath: mediaPath, time: time, cropInset: cropInset, cropHeight: cropHeight)
+        return host
+    }
+
+    func updateNSView(_ host: HostView, context: Context) {
+        host.update(mediaPath: mediaPath, time: time, cropInset: cropInset, cropHeight: cropHeight)
+    }
+}
+
 /// Locked per-cue speaker subtitle anchor so text never wobbles mid-sentence while reading.
 private struct PinnedSpeakerPlacement: Equatable {
     let center: CGPoint
@@ -5087,9 +6361,29 @@ struct Screening: View {
     private var subSize: Int { player.subtitleFontSize }
     private var subPlacementMode: String { player.subPlacementMode }
     private var subBackdrop: Bool { player.subBackdrop }
+
+    @AppStorage("disableAmbient") private var disableAmbient = false
     @AppStorage("ambientBrightness") private var ambientBrightness = 0.75
     @AppStorage("ambientSpread") private var ambientSpread = 0.95
     @AppStorage("autoplayNextEpisode") private var autoplayNextEpisode = true
+    @AppStorage("autoPiPOnBackground") private var autoPiPOnBackground = false
+    @AppStorage("size") private var globalSubSize = 28
+    @AppStorage("subPlacementMode") private var globalSubPlacementMode = "screen"
+    @AppStorage("subPosPercentPicture") private var globalSubPosPicture = 4.0
+    @AppStorage("subPosPercentScreen") private var globalSubPosScreen = 5.0
+    @AppStorage("subBackdrop") private var globalSubBackdrop = false
+    @AppStorage("enableSpatialAudio") private var enableSpatialAudio = true
+    @AppStorage("enableDACIntegerMode") private var enableDACIntegerMode = true
+    @AppStorage("headphoneSpatialMode") private var headphoneSpatialMode = "off"
+    @AppStorage("enableLoudnessNorm") private var enableLoudnessNorm = false
+    @AppStorage("lpcmLfeBoost") private var lpcmLfeBoost = 0
+    @AppStorage("hdrBrightness") private var hdrBrightness = "auto"
+    @AppStorage("matchRefreshRate") private var matchRefreshRate = true
+    @AppStorage("motionSmoothing") private var motionSmoothing = false
+    @AppStorage("enableNativeAppleHDR") private var enableNativeAppleHDR = true
+    @AppStorage("enableCinemaUpscaling") private var enableCinemaUpscaling = false
+    @AppStorage("blackoutOtherScreens") private var blackoutOtherScreens = true
+
     @State private var audioOpen = false
     @State private var ambientOpen = false
     @State private var subOpen = false
@@ -5114,11 +6408,33 @@ struct Screening: View {
     @State private var horizontalScrubActive = false
     @State private var containerSize: CGSize = .zero
     @State private var pinnedPlacement: PinnedSpeakerPlacement?
+    @State private var lockedCueText = ""
+    @State private var enteredViaAutoPiP = false
+    @State private var outOfViewSince: Date?
+    @State private var wholeWindowVisibleSince: Date?
+    @State private var fullScreenTransitioning = false
+    @State private var suppressAutoPiPUntil: Date = .distantPast
+    @State private var autoPiPTask: Task<Void, Never>?
+    @State private var translationConfig: TranslationSession.Configuration?
+    @State private var pendingTranslationTarget = "en"
+    @State private var pendingTranslationDual = false
     @FocusState private var focused: Bool
 
     private var anyPopoverOpen: Bool { audioOpen || subOpen || ambientOpen || chaptersOpen }
     private var isHUDShown: Bool { hudVisible || player.paused || drag != nil }
     private var activeSubPosition: Double { subPlacementMode == "picture" ? player.subPosPicture : player.subPosScreen }
+
+    private var globalSubKey: String {
+        "\(globalSubSize)|\(globalSubPlacementMode)|\(globalSubPosPicture)|\(globalSubPosScreen)|\(globalSubBackdrop)"
+    }
+
+    private var liveAudioKey: String {
+        "\(enableSpatialAudio)|\(enableDACIntegerMode)|\(headphoneSpatialMode)|\(enableLoudnessNorm)|\(lpcmLfeBoost)"
+    }
+
+    private var liveDisplayKey: String {
+        "\(hdrBrightness)|\(matchRefreshRate)|\(motionSmoothing)|\(enableNativeAppleHDR)|\(enableCinemaUpscaling)|\(blackoutOtherScreens)"
+    }
 
     private func dismissPopovers() {
         audioOpen = false
@@ -5168,11 +6484,6 @@ struct Screening: View {
             : String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 
-    private func command(_ symbol: String, _ label: String, _ args: [String]) -> some View {
-        Button { player.surface.send(args) } label: { Image(systemName: symbol).frame(width: 28, height: 28) }
-            .help(label).accessibilityLabel(label)
-    }
-
     private var audioPopoverButton: some View {
         let audioTracks = player.tracks.filter { $0.kind == "audio" }
         let listHeight = min(CGFloat(max(1, audioTracks.count)) * 30, 190)
@@ -5187,7 +6498,15 @@ struct Screening: View {
         .help("Audio").accessibilityLabel("Audio")
         .popover(isPresented: $audioOpen) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Audio").font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Text("Audio").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Load Audio…") {
+                        audioOpen = false
+                        player.addAudioTrack()
+                    }
+                    .controlSize(.small)
+                }
                 if audioTracks.isEmpty {
                     Text("No audio tracks").foregroundStyle(.secondary)
                 } else {
@@ -5251,6 +6570,30 @@ struct Screening: View {
                         .font(.caption2)
                         .foregroundStyle(.orange)
                         .lineLimit(1)
+                    }
+                }
+
+                if player.editions.count > 1 {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Edition / Cut").font(.caption).foregroundStyle(.secondary)
+                        ForEach(player.editions, id: \.id) { ed in
+                            Button {
+                                player.chooseEdition(ed.id)
+                                audioOpen = false
+                            } label: {
+                                HStack {
+                                    Text(ed.title).lineLimit(1)
+                                    Spacer()
+                                    if player.currentEdition == ed.id {
+                                        Image(systemName: "checkmark").foregroundStyle(.orange)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
 
@@ -5393,7 +6736,10 @@ struct Screening: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Placement").font(.caption).foregroundStyle(.secondary)
-                    Picker("Placement", selection: Binding(get: { player.subPlacementMode }, set: { player.subPlacementMode = $0; player.saveSubtitleStyle() })) {
+                    Picker("Placement", selection: Binding(
+                        get: { player.subPlacementMode },
+                        set: { player.subPlacementMode = $0; player.saveSubtitleStyle() }
+                    )) {
                         Text("Default").tag("screen")
                         Text("Picture").tag("picture")
                         Text("Speaker").tag("speaker")
@@ -5420,16 +6766,34 @@ struct Screening: View {
                     )
 
                     HStack {
-                        Text(subPlacementMode == "speaker" ? "Fallback height" : "Height from bottom").font(.caption).foregroundStyle(.secondary)
+                        Text(subPlacementMode == "speaker" ? "Fallback height" : "Height from bottom")
+                            .font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Text("\(Int(activeSubPosition.rounded()))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Text("\(Int(activeSubPosition.rounded()))%")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
-                    LiquidSlider(value: Binding(get: { activeSubPosition }, set: { value in
-                        if subPlacementMode == "picture" { player.subPosPicture = value } else { player.subPosScreen = value }
-                        player.saveSubtitleStyle()
-                    }), range: 0...100, step: 1, stops: [0, 50, 100])
-                    Toggle("Readable dark backdrop", isOn: Binding(get: { player.subBackdrop }, set: { player.subBackdrop = $0; player.saveSubtitleStyle() })).font(.caption)
-                    if player.hasCustomSubtitleStyle { Button("Reset to global defaults") { player.resetSubtitleStyle() }.font(.caption) }
+                    LiquidSlider(
+                        value: Binding(
+                            get: { activeSubPosition },
+                            set: { value in
+                                if subPlacementMode == "picture" { player.subPosPicture = value }
+                                else { player.subPosScreen = value }
+                                player.saveSubtitleStyle()
+                            }
+                        ),
+                        range: 0...100,
+                        step: 1,
+                        stops: [0, 50, 100]
+                    )
+                    Toggle("Readable dark backdrop", isOn: Binding(
+                        get: { player.subBackdrop },
+                        set: { player.subBackdrop = $0; player.saveSubtitleStyle() }
+                    ))
+                    .font(.caption)
+                    if player.hasCustomSubtitleStyle {
+                        Button("Reset to global defaults") { player.resetSubtitleStyle() }
+                            .font(.caption)
+                    }
                 }
 
                 if subTracks.count > 1 {
@@ -5479,7 +6843,7 @@ struct Screening: View {
                             player.syncSubtitles(automatic: false)
                         } label: {
                             HStack(spacing: 5) {
-                                if player.syncing { DefuseLoader(size: 13) }
+                                if player.syncing { MavloLoader(size: 13) }
                                 Text("Auto-Sync")
                             }
                         }
@@ -5495,6 +6859,45 @@ struct Screening: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+
+                    HStack(spacing: 6) {
+                        Button {
+                            subOpen = false
+                            player.generateAISubtitles()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if player.aiGeneratingSubs { MavloLoader(size: 12) }
+                                Label("Generate (AI)", systemImage: "sparkles")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(player.aiGeneratingSubs || !player.film.url.isFileURL)
+
+                        Menu {
+                            ForEach([("en", "English"), ("es", "Spanish"), ("fr", "French"), ("de", "German"),
+                                     ("ja", "Japanese"), ("ko", "Korean"), ("zh-Hans", "Chinese"), ("hi", "Hindi")], id: \.0) { code, name in
+                                Button("Replace → \(name)") {
+                                    subOpen = false
+                                    pendingTranslationTarget = code
+                                    pendingTranslationDual = false
+                                    translationConfig = TranslationSession.Configuration(source: nil, target: Locale.Language(identifier: code))
+                                }
+                                Button("Dual Sub → \(name)") {
+                                    subOpen = false
+                                    pendingTranslationTarget = code
+                                    pendingTranslationDual = true
+                                    translationConfig = TranslationSession.Configuration(source: nil, target: Locale.Language(identifier: code))
+                                }
+                            }
+                        } label: {
+                            Label("Translate", systemImage: "translate")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .controlSize(.small)
+                        .disabled(player.aiTranslatingSubs || player.captions == "no" || player.captions.isEmpty)
+                    }
                 }
 
                 Divider()
@@ -5507,7 +6910,7 @@ struct Screening: View {
                             player.searchOnlineSubtitles()
                         } label: {
                             HStack(spacing: 5) {
-                                if player.searchingOnlineSubs { DefuseLoader(size: 13) }
+                                if player.searchingOnlineSubs { MavloLoader(size: 13) }
                                 Text(player.onlineSubtitles.isEmpty ? "Search Online" : "Refresh")
                             }
                         }
@@ -5595,10 +6998,54 @@ struct Screening: View {
                         player.updateAmbient(brightness: ambientBrightness, spread: val)
                     }
                 }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Picture & Aspect").font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Rotate 90°") { player.rotateVideo90() }.controlSize(.small)
+                        if player.aspectOverride != "auto" || player.videoRotation != 0
+                            || player.picBrightness != 0 || player.picContrast != 0 || player.picSaturation != 0 {
+                            Button("Reset") { player.resetPictureAdjustments() }.controlSize(.small)
+                        }
+                    }
+                    Picker("Aspect", selection: Binding(
+                        get: { player.aspectOverride },
+                        set: { player.setAspectOverride($0) }
+                    )) {
+                        Text("Auto").tag("auto")
+                        Text("16:9").tag("16:9")
+                        Text("2.39:1").tag("2.39")
+                        Text("4:3").tag("4:3")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+
+                    HStack(spacing: 8) {
+                        Text("Bright").font(.caption).frame(width: 44, alignment: .leading)
+                        LiquidSlider(value: $player.picBrightness, range: -25...25, step: 1, stops: [0], trackHeight: 4) { _ in
+                            player.applyPictureAdjustments()
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Text("Contrast").font(.caption).frame(width: 44, alignment: .leading)
+                        LiquidSlider(value: $player.picContrast, range: -25...25, step: 1, stops: [0], trackHeight: 4) { _ in
+                            player.applyPictureAdjustments()
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Text("Color").font(.caption).frame(width: 44, alignment: .leading)
+                        LiquidSlider(value: $player.picSaturation, range: -30...30, step: 1, stops: [0], trackHeight: 4) { _ in
+                            player.applyPictureAdjustments()
+                        }
+                    }
+                }
             }
             .font(.subheadline)
             .padding(14)
-            .frame(width: 238)
+            .frame(width: 268)
             .tint(.orange)
             .onHover { hovering in
                 popoverHovered = hovering
@@ -5607,61 +7054,75 @@ struct Screening: View {
         }
     }
 
-    private var chapterPopoverButton: some View {
+    private var chapterPopoverContent: some View {
         let currentIdx = player.chapterMarks.lastIndex { $0.time <= player.time + 1.5 } ?? 0
-        return Button {
-            audioOpen = false
-            subOpen = false
-            ambientOpen = false
-            chaptersOpen.toggle()
-        } label: {
-            Image(systemName: "list.bullet").frame(width: 28, height: 28)
-        }
-        .help("Chapters (K)").accessibilityLabel("Chapters")
-        .popover(isPresented: $chaptersOpen) {
-            VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
                 Text("Chapters").font(.caption).foregroundStyle(.secondary)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(player.chapterMarks.enumerated()), id: \.element.id) { idx, mark in
-                            let label = mark.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                            Button {
-                                player.seek(to: mark.time)
-                                chaptersOpen = false
-                            } label: {
-                                HStack(spacing: 10) {
+                Spacer()
+                Button {
+                    chaptersOpen = false
+                    player.generateCatchMeUp()
+                } label: {
+                    Label("Catch Me Up", systemImage: "sparkles")
+                }
+                .controlSize(.small)
+                .disabled(player.aiRecapBusy)
+                Button {
+                    player.nameGenericChaptersWithAI()
+                } label: {
+                    Text(player.aiChaptersBusy ? "Naming…" : "Name AI")
+                }
+                .controlSize(.small)
+                .disabled(player.aiChaptersBusy)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(player.chapterMarks.enumerated()), id: \.element.id) { idx, mark in
+                        let label = mark.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Button {
+                            player.seek(to: mark.time)
+                            chaptersOpen = false
+                        } label: {
+                            HStack(spacing: 10) {
+                                ChapterThumbView(
+                                    film: player.film,
+                                    time: mark.time,
+                                    cropInset: player.cropInset,
+                                    cropHeight: player.cropHeight,
+                                    isHDR: player.isHDR
+                                )
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(label.isEmpty ? "Chapter \(idx + 1)" : label)
+                                        .lineLimit(1)
                                     Text(clock(mark.time))
                                         .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
-                                        .frame(width: 48, alignment: .leading)
-                                    Text(label.isEmpty ? "Chapter \(idx + 1)" : label)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if idx == currentIdx {
-                                        Image(systemName: "checkmark").foregroundStyle(.orange)
-                                    }
                                 }
-                                .padding(.vertical, 4)
-                                .contentShape(Rectangle())
+                                Spacer()
+                                if idx == currentIdx {
+                                    Image(systemName: "checkmark").foregroundStyle(.orange)
+                                }
                             }
-                            .buttonStyle(.plain)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.trailing, 4)
                 }
-                .frame(height: min(CGFloat(max(1, player.chapterMarks.count)) * 30, 260))
+                .padding(.trailing, 4)
             }
-            .font(.subheadline)
-            .padding(14)
-            .frame(width: 270)
-            .tint(.orange)
-            .onHover { hovering in
-                popoverHovered = hovering
-                if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-            }
+            .frame(height: min(CGFloat(max(1, player.chapterMarks.count)) * 52, 300))
+        }
+        .font(.subheadline)
+        .padding(14)
+        .frame(width: 316)
+        .tint(.orange)
+        .onHover { hovering in
+            popoverHovered = hovering
+            if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
         }
     }
-
 
     private func chapterName(at seconds: Double) -> String? {
         guard !player.chapterMarks.isEmpty else { return nil }
@@ -5680,7 +7141,13 @@ struct Screening: View {
                             .frame(width: 28, height: 28)
                     }
                     .help("Mute").accessibilityLabel("Mute").disabled(player.bitstream)
-                    LiquidSlider(value: $player.volume, range: 0...100, trackHeight: 5, disabled: player.bitstream) { value in
+                    LiquidSlider(
+                        value: $player.volume,
+                        range: 0...((player.inAirPlayVideo || player.spatialAudioMode != .none) ? 100 : 200),
+                        stops: [100],
+                        trackHeight: 5,
+                        disabled: player.bitstream
+                    ) { value in
                         player.setVolume(value)
                     }
                     .frame(width: 84)
@@ -5715,7 +7182,6 @@ struct Screening: View {
 
                 HStack(spacing: 8) {
                     Spacer(minLength: 0)
-                    if player.chapters { chapterPopoverButton }
                     ambientPopoverButton
                     Button { player.toggleFillFrame() } label: {
                         Image(systemName: player.fillFrame ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -5738,10 +7204,32 @@ struct Screening: View {
             .foregroundStyle(.white.opacity(0.92))
 
             HStack(spacing: 10) {
-                Text(clock(displayTime))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.80))
-                    .frame(minWidth: 44, alignment: .leading)
+                Group {
+                    if player.chapters {
+                        Button {
+                            audioOpen = false
+                            subOpen = false
+                            ambientOpen = false
+                            chaptersOpen.toggle()
+                        } label: {
+                            Text(clock(displayTime))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.86))
+                                .frame(minWidth: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Chapters (K)")
+                    } else {
+                        Text(clock(displayTime))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.80))
+                            .frame(minWidth: 44, alignment: .leading)
+                    }
+                }
+                .popover(isPresented: $chaptersOpen) {
+                    chapterPopoverContent
+                }
                 LiquidScrubber(
                     value: player.time,
                     duration: player.duration,
@@ -5775,6 +7263,7 @@ struct Screening: View {
                         time: preview.time,
                         cropInset: player.cropInset,
                         cropHeight: player.cropHeight,
+                        isHDR: player.isHDR,
                         chapter: chapterName(at: preview.time)
                     )
                     .position(x: clampedX, y: -76)
@@ -5835,13 +7324,13 @@ struct Screening: View {
                                         text: String,
                                         layout: SpeakerLayout,
                                         speaker: ActiveSpeaker,
-                                        preferredSlot: Int?) -> PinnedSpeakerPlacement {
+                                        preferredSlot: Int?) -> PinnedSpeakerPlacement? {
         let maxW = min(container.width * 0.44, max(240, videoFrame.width * 0.42))
         let est = estimateSubtitleSize(text: text, maxWidth: maxW)
 
         let sideMargin: CGFloat = 28
         let topMargin: CGFloat = player.secondarySubtitleText.isEmpty ? 64 : 132
-        let bottomMargin: CGFloat = isHUDShown ? 136 : 32
+        let bottomMargin: CGFloat = 32
 
         let minCX = sideMargin + est.width / 2
         let maxCX = max(minCX, container.width - sideMargin - est.width / 2)
@@ -5852,118 +7341,157 @@ struct Screening: View {
             CGPoint(x: min(maxCX, max(minCX, p.x)), y: min(maxCY, max(minCY, p.y)))
         }
 
-        func toScreenRect(_ norm: CGRect) -> CGRect {
-            let r = CGRect(
+        func toHeadRect(_ norm: CGRect) -> CGRect {
+            let base = CGRect(
                 x: videoFrame.minX + norm.minX * videoFrame.width,
                 y: videoFrame.minY + norm.minY * videoFrame.height,
                 width: norm.width * videoFrame.width,
                 height: norm.height * videoFrame.height
             )
-            return r.insetBy(dx: -14, dy: -16)
+            let padX = max(18, base.width * 0.22)
+            let padTop = max(22, base.height * 0.42)
+            let padBot = max(20, base.height * 0.26)
+            return CGRect(
+                x: base.minX - padX,
+                y: base.minY - padTop,
+                width: base.width + padX * 2,
+                height: base.height + padTop + padBot
+            )
         }
 
-        let speakerRect = toScreenRect(speaker.speakerBox)
-        let faceRects = layout.allFaceBoxes.map(toScreenRect)
+        let speakerHead = toHeadRect(speaker.speakerBox)
+        let allHeadRects = layout.allFaceBoxes.map(toHeadRect)
         let mouthPt = CGPoint(
             x: videoFrame.minX + speaker.mouthPoint.x * videoFrame.width,
             y: videoFrame.minY + speaker.mouthPoint.y * videoFrame.height
         )
 
-        let leftSpace = speakerRect.minX - sideMargin
-        let rightSpace = (container.width - sideMargin) - speakerRect.maxX
+        let leftSpace = speakerHead.minX - sideMargin
+        let rightSpace = (container.width - sideMargin) - speakerHead.maxX
         let openSideRight = rightSpace >= leftSpace
-        let sideOffset = speakerRect.width * 0.5 + est.width * 0.5 + 16
+        let sideOffset = speakerHead.width * 0.5 + est.width * 0.5 + 14
 
-        // 8-zone candidate grid around the active speaker (never covering any visible face).
         let rawCandidates: [(slot: Int, pt: CGPoint)] = [
-            (0, CGPoint(x: mouthPt.x, y: speakerRect.maxY + est.height * 0.5 + 14)),
-            (1, CGPoint(x: openSideRight ? speakerRect.midX + sideOffset : speakerRect.midX - sideOffset, y: mouthPt.y + 18)),
-            (2, CGPoint(x: openSideRight ? speakerRect.midX - sideOffset : speakerRect.midX + sideOffset, y: mouthPt.y + 18)),
-            (3, CGPoint(x: mouthPt.x, y: speakerRect.maxY + est.height * 0.5 + 52)),
-            (4, CGPoint(x: openSideRight ? speakerRect.midX + sideOffset : speakerRect.midX - sideOffset, y: speakerRect.maxY + est.height * 0.45)),
-            (5, CGPoint(x: openSideRight ? speakerRect.midX - sideOffset : speakerRect.midX + sideOffset, y: speakerRect.maxY + est.height * 0.45)),
-            (6, CGPoint(x: speakerRect.midX, y: speakerRect.minY - est.height * 0.5 - 14)),
-            (7, CGPoint(x: container.width * 0.5, y: maxCY))
+            (0, CGPoint(x: mouthPt.x, y: speakerHead.maxY + est.height * 0.5 + 10)),
+            (1, CGPoint(x: openSideRight ? speakerHead.midX + sideOffset : speakerHead.midX - sideOffset, y: mouthPt.y + 16)),
+            (2, CGPoint(x: openSideRight ? speakerHead.midX - sideOffset : speakerHead.midX + sideOffset, y: mouthPt.y + 16)),
+            (3, CGPoint(x: mouthPt.x, y: speakerHead.maxY + est.height * 0.5 + 46)),
+            (4, CGPoint(x: openSideRight ? speakerHead.midX + sideOffset : speakerHead.midX - sideOffset, y: speakerHead.maxY + est.height * 0.4)),
+            (5, CGPoint(x: openSideRight ? speakerHead.midX - sideOffset : speakerHead.midX + sideOffset, y: speakerHead.maxY + est.height * 0.4)),
+            (6, CGPoint(x: speakerHead.midX, y: speakerHead.minY - est.height * 0.5 - 12))
         ]
 
-        func overlapsAnyFace(_ center: CGPoint) -> Bool {
+        func overlapsAnyHead(_ center: CGPoint) -> Bool {
             let subRect = CGRect(x: center.x - est.width / 2, y: center.y - est.height / 2, width: est.width, height: est.height)
-            return faceRects.contains { $0.intersects(subRect) }
+            return allHeadRects.contains { $0.intersects(subRect) }
         }
 
         if let preferredSlot,
            let pref = rawCandidates.first(where: { $0.slot == preferredSlot }) {
             let clamped = clampPoint(pref.pt)
-            if !overlapsAnyFace(clamped) {
+            if !overlapsAnyHead(clamped) {
                 return PinnedSpeakerPlacement(
                     center: clamped, maxWidth: maxW, estSize: est,
                     slot: preferredSlot, speakerID: speaker.speakerID,
-                    speakerCenter: CGPoint(x: speakerRect.midX, y: speakerRect.midY)
+                    speakerCenter: CGPoint(x: speakerHead.midX, y: speakerHead.midY)
                 )
             }
         }
 
         for cand in rawCandidates {
             let clamped = clampPoint(cand.pt)
-            if !overlapsAnyFace(clamped) {
+            if !overlapsAnyHead(clamped) {
                 return PinnedSpeakerPlacement(
                     center: clamped, maxWidth: maxW, estSize: est,
                     slot: cand.slot, speakerID: speaker.speakerID,
-                    speakerCenter: CGPoint(x: speakerRect.midX, y: speakerRect.midY)
+                    speakerCenter: CGPoint(x: speakerHead.midX, y: speakerHead.midY)
                 )
             }
         }
 
-        let fallback = CGPoint(x: container.width * 0.5, y: maxCY)
-        return PinnedSpeakerPlacement(
-            center: fallback, maxWidth: maxW, estSize: est,
-            slot: 7, speakerID: speaker.speakerID,
-            speakerCenter: CGPoint(x: speakerRect.midX, y: speakerRect.midY)
-        )
+        return nil
     }
 
     private func refreshPinnedPlacement(forceRelock: Bool) {
+        let text = player.subtitleText
         guard subPlacementMode == "speaker",
-              !player.subtitleText.isEmpty,
-              !isDualSpeakerCue(player.subtitleText),
-              let layout = player.speakerLayout,
-              let speaker = layout.activeSpeaker,
+              !text.isEmpty,
               containerSize.width > 100, containerSize.height > 100 else {
+            lockedCueText = ""
             if pinnedPlacement != nil { pinnedPlacement = nil }
             return
         }
 
-        let vFrame = videoRect(in: containerSize)
-        if !forceRelock, !layout.isSceneCut, let current = pinnedPlacement, current.speakerID == speaker.speakerID {
-            let subRect = CGRect(
-                x: current.center.x - current.estSize.width / 2,
-                y: current.center.y - current.estSize.height / 2,
-                width: current.estSize.width,
-                height: current.estSize.height
-            )
-            let faceIntruded = layout.allFaceBoxes.contains { norm in
-                let r = CGRect(
-                    x: vFrame.minX + norm.minX * vFrame.width,
-                    y: vFrame.minY + norm.minY * vFrame.height,
-                    width: norm.width * vFrame.width,
-                    height: norm.height * vFrame.height
-                ).insetBy(dx: -8, dy: -8)
-                return r.intersects(subRect)
-            }
-            if !faceIntruded { return }
+        if !forceRelock && text == lockedCueText {
+            return
+        }
+        lockedCueText = text
+
+        guard !player.subtitleCueStyle.hasCustomPosition,
+              !isDualSpeakerCue(text),
+              let layout = player.speakerLayout,
+              let speaker = layout.activeSpeaker else {
+            pinnedPlacement = nil
+            return
         }
 
+        let vFrame = videoRect(in: containerSize)
         let preferredSlot = (pinnedPlacement?.speakerID == speaker.speakerID) ? pinnedPlacement?.slot : nil
-        let next = resolveSpeakerPosition(
+        pinnedPlacement = resolveSpeakerPosition(
             container: containerSize,
             videoFrame: vFrame,
-            text: player.subtitleText,
+            text: text,
             layout: layout,
             speaker: speaker,
             preferredSlot: preferredSlot
         )
-        withAnimation(.easeOut(duration: 0.16)) {
-            pinnedPlacement = next
+    }
+
+    private func evaluateAutoPiP() {
+        guard autoPiPOnBackground,
+              player.ready,
+              !player.inAirPlayVideo,
+              !fullScreenTransitioning,
+              Date() >= suppressAutoPiPUntil,
+              let win = player.mainWindow else {
+            outOfViewSince = nil
+            wholeWindowVisibleSince = nil
+            return
+        }
+
+        let visibleFrac = WindowVisibilityHelper.visibleFraction(of: win)
+        if !player.inPiP {
+            wholeWindowVisibleSince = nil
+            let leavingView = !NSApp.isActive || !win.isOnActiveSpace || win.isMiniaturized || !win.occlusionState.contains(.visible)
+            if !player.paused && leavingView && visibleFrac < 0.25 {
+                if let since = outOfViewSince {
+                    if Date().timeIntervalSince(since) >= 1.0 {
+                        outOfViewSince = nil
+                        enteredViaAutoPiP = true
+                        player.togglePiP()
+                    }
+                } else {
+                    outOfViewSince = Date()
+                }
+            } else {
+                outOfViewSince = nil
+            }
+        } else if enteredViaAutoPiP {
+            outOfViewSince = nil
+            let wholeInView = visibleFrac >= 0.99
+            if wholeInView {
+                if let since = wholeWindowVisibleSince {
+                    if Date().timeIntervalSince(since) >= 1.1 {
+                        enteredViaAutoPiP = false
+                        wholeWindowVisibleSince = nil
+                        player.togglePiP()
+                    }
+                } else {
+                    wholeWindowVisibleSince = Date()
+                }
+            } else {
+                wholeWindowVisibleSince = nil
+            }
         }
     }
 
@@ -6031,7 +7559,7 @@ struct Screening: View {
 
     private var loadingOverlay: some View {
         VStack(spacing: 16) {
-            DefuseLoader(size: 56)
+            MavloLoader(size: 56)
             if let msg = player.preparingMessage, !msg.isEmpty {
                 Text(msg)
                     .font(.callout.weight(.medium))
@@ -6042,11 +7570,16 @@ struct Screening: View {
     }
 
     private func secondarySubtitleOverlay(topInset: CGFloat, subColor: Color) -> some View {
-        VStack {
-            Text(player.secondarySubtitleText)
-                .font(.system(size: max(18, CGFloat(subSize) * 0.84), weight: .semibold))
+        let rich = RichSubtitleParser.parse(
+            plain: player.secondarySubtitleText,
+            rawAss: player.secondarySubtitleRawAss,
+            baseSize: max(18, CGFloat(subSize) * 0.84),
+            baseColor: subColor.opacity(0.92),
+            defaultItalic: false
+        )
+        return VStack {
+            Text(rich)
                 .multilineTextAlignment(.center)
-                .foregroundStyle(subColor.opacity(0.92))
                 .shadow(color: .black.opacity(0.95), radius: 2, x: 0, y: 1.5)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
@@ -6059,18 +7592,62 @@ struct Screening: View {
     }
 
     @ViewBuilder
-    private func primarySubtitleOverlay(subtitleBottom: CGFloat, subColor: Color) -> some View {
-        let subtitleBody = Text(player.subtitleText)
-            .font(.system(size: CGFloat(subSize), weight: .semibold))
-            .multilineTextAlignment(.center)
-            .foregroundStyle(subColor)
+    private func primarySubtitleOverlay(container: CGSize, videoFrame: CGRect, subtitleBottom: CGFloat, subColor: Color) -> some View {
+        let cue = player.subtitleCueStyle
+        let hAlign: TextAlignment = {
+            switch cue.alignment {
+            case 1, 4, 7: return .leading
+            case 3, 6, 9: return .trailing
+            default: return .center
+            }
+        }()
+        let richSub = RichSubtitleParser.parse(
+            plain: player.subtitleText,
+            rawAss: player.subtitleRawAss,
+            baseSize: CGFloat(subSize),
+            baseColor: subColor,
+            defaultItalic: cue.italic
+        )
+        let subtitleBody = Text(richSub)
+            .multilineTextAlignment(hAlign)
             .shadow(color: .black.opacity(0.95), radius: 2.2, x: 0, y: 1.6)
             .shadow(color: .black.opacity(0.70), radius: 5.5, x: 0, y: 2.2)
             .padding(.horizontal, subBackdrop ? 14 : 6)
             .padding(.vertical, subBackdrop ? 7 : 2)
             .background(subBackdrop ? Color.black.opacity(0.58) : Color.clear, in: RoundedRectangle(cornerRadius: 9))
 
-        if subPlacementMode == "speaker", let pinned = pinnedPlacement {
+        if let norm = cue.normPosition, videoFrame.width > 40, videoFrame.height > 40 {
+            let maxW = min(container.width * 0.72, max(260, videoFrame.width * 0.72))
+            let px = min(container.width - 80, max(80, videoFrame.minX + norm.x * videoFrame.width))
+            let py = min(container.height - (isHUDShown ? 130 : 36), max(44, videoFrame.minY + norm.y * videoFrame.height))
+            subtitleBody
+                .frame(maxWidth: maxW)
+                .position(x: px, y: py)
+                .allowsHitTesting(false)
+        } else if let an = cue.alignment, an != 2 {
+            let frameAlign: Alignment = {
+                switch an {
+                case 7: return .topLeading
+                case 8: return .top
+                case 9: return .topTrailing
+                case 4: return .leading
+                case 5: return .center
+                case 6: return .trailing
+                case 1: return .bottomLeading
+                case 3: return .bottomTrailing
+                default: return .bottom
+                }
+            }()
+            let topPad = max(24, videoFrame.minY + (player.secondarySubtitleText.isEmpty ? 20 : 88))
+            let sidePad = max(44, videoFrame.minX + 28)
+            subtitleBody
+                .frame(maxWidth: min(container.width * 0.78, max(280, videoFrame.width * 0.80)), alignment: frameAlign)
+                .padding(.top, (an >= 7) ? topPad : 0)
+                .padding(.bottom, (an <= 3) ? subtitleBottom : 0)
+                .padding(.horizontal, sidePad)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: frameAlign)
+                .allowsHitTesting(false)
+        } else if subPlacementMode == "speaker", let pinned = pinnedPlacement {
             subtitleBody
                 .frame(maxWidth: pinned.maxWidth)
                 .position(pinned.center)
@@ -6174,7 +7751,7 @@ struct Screening: View {
         } else if !player.syncStatus.isEmpty || player.syncing {
             VStack {
                 HStack(spacing: 8) {
-                    if player.syncing { DefuseLoader(size: 18) }
+                    if player.syncing { MavloLoader(size: 18) }
                     Text(player.syncStatus.isEmpty ? "Syncing subtitles…" : player.syncStatus)
                         .font(.callout.weight(.medium))
                 }
@@ -6241,7 +7818,7 @@ struct Screening: View {
                         Button { player.identifySong() } label: {
                             Group {
                                 if player.shazamBusy {
-                                    DefuseLoader(size: 18)
+                                    MavloLoader(size: 18)
                                 } else {
                                     Image(systemName: "shazam.logo")
                                 }
@@ -6294,7 +7871,16 @@ struct Screening: View {
                     .opacity(player.ready && !player.inPiP && !player.inAirPlayVideo ? 1 : 0)
                     .animation(.easeOut(duration: 0.22), value: player.ready)
                 if player.nativeAppleHDRActive && !player.inPiP && !player.inAirPlayVideo {
-                    NativeHDRSurface(engine: player.nativeHDR).ignoresSafeArea().allowsHitTesting(false)
+                    NativeHDRSurface(
+                        engine: player.nativeHDR,
+                        cropInset: player.cropInset,
+                        cropHeight: player.cropHeight,
+                        videoAspect: player.videoAspect,
+                        fillFrame: player.fillFrame,
+                        ambientEnabled: player.ambientEnabled
+                    )
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
                 }
 
                 if !player.inPiP && !player.inAirPlayVideo {
@@ -6325,6 +7911,17 @@ struct Screening: View {
                         )
                 }
 
+                if player.paused && player.ready && !player.inPiP && !player.inAirPlayVideo && player.film.url.isFileURL && vFrame.width > 60 && vFrame.height > 60 {
+                    PausedLiveTextOverlay(
+                        mediaPath: player.liveTextMediaPath,
+                        time: player.time,
+                        cropInset: player.cropInset,
+                        cropHeight: player.cropHeight
+                    )
+                    .frame(width: vFrame.width, height: vFrame.height)
+                    .position(x: vFrame.midX, y: vFrame.midY)
+                }
+
                 if player.inPiP {
                     pipOverlay
                 } else if player.inAirPlayVideo {
@@ -6338,7 +7935,7 @@ struct Screening: View {
                 }
 
                 if !player.inPiP && !player.inAirPlayVideo && !player.subtitleText.isEmpty {
-                    primarySubtitleOverlay(subtitleBottom: subtitleBottom, subColor: subColor)
+                    primarySubtitleOverlay(container: geo.size, videoFrame: vFrame, subtitleBottom: subtitleBottom, subColor: subColor)
                 }
 
                 if player.ready && !player.inPiP {
@@ -6358,6 +7955,45 @@ struct Screening: View {
         }
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .preferredColorScheme(.dark)
+        .dropDestination(for: URL.self) { urls, _ in
+            let audioExts: Set<String> = ["mka", "ac3", "eac3", "dts", "flac", "aac", "m4a", "mp3", "opus", "wav", "ogg"]
+            let subExts: Set<String> = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"]
+            for u in urls where u.isFileURL {
+                let ext = u.pathExtension.lowercased()
+                if audioExts.contains(ext) { player.loadExternalAudio(u); return true }
+                if subExts.contains(ext) { player.loadExternalSubtitle(u); return true }
+            }
+            return false
+        }
+        .translationTask(translationConfig) { session in
+            let target = pendingTranslationTarget
+            let dual = pendingTranslationDual
+            await player.performOfflineTranslation(session: session, targetCode: target, asDual: dual)
+            await MainActor.run { translationConfig = nil }
+        }
+        .sheet(isPresented: $player.showRecapSheet) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Label("Catch Me Up (Spoiler-Free)", systemImage: "sparkles")
+                        .font(.title3.bold())
+                        .foregroundStyle(amber)
+                    Spacer()
+                    Button("Done") { player.showRecapSheet = false }
+                        .keyboardShortcut(.cancelAction)
+                }
+                ScrollView {
+                    Text(player.aiRecapText)
+                        .font(.body)
+                        .lineSpacing(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(20)
+            .frame(width: 460, height: 280)
+            .preferredColorScheme(.dark)
+            .tint(.orange)
+        }
         .focusable().focusEffectDisabled().focused($focused)
         .onContinuousHover { phase in
             if case .active(let point) = phase {
@@ -6371,16 +8007,17 @@ struct Screening: View {
         .onChange(of: player.paused) { _, isPaused in
             if isPaused { showHUD() } else { scheduleAutoHide() }
             updateNextCountdown()
-            refreshPinnedPlacement(forceRelock: true)
         }
-        .onChange(of: hudVisible) { _, _ in
-            refreshPinnedPlacement(forceRelock: true)
+        .onChange(of: player.inPiP) { _, active in
+            if !active {
+                enteredViaAutoPiP = false
+                outOfViewSince = nil
+                wholeWindowVisibleSince = nil
+                suppressAutoPiPUntil = Date().addingTimeInterval(2.5)
+            }
         }
         .onChange(of: player.subtitleText) { _, _ in
             refreshPinnedPlacement(forceRelock: true)
-        }
-        .onChange(of: player.speakerLayout) { _, _ in
-            refreshPinnedPlacement(forceRelock: false)
         }
         .onChange(of: subPlacementMode) { _, _ in
             player.updateSpeakerTracking()
@@ -6390,19 +8027,63 @@ struct Screening: View {
         .onChange(of: subSize) { _, _ in
             refreshPinnedPlacement(forceRelock: true)
         }
+        .onChange(of: globalSubKey) { _, _ in
+            player.reloadGlobalSubtitleStyleIfUnset()
+        }
+        .onChange(of: liveAudioKey) { _, _ in
+            player.refreshLiveAudioSettings()
+        }
+        .onChange(of: liveDisplayKey) { _, _ in
+            player.updateDisplayEffects()
+        }
+        .onChange(of: disableAmbient) { _, off in
+            player.ambientEnabled = !off
+            player.updateAmbient(brightness: ambientBrightness, spread: ambientSpread)
+        }
+        .onChange(of: ambientBrightness) { _, val in
+            player.updateAmbient(brightness: val, spread: ambientSpread)
+        }
+        .onChange(of: ambientSpread) { _, val in
+            player.updateAmbient(brightness: ambientBrightness, spread: val)
+        }
         .onChange(of: player.showNextEpisodePill) { _, _ in updateNextCountdown() }
         .onChange(of: audioOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
         .onChange(of: subOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
         .onChange(of: ambientOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
         .onChange(of: chaptersOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
+            fullScreenTransitioning = true
+            outOfViewSince = nil
+            suppressAutoPiPUntil = Date().addingTimeInterval(2.5)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
+            fullScreenTransitioning = true
+            outOfViewSince = nil
+            suppressAutoPiPUntil = Date().addingTimeInterval(2.5)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
+            fullScreenTransitioning = false
+            outOfViewSince = nil
+            suppressAutoPiPUntil = Date().addingTimeInterval(1.5)
             player.updateDisplayEffects()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
+            fullScreenTransitioning = false
+            outOfViewSince = nil
+            suppressAutoPiPUntil = Date().addingTimeInterval(1.5)
             player.updateDisplayEffects()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
             player.updateDisplayEffects()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            evaluateAutoPiP()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            evaluateAutoPiP()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { _ in
+            evaluateAutoPiP()
         }
         .onKeyPress { key in
             showHUD()
@@ -6451,6 +8132,15 @@ struct Screening: View {
         .task {
             focused = true
             scheduleAutoHide()
+            if autoPiPTask == nil {
+                autoPiPTask = Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { break }
+                        evaluateAutoPiP()
+                    }
+                }
+            }
             if keyMonitor == nil {
                 keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
                     guard event.keyCode == 49, event.modifierFlags.intersection([.command, .option, .control]).isEmpty else {
@@ -6555,6 +8245,8 @@ struct Screening: View {
                 NSEvent.removeMonitor(monitor)
                 scrollMonitor = nil
             }
+            autoPiPTask?.cancel()
+            autoPiPTask = nil
             hideTask?.cancel()
             countdownTask?.cancel()
             setCursorHidden(false)

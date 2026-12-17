@@ -65,6 +65,8 @@ typedef struct {
     float spread;        // ambient glow spread / falloff reach
     float isHDR;         // 1.0 when outputting PQ/HLG HDR EDR, 0.0 for SDR
     float dynamicGain;   // subtle HDR10+ / DV RPU dynamic scene exposure shaping (1.0 neutral)
+    float temporalAlpha; // exponential smoothing factor for flicker-free ambient glow
+    float _pad[3];
 } AmbientUniforms;
 
 static NSString *const kMetalShadersSource =
@@ -84,6 +86,10 @@ static NSString *const kMetalShadersSource =
  "    float spread;\n"
  "    float isHDR;\n"
  "    float dynamicGain;\n"
+ "    float temporalAlpha;\n"
+ "    float _pad0;\n"
+ "    float _pad1;\n"
+ "    float _pad2;\n"
  "};\n"
  "\n"
  "vertex VertexOut vertFullscreen(uint vid [[vertex_id]]) {\n"
@@ -128,6 +134,17 @@ static NSString *const kMetalShadersSource =
  "    float2 uv = u.rect.xy + clamp(in.uv, float2(0.0), float2(1.0)) * u.rect.zw;\n"
  "    float3 c = clamp(float3(videoTex.sample(linearSamp, uv).rgb), float3(0.0), float3(1.0));\n"
  "    return half4(half3(c), half(1.0));\n"
+ "}\n"
+ "\n"
+ "fragment half4 fragTemporalBlend(VertexOut in [[stage_in]],\n"
+ "                                 texture2d<half> prevTex [[texture(0)]],\n"
+ "                                 texture2d<half> currTex [[texture(1)]],\n"
+ "                                 sampler linearSamp [[sampler(0)]],\n"
+ "                                 constant AmbientUniforms &u [[buffer(0)]]) {\n"
+ "    float3 prev = float3(prevTex.sample(linearSamp, in.uv).rgb);\n"
+ "    float3 curr = float3(currTex.sample(linearSamp, in.uv).rgb);\n"
+ "    float3 blended = mix(prev, curr, clamp(u.temporalAlpha, 0.01, 1.0));\n"
+ "    return half4(half3(max(blended, float3(0.0))), half(1.0));\n"
  "}\n"
  "\n"
  "fragment half4 fragBlur(VertexOut in [[stage_in]],\n"
@@ -194,6 +211,8 @@ static NSString *const kMetalShadersSource =
 @implementation MovieView {
     mpv_handle *player;
     mpv_render_context *renderer;
+    BOOL gpuNextActive;
+    CAMetalLayer *vkLayer;
 
     CGLContextObj cglContext;
     GLuint ioFBO;
@@ -209,12 +228,17 @@ static NSString *const kMetalShadersSource =
     id<MTLRenderPipelineState> pipeBlur;
     id<MTLRenderPipelineState> pipeCompose;
     id<MTLRenderPipelineState> pipeSnapshot;
+    id<MTLRenderPipelineState> pipeTemporalBlend;
     id<MTLSamplerState> linearSampler;
     id<MTLTexture> ioMetalTex;
     id<MTLTexture> blurA1;
     id<MTLTexture> blurA2;
     id<MTLTexture> blurB1;
     id<MTLTexture> blurB2;
+    id<MTLTexture> ambientHistA;
+    id<MTLTexture> ambientHistB;
+    BOOL ambientHistoryValid;
+    double lastAmbientUpdateTime;
     id<MTLTexture> snapshotTex;
 
     BOOL metalFXAvailable;
@@ -347,6 +371,10 @@ static NSString *const kMetalShadersSource =
     [CATransaction setDisableActions:YES];
     layer.frame = self.bounds;
     layer.contentsScale = scale;
+    if (vkLayer) {
+        vkLayer.frame = self.bounds;
+        vkLayer.contentsScale = scale;
+    }
     CGSize px = CGSizeMake(round(self.bounds.size.width * scale), round(self.bounds.size.height * scale));
     if (px.width > 0 && px.height > 0) {
         layer.drawableSize = px;
@@ -399,6 +427,7 @@ static NSString *const kMetalShadersSource =
     pipeBlur = [self makePipelineWithLibrary:lib fragment:@"fragBlur" pixelFormat:MTLPixelFormatRGBA16Float];
     pipeCompose = [self makePipelineWithLibrary:lib fragment:@"fragCompose" pixelFormat:MTLPixelFormatRGBA16Float];
     pipeSnapshot = [self makePipelineWithLibrary:lib fragment:@"fragSnapshot" pixelFormat:MTLPixelFormatBGRA8Unorm];
+    pipeTemporalBlend = [self makePipelineWithLibrary:lib fragment:@"fragTemporalBlend" pixelFormat:MTLPixelFormatRGBA16Float];
 
     MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
     sd.minFilter = MTLSamplerMinMagFilterLinear;
@@ -411,6 +440,8 @@ static NSString *const kMetalShadersSource =
     blurA2 = [self makeBlurTextureWidth:192 height:108];
     blurB1 = [self makeBlurTextureWidth:64 height:36];
     blurB2 = [self makeBlurTextureWidth:64 height:36];
+    ambientHistA = [self makeBlurTextureWidth:192 height:108];
+    ambientHistB = [self makeBlurTextureWidth:192 height:108];
 
     void *mfxHandle = dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY);
     if (mfxHandle && NSClassFromString(@"MTLFXSpatialScalerDescriptor") != Nil) {
@@ -538,6 +569,7 @@ static NSString *const kMetalShadersSource =
         self->ambientEnabled = enabled;
         self->ambientBrightness = b;
         self->ambientSpread = s;
+        if (!enabled) self->ambientHistoryValid = NO;
     });
     [self scheduleRender];
 }
@@ -852,6 +884,125 @@ enableBitstream:(BOOL)enableBitstream {
     return YES;
 }
 
+- (BOOL)tryStartGpuNext:(NSString *)path
+                  options:(NSDictionary<NSString *, NSString *> *)options
+              audioDevice:(nullable NSString *)audioDevice
+          enableBitstream:(BOOL)enableBitstream {
+    __block CAMetalLayer *vkTarget = nil;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        if (!self->vkLayer) {
+            CAMetalLayer *sub = [CAMetalLayer layer];
+            sub.device = self->metalDevice;
+            sub.pixelFormat = MTLPixelFormatRGBA16Float;
+            sub.wantsExtendedDynamicRangeContent = YES;
+            sub.frame = self.bounds;
+            CGFloat sc = self.window.backingScaleFactor;
+            sub.contentsScale = (sc > 0.0) ? sc : 2.0;
+            [[self metalLayer] addSublayer:sub];
+            self->vkLayer = sub;
+        }
+        vkTarget = self->vkLayer;
+    });
+    if (!vkTarget) return NO;
+
+    atomic_store(&shuttingDown, false);
+    player = mpv_create();
+    if (!player) return NO;
+
+    for (NSString *key in options) {
+        if ([key isEqualToString:@"vo"] || [key isEqualToString:@"opengl-pbo"]) continue;
+        mpv_set_option_string(player, key.UTF8String, options[key].UTF8String);
+    }
+    mpv_set_option_string(player, "vo", "gpu-next");
+    mpv_set_option_string(player, "gpu-api", "vulkan");
+    mpv_set_option_string(player, "gpu-context", "macvk");
+    int64_t widVal = (int64_t)(intptr_t)((__bridge void *)vkTarget);
+    mpv_set_option(player, "wid", MPV_FORMAT_INT64, &widVal);
+
+    if (mpv_initialize(player) < 0) {
+        mpv_terminate_destroy(player);
+        player = NULL;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            [self->vkLayer removeFromSuperlayer];
+            self->vkLayer = nil;
+        });
+        return NO;
+    }
+
+    BOOL wantExclusive = enableBitstream || [options[@"audio-exclusive"] isEqualToString:@"yes"];
+    if (wantExclusive) {
+        int count = [self read:@"audio-device-list/count"].intValue;
+        NSString *exclusiveDevice = nil;
+        for (int i = 0; i < count; ++i) {
+            NSString *prefix = [NSString stringWithFormat:@"audio-device-list/%d/", i];
+            NSString *name = [self read:[prefix stringByAppendingString:@"name"]];
+            NSString *desc = [self read:[prefix stringByAppendingString:@"description"]];
+            if (![name hasPrefix:@"coreaudio/"]) continue;
+            if (audioDevice.length > 0 && ([desc isEqualToString:audioDevice] || [name containsString:audioDevice])) {
+                exclusiveDevice = [name stringByReplacingCharactersInRange:NSMakeRange(0, 9) withString:@"coreaudio_exclusive"];
+                break;
+            }
+        }
+        if (exclusiveDevice.length > 0) mpv_set_property_string(player, "audio-device", exclusiveDevice.UTF8String);
+        mpv_set_property_string(player, "audio-exclusive", "yes");
+        if (enableBitstream) {
+            NSString *spdif = options[@"audio-spdif"];
+            if (spdif.length == 0) spdif = @"ac3,eac3,truehd";
+            mpv_set_property_string(player, "audio-spdif", spdif.UTF8String);
+        } else {
+            mpv_set_property_string(player, "audio-spdif", "");
+            mpv_set_property_string(player, "audio-format", "no");
+        }
+    } else if (audioDevice.length > 0) {
+        int count = [self read:@"audio-device-list/count"].intValue;
+        for (int i = 0; i < count; ++i) {
+            NSString *prefix = [NSString stringWithFormat:@"audio-device-list/%d/", i];
+            NSString *name = [self read:[prefix stringByAppendingString:@"name"]];
+            NSString *desc = [self read:[prefix stringByAppendingString:@"description"]];
+            if ([name hasPrefix:@"coreaudio/"] && ([desc isEqualToString:audioDevice] || [name containsString:audioDevice])) {
+                mpv_set_property_string(player, "audio-device", name.UTF8String);
+                break;
+            }
+        }
+    }
+
+    gpuNextActive = YES;
+    [self send:@[@"loadfile", path]];
+    return YES;
+}
+
+- (void)start:(NSString *)path
+      options:(NSDictionary<NSString *, NSString *> *)options
+  audioDevice:(nullable NSString *)audioDevice
+enableBitstream:(BOOL)enableBitstream
+   useGpuNext:(BOOL)useGpuNext
+   completion:(void (^)(BOOL ok, BOOL usingGpuNext))completion {
+    NSString *pathCopy = [path copy];
+    NSDictionary<NSString *, NSString *> *optsCopy = [options copy];
+    NSString *devCopy = [audioDevice copy];
+    dispatch_async(renderQueue, ^{
+        if (atomic_load(&self->shuttingDown)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(NO, NO);
+            });
+            return;
+        }
+        BOOL ok = NO;
+        BOOL usedGpuNext = NO;
+        if (useGpuNext) {
+            ok = [self tryStartGpuNext:pathCopy options:optsCopy audioDevice:devCopy enableBitstream:enableBitstream];
+            usedGpuNext = ok;
+        }
+        if (!ok) {
+            ok = [self start:pathCopy options:optsCopy audioDevice:devCopy enableBitstream:enableBitstream];
+            usedGpuNext = NO;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(ok && !atomic_load(&self->shuttingDown), usedGpuNext);
+        });
+    });
+}
+
 - (void)start:(NSString *)path
       options:(NSDictionary<NSString *, NSString *> *)options
   audioDevice:(nullable NSString *)audioDevice
@@ -972,7 +1123,7 @@ enableBitstream:(BOOL)enableBitstream
 }
 
 - (void)renderFrameOnRenderQueue {
-    if (atomic_load(&shuttingDown) || !renderer || !cglContext || !commandQueue || !pipePassthrough) return;
+    if (atomic_load(&shuttingDown) || gpuNextActive || !renderer || !cglContext || !commandQueue || !pipePassthrough) return;
 
     int width = cachedDrawableWidth;
     int height = cachedDrawableHeight;
@@ -1075,9 +1226,34 @@ enableBitstream:(BOOL)enableBitstream
         } else {
             [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeExtract tex0:sourceTex tex1:nil tex2:nil uniforms:&u];
 
+            id<MTLTexture> blurSeed = blurA1;
+            if (pipeTemporalBlend && ambientHistA && ambientHistB) {
+                double ambNow = CACurrentMediaTime();
+                if (!ambientHistoryValid) {
+                    u.temporalAlpha = 1.0f;
+                } else {
+                    double dt = fmax(0.001, fmin(0.25, ambNow - lastAmbientUpdateTime));
+                    u.temporalAlpha = (float)(1.0 - exp(-dt / 0.40));
+                }
+                [self encodePassWithCommandBuffer:cmdBuf
+                                           target:ambientHistB
+                                         pipeline:pipeTemporalBlend
+                                             tex0:ambientHistA
+                                             tex1:blurA1
+                                             tex2:nil
+                                         uniforms:&u];
+                id<MTLTexture> tmpHist = ambientHistA;
+                ambientHistA = ambientHistB;
+                ambientHistB = tmpHist;
+                ambientHistoryValid = YES;
+                lastAmbientUpdateTime = ambNow;
+                blurSeed = ambientHistA;
+            }
+
             for (int i = 0; i < 2; ++i) {
+                id<MTLTexture> passIn = (i == 0) ? blurSeed : blurA1;
                 u.step[0] = 1.0f / (float)blurA1.width; u.step[1] = 0.0f;
-                [self encodePassWithCommandBuffer:cmdBuf target:blurA2 pipeline:pipeBlur tex0:blurA1 tex1:nil tex2:nil uniforms:&u];
+                [self encodePassWithCommandBuffer:cmdBuf target:blurA2 pipeline:pipeBlur tex0:passIn tex1:nil tex2:nil uniforms:&u];
                 u.step[0] = 0.0f; u.step[1] = 1.0f / (float)blurA1.height;
                 [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeBlur tex0:blurA2 tex1:nil tex2:nil uniforms:&u];
             }
@@ -1199,6 +1375,9 @@ enableBitstream:(BOOL)enableBitstream
                 CGLSetCurrentContext(NULL);
             }
             self->snapshotTex = nil;
+            self->ambientHistA = nil;
+            self->ambientHistB = nil;
+            self->ambientHistoryValid = NO;
             self->spatialScaler = nil;
             self->metalFXOutTex = nil;
             [self destroyIOSurfaceBridge];
@@ -1206,6 +1385,14 @@ enableBitstream:(BOOL)enableBitstream
                 CGLDestroyContext(self->cglContext);
                 self->cglContext = NULL;
             }
+            self->gpuNextActive = NO;
+        });
+    }
+    if (vkLayer) {
+        CALayer *oldVK = vkLayer;
+        vkLayer = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [oldVK removeFromSuperlayer];
         });
     }
     if (player) {

@@ -836,6 +836,8 @@ final class SpatialAudioEngine: @unchecked Sendable {
     private var currentVolume: Float = 1.0
     private var lastKnownTime: Double = 0.0
     private var lastRestartAt: TimeInterval = 0.0
+    private var lastClockSampleTime: Double = -1.0
+    private var lastClockSampleWall: TimeInterval = 0.0
     private var generation: UInt64 = 0
     private var pendingSeekWork: DispatchWorkItem?
     private(set) var mode: Mode = .none
@@ -844,13 +846,14 @@ final class SpatialAudioEngine: @unchecked Sendable {
     private var currentTrackFFIndex: Int?
     private var currentCodec: String = ""
     private var sourceMode: SourceMode = .none
+    private var forcePCM = false
     private var pendingEC3Frames: [(data: Data, durationSamples: Int64)] = []
     private var onFailure: (@Sendable () -> Void)?
 
     init() {
         let initial = AVSampleBufferAudioRenderer()
         initial.allowedAudioSpatializationFormats = .monoStereoAndMultichannel
-        initial.audioTimePitchAlgorithm = .spectral
+        initial.audioTimePitchAlgorithm = .timeDomain
         self.renderer = initial
         self.synchronizer.addRenderer(initial)
         installFlushObserverLocked(for: initial)
@@ -862,7 +865,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
             self.flushObserver = nil
         }
         flushObserver = NotificationCenter.default.addObserver(
-            forName: AVSampleBufferAudioRenderer.wasFlushedAutomaticallyNotification,
+            forName: .AVSampleBufferAudioRendererWasFlushedAutomatically,
             object: target,
             queue: nil
         ) { [weak self] _ in
@@ -886,7 +889,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
         let fresh = AVSampleBufferAudioRenderer()
         fresh.allowedAudioSpatializationFormats = .monoStereoAndMultichannel
-        fresh.audioTimePitchAlgorithm = .spectral
+        fresh.audioTimePitchAlgorithm = .timeDomain
         fresh.volume = currentVolume
         fresh.isMuted = false
         renderer = fresh
@@ -924,6 +927,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
             self.running = false
             self.mode = .none
             self.sourceMode = .none
+            self.forcePCM = false
             self.teardownSourcesLocked()
             self.synchronizer.rate = 0.0
             if self.renderer.status == .failed {
@@ -1005,6 +1009,11 @@ final class SpatialAudioEngine: @unchecked Sendable {
         }
     }
 
+    func currentAudioTime() -> Double? {
+        let sec = synchronizer.currentTime().seconds
+        return sec.isFinite ? sec : nil
+    }
+
     func syncToVideoTime(_ videoSeconds: Double, paused: Bool) {
         queue.async {
             guard self.running else { return }
@@ -1023,7 +1032,8 @@ final class SpatialAudioEngine: @unchecked Sendable {
             }
 
             let nowWall = CACurrentMediaTime()
-            if nowWall - self.lastRestartAt < 1.35 {
+            let sinceRestart = nowWall - self.lastRestartAt
+            if sinceRestart < 0.45 {
                 if self.synchronizer.rate == 0 {
                     self.synchronizer.rate = self.targetRate
                 }
@@ -1032,15 +1042,19 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
             let audioNow = self.synchronizer.currentTime().seconds
             guard audioNow.isFinite else { return }
+            if abs(audioNow - self.lastClockSampleTime) > 0.01 {
+                self.lastClockSampleTime = audioNow
+                self.lastClockSampleWall = nowWall
+            } else if sinceRestart >= 1.5 && (nowWall - self.lastClockSampleWall) > 1.4 {
+                self.recreateRendererLocked()
+                self.restartLocked(at: max(0, videoSeconds), preferPCMOnFailure: true)
+                return
+            }
+
             let drift = audioNow - videoSeconds
             let absDrift = abs(drift)
-            if absDrift > 0.38 {
+            if absDrift > 1.5 && sinceRestart >= 3.0 {
                 self.restartLocked(at: max(0, videoSeconds), preferPCMOnFailure: false)
-            } else if absDrift > 0.028 {
-                let nudge: Float = self.targetRate * (drift > 0 ? 0.996 : 1.004)
-                if abs(self.synchronizer.rate - nudge) > 0.0005 {
-                    self.synchronizer.rate = nudge
-                }
             } else if abs(self.synchronizer.rate - self.targetRate) > 0.0005 {
                 self.synchronizer.rate = self.targetRate
             }
@@ -1147,16 +1161,17 @@ final class SpatialAudioEngine: @unchecked Sendable {
     }
 
     private func startAndPrimeLocked(at seconds: Double, preferPCMOnFailure: Bool) -> Mode {
+        let prepStarted = CACurrentMediaTime()
         let isSingle = currentMediaPaths.count <= 1
         let isMP4Family = isSingle && ["mp4", "m4v", "mov"].contains(URL(fileURLWithPath: currentMediaPath).pathExtension.lowercased())
-        let tryEC3 = !preferPCMOnFailure && abs(targetRate - 1.0) < 0.01 && currentCodec == "eac3"
+        let tryEC3 = !preferPCMOnFailure && !forcePCM && abs(targetRate - 1.0) < 0.01 && currentCodec == "eac3"
 
         var primed: [CMSampleBuffer] = []
         var chosenMode: Mode = .none
 
         if tryEC3 && isMP4Family && startNativeEC3Passthrough(path: currentMediaPath, startSeconds: seconds) {
             sourceMode = .mp4AssetEC3
-            primed = prebufferSamplesLocked(count: 3)
+            primed = prebufferSamplesLocked(count: 16)
             if !primed.isEmpty {
                 chosenMode = .ddPlusAtmos
             } else {
@@ -1168,7 +1183,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
         if chosenMode == .none && tryEC3 && !isMP4Family
             && startMKVEC3Passthrough(audioFFIndex: currentTrackFFIndex, startSeconds: seconds) {
             sourceMode = .fmp4PipeEC3
-            primed = prebufferSamplesLocked(count: 3)
+            primed = prebufferSamplesLocked(count: 16)
             if !primed.isEmpty {
                 chosenMode = .ddPlusAtmos
             } else {
@@ -1180,7 +1195,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
         if chosenMode == .none
             && startDiscretePCMDecoder(audioFFIndex: currentTrackFFIndex, channels: channels, startSeconds: seconds) {
             sourceMode = .pcmPipe
-            primed = prebufferSamplesLocked(count: 3)
+            primed = prebufferSamplesLocked(count: 12)
             if !primed.isEmpty {
                 chosenMode = channels >= 8 ? .discrete71 : .discrete51
             } else {
@@ -1190,6 +1205,22 @@ final class SpatialAudioEngine: @unchecked Sendable {
         }
 
         guard chosenMode != .none, !primed.isEmpty else { return .none }
+
+        if !pausedState {
+            let elapsed = CACurrentMediaTime() - prepStarted
+            if elapsed > 0.04 && elapsed < 2.5 {
+                let targetSec = seconds + elapsed
+                var skipped = 0
+                while skipped < 120,
+                      let last = primed.last,
+                      CMSampleBufferGetPresentationTimeStamp(last).seconds < targetSec {
+                    guard let next = prebufferSamplesLocked(count: 1).first else { break }
+                    if primed.count >= 12 { primed.removeFirst() }
+                    primed.append(next)
+                    skipped += 1
+                }
+            }
+        }
 
         let firstPTS = CMSampleBufferGetPresentationTimeStamp(primed[0])
         let anchorTime = (firstPTS.isValid && firstPTS.isNumeric)
@@ -1210,12 +1241,15 @@ final class SpatialAudioEngine: @unchecked Sendable {
             return .none
         }
 
+        lastClockSampleTime = -1.0
+        lastClockSampleWall = CACurrentMediaTime()
         beginPumping()
         synchronizer.setRate(pausedState ? 0.0 : targetRate, time: anchorTime)
         return chosenMode
     }
 
     private func restartLocked(at seconds: Double, preferPCMOnFailure: Bool) {
+        if preferPCMOnFailure { forcePCM = true }
         lastRestartAt = CACurrentMediaTime()
         synchronizer.rate = 0.0
         if renderer.status == .failed {
@@ -1522,29 +1556,24 @@ final class SpatialAudioEngine: @unchecked Sendable {
         guard copyOK == kCMBlockBufferNoErr else { return nil }
 
         let ts = CMTimeScale(Int32(sampleRate))
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: CMTimeValue(frame.durationSamples), timescale: ts),
-            presentationTimeStamp: nextPTS,
-            decodeTimeStamp: .invalid
+        var packetDesc = AudioStreamPacketDescription(
+            mStartOffset: 0,
+            mVariableFramesInPacket: 0,
+            mDataByteSize: UInt32(byteCount)
         )
-        var sampleSize = byteCount
         var sampleBuf: CMSampleBuffer?
-        let sStatus = CMSampleBufferCreate(
+        let sStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
             allocator: kCFAllocatorDefault,
             dataBuffer: blockBuf,
-            dataReady: true,
-            makeDataReadyCallback: nil,
-            refcon: nil,
             formatDescription: desc,
             sampleCount: 1,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
-            sampleSizeEntryCount: 1,
-            sampleSizeArray: &sampleSize,
+            presentationTimeStamp: nextPTS,
+            packetDescriptions: &packetDesc,
             sampleBufferOut: &sampleBuf
         )
         guard sStatus == noErr, let sampleBuf else { return nil }
-        nextPTS = CMTimeAdd(nextPTS, CMTime(value: CMTimeValue(frame.durationSamples), timescale: ts))
+        let stepSamples: Int64 = abs(frame.durationSamples - 1536) <= 128 ? 1536 : frame.durationSamples
+        nextPTS = CMTimeAdd(nextPTS, CMTime(value: CMTimeValue(stepSamples), timescale: ts))
         return sampleBuf
     }
 
@@ -1651,7 +1680,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
     private func readNextPCMSampleBufferLocked() -> CMSampleBuffer? {
         guard let handle = activePipe?.fileHandleForReading,
               let desc = formatDesc else { return nil }
-        let framesPerChunk = 1024
+        let framesPerChunk = 4096
         let bytesPerFrame = channels * 4
         let targetBytes = framesPerChunk * bytesPerFrame
 
@@ -1686,23 +1715,13 @@ final class SpatialAudioEngine: @unchecked Sendable {
         guard copyStatus == kCMBlockBufferNoErr else { return nil }
 
         var sampleBuf: CMSampleBuffer?
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: CMTimeValue(validFrames), timescale: 48000),
-            presentationTimeStamp: nextPTS,
-            decodeTimeStamp: .invalid
-        )
-        let sStatus = CMSampleBufferCreate(
+        let sStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
             allocator: kCFAllocatorDefault,
             dataBuffer: blockBuf,
-            dataReady: true,
-            makeDataReadyCallback: nil,
-            refcon: nil,
             formatDescription: desc,
             sampleCount: validFrames,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
-            sampleSizeEntryCount: 0,
-            sampleSizeArray: nil,
+            presentationTimeStamp: nextPTS,
+            packetDescriptions: nil,
             sampleBufferOut: &sampleBuf
         )
         guard sStatus == noErr, let sampleBuf else { return nil }
@@ -2766,10 +2785,45 @@ enum CinemaShaderCatalog {
         }
     }
 
+    private static var builtInSOFAFile: URL {
+        let dir = cache.appendingPathComponent("hrtf", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("mit_kemar_normal_pinna.sofa")
+    }
+
     static func sofaPath() -> String? {
         guard let path = defaults.string(forKey: "customSofaHRTF"), !path.isEmpty,
               FileManager.default.fileExists(atPath: path) else { return nil }
         return path
+    }
+
+    static func effectiveSOFAPath() -> String? {
+        if let custom = sofaPath() { return custom }
+        let builtIn = builtInSOFAFile
+        if FileManager.default.fileExists(atPath: builtIn.path) { return builtIn.path }
+        return nil
+    }
+
+    static func ensureBuiltInSOFA() async -> String? {
+        if let existing = effectiveSOFAPath() { return existing }
+        let dest = builtInSOFAFile
+        let mirrors = [
+            "https://sofacoustics.org/data/database/mit/mit_kemar_normal_pinna.sofa",
+            "https://raw.githubusercontent.com/hoene/libmysofa/main/share/default.sofa"
+        ]
+        for raw in mirrors {
+            guard let url = URL(string: raw) else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 15)
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               data.count > 65_536 {
+                do {
+                    try data.write(to: dest, options: .atomic)
+                    return dest.path
+                } catch {}
+            }
+        }
+        return nil
     }
 
     static func saveSOFAPath(_ path: String?) {
@@ -3537,32 +3591,93 @@ final class NativeAppleHDREngine: @unchecked Sendable {
 
 struct NativeHDRSurface: NSViewRepresentable {
     let engine: NativeAppleHDREngine
+    var cropInset: Int = 0
+    var cropHeight: Int = 0
+    var videoAspect: Double = 16.0 / 9.0
+    var fillFrame: Bool = false
+    var ambientEnabled: Bool = false
 
     final class LayerHostView: NSView {
         let displayLayer: AVSampleBufferDisplayLayer
+        private let activeMask = CALayer()
+        var cropInset = 0
+        var cropHeight = 0
+        var videoAspect = 16.0 / 9.0
+        var fillFrame = false
+        var ambientEnabled = false
+
         init(displayLayer: AVSampleBufferDisplayLayer) {
             self.displayLayer = displayLayer
             super.init(frame: .zero)
             wantsLayer = true
             layer = CALayer()
-            layer?.backgroundColor = CGColor.black
+            layer?.backgroundColor = CGColor.clear
+            activeMask.backgroundColor = CGColor.white
             layer?.addSublayer(displayLayer)
         }
         required init?(coder: NSCoder) { fatalError() }
+
         override func layout() {
             super.layout()
+            let w = bounds.width
+            let h = bounds.height
+            guard w > 1, h > 1 else { return }
+
+            let hasCrop = cropInset > 0 && cropHeight > cropInset * 2
+            let hFrac: CGFloat = hasCrop ? CGFloat(cropHeight - 2 * cropInset) / CGFloat(cropHeight) : 1.0
+            let activeAspect = max(0.3, CGFloat(videoAspect))
+            let winAspect = w / h
+
+            let tw: CGFloat
+            let th: CGFloat
+            if fillFrame {
+                if activeAspect > winAspect { th = h; tw = h * activeAspect }
+                else { tw = w; th = w / activeAspect }
+            } else {
+                if activeAspect > winAspect { tw = w; th = w / activeAspect }
+                else { th = h; tw = h * activeAspect }
+            }
+            let targetRect = CGRect(x: (w - tw) / 2, y: (h - th) / 2, width: tw, height: th)
+
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            displayLayer.frame = bounds
+            layer?.backgroundColor = ambientEnabled ? CGColor.clear : CGColor.black
+            if hasCrop {
+                let fullH = th / max(0.2, hFrac)
+                displayLayer.videoGravity = .resizeAspect
+                displayLayer.frame = CGRect(x: (w - tw) / 2, y: (h - fullH) / 2, width: tw, height: fullH)
+                activeMask.frame = targetRect
+                layer?.mask = activeMask
+            } else if ambientEnabled && !fillFrame {
+                displayLayer.videoGravity = .resizeAspect
+                displayLayer.frame = targetRect
+                activeMask.frame = targetRect
+                layer?.mask = activeMask
+            } else {
+                displayLayer.videoGravity = fillFrame ? .resizeAspectFill : .resizeAspect
+                displayLayer.frame = bounds
+                layer?.mask = nil
+            }
             CATransaction.commit()
         }
     }
 
     func makeNSView(context: Context) -> LayerHostView {
-        LayerHostView(displayLayer: engine.displayLayer)
+        let host = LayerHostView(displayLayer: engine.displayLayer)
+        host.cropInset = cropInset
+        host.cropHeight = cropHeight
+        host.videoAspect = videoAspect
+        host.fillFrame = fillFrame
+        host.ambientEnabled = ambientEnabled
+        return host
     }
 
     func updateNSView(_ nsView: LayerHostView, context: Context) {
+        nsView.cropInset = cropInset
+        nsView.cropHeight = cropHeight
+        nsView.videoAspect = videoAspect
+        nsView.fillFrame = fillFrame
+        nsView.ambientEnabled = ambientEnabled
         nsView.needsLayout = true
     }
 }

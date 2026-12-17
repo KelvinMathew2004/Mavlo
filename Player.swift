@@ -41,6 +41,7 @@ private enum SpotlightIndexer {
 /// CoreAudio/Audio MIDI devices so playback adapts to the active hardware without manual steps.
 enum DisplayClass: String, Sendable {
     case projector = "Projector"
+    case oledTV = "OLED TV"
     case hdrTV = "HDR TV"
     case xdrBuiltIn = "XDR"
     case sdrExternal = "External"
@@ -71,6 +72,10 @@ enum DisplayClass: String, Sendable {
         let diagMM = hypot(mm.width, mm.height)
         if potentialEDR < 1.4 && (diagMM >= 1400 || (pixelWidth == 1920 && pixelHeight == 1200)) {
             return .projector
+        }
+        let oledTokens = ["oled", "qd-oled", "lg tv", "bravia xr", "s90c", "s90d", "s95c", "s95d", "a95k", "a95l", "a80", "aw3225", "pg32ucdm", "fo32u2"]
+        if oledTokens.contains(where: { name.contains($0) }) {
+            return .oledTV
         }
         if potentialEDR >= 1.4 {
             return .hdrTV
@@ -199,6 +204,7 @@ final class Library: ObservableObject {
     private var active = [String: URL]()
     private var scanner: Task<Void, Never>?
     private var barPreloader: Task<Void, Never>?
+    private let folderWatcher = FolderWatcher()
     private var lastScan = Date.distantPast
     private var traktSnapshot: TraktHistorySync.Snapshot?
 
@@ -498,6 +504,12 @@ final class Library: ObservableObject {
         roots = Array(Set(locations)).sorted()
         defaults.set(roots, forKey: "roots")
         defaults.set(bookmarks, forKey: "libraryBookmarks")
+        folderWatcher.watch(paths: paths) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.playing else { return }
+                self.scan()
+            }
+        }
         let configuredServers = servers
         scanner = Task {
             let local = await Task.detached { Film.scan(paths) }.value
@@ -686,6 +698,25 @@ final class Library: ObservableObject {
         if !playing { play(film) }
     }
 
+    func openDeepLink(url: URL) {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        let items = comps.queryItems ?? []
+        if let path = items.first(where: { $0.name == "path" })?.value, !path.isEmpty {
+            let target = URL(fileURLWithPath: path)
+            if FileManager.default.fileExists(atPath: target.path) {
+                openDropped(urls: [target])
+                return
+            }
+        }
+        if let stream = items.first(where: { $0.name == "url" })?.value, let streamURL = URL(string: stream) {
+            playStream(url: streamURL)
+            return
+        }
+        if let id = items.first(where: { $0.name == "id" })?.value, !id.isEmpty {
+            openFromSpotlight(id: id)
+        }
+    }
+
     /// Pre-calculates black-bar crops AND tiny (~400 KB) scrubbing preview strips in the background
     /// while on the Home screen so playback starts cropped with instant hover previews from second 0.
     func precomputeLetterbox() {
@@ -784,6 +815,7 @@ final class Library: ObservableObject {
         let offset = restart ? 0 : progress[film.id] ?? 0
         let upNext = nextEpisode(after: film)
         let shouldAutoplayNext = defaults.object(forKey: "autoplayNextEpisode") as? Bool ?? true
+        var creditsCompleted = false
         playback = Playback(
             film: film,
             match: info[film.id],
@@ -801,15 +833,28 @@ final class Library: ObservableObject {
         ) { [weak self] event, value in
             guard let self else { return }
             if event == "error" { message = "Playback failed. See playback.log in ~/Library/Caches/Mavlo." }
-            if event != "error" && event != "cancel" {
-                progress[film.id] = value
-                defaults.set(value, forKey: "resume." + film.key)
+            if event == "credits" {
+                creditsCompleted = true
+                progress[film.id] = 100
+                defaults.set(100.0, forKey: "resume." + film.key)
+                defaults.set(true, forKey: "watched." + film.key)
                 defaults.set(Date().timeIntervalSinceReferenceDate, forKey: "lastWatched." + film.key)
-                if value >= 80 {
+                trakt.send(film, info[film.id], event: "stop", progress: 100)
+                self.pushCloudState(for: film)
+                return
+            }
+            if event != "error" && event != "cancel" {
+                let effectiveValue = (creditsCompleted && event == "stop") ? 100.0 : value
+                progress[film.id] = effectiveValue
+                defaults.set(effectiveValue, forKey: "resume." + film.key)
+                defaults.set(Date().timeIntervalSinceReferenceDate, forKey: "lastWatched." + film.key)
+                if effectiveValue >= 80 {
                     defaults.set(true, forKey: "watched." + film.key)
                 }
                 if event != "progress" {
-                    trakt.send(film, info[film.id], event: event, progress: value)
+                    if !(creditsCompleted && event == "stop") {
+                        trakt.send(film, info[film.id], event: event, progress: effectiveValue)
+                    }
                     self.pushCloudState(for: film)
                 }
             }

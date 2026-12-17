@@ -594,7 +594,9 @@ private struct HeroBackdrop: View {
             let key = targetKey
             guard key != loadedKey else { return }
             var image: NSImage?
-            if let remote, let request = ArtworkRequests.request(remote, wide: true) {
+            if let remote, remote.hasPrefix("file://"), let u = URL(string: remote) {
+                image = NSImage(contentsOf: u)
+            } else if let remote, let request = ArtworkRequests.request(remote, wide: true) {
                 if let cached = ArtworkRequests.session.configuration.urlCache?.cachedResponse(for: request) {
                     image = NSImage(data: cached.data)
                 } else if let (data, response) = try? await ArtworkRequests.session.data(for: request),
@@ -642,7 +644,14 @@ private struct TitleLogo: View {
 
     var body: some View {
         Group {
-            if let resolvedPath, !failed, let request = ArtworkRequests.request(resolvedPath, size: "w500") {
+            if let resolvedPath, resolvedPath.hasPrefix("file://"),
+               let u = URL(string: resolvedPath), let img = NSImage(contentsOf: u) {
+                Image(nsImage: img).resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 440, maxHeight: 116, alignment: .bottomLeading)
+                    .shadow(color: .black.opacity(0.65), radius: 10, y: 3)
+                    .accessibilityLabel(title)
+            } else if let resolvedPath, !failed, let request = ArtworkRequests.request(resolvedPath, size: "w500") {
                 AsyncImage(request: request) { phase in
                     if let image = phase.image {
                         image.resizable()
@@ -678,7 +687,13 @@ struct Art: View {
                 if let frame {
                     Image(nsImage: frame).resizable().scaledToFill()
                 }
-                if let remote {
+                if let remote, remote.hasPrefix("file://"),
+                   let u = URL(string: remote), let localImg = NSImage(contentsOf: u) {
+                    Image(nsImage: localImg).resizable()
+                        .aspectRatio(contentMode: wide ? .fill : .fit)
+                        .frame(width: rect.size.width, height: rect.size.height)
+                        .background(ink)
+                } else if let remote {
                     AsyncImage(request: ArtworkRequests.request(remote, wide: wide)) { phase in
                         if let image = phase.image {
                             image.resizable()
@@ -727,7 +742,7 @@ private struct LibraryTile: View {
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
                                     Capsule().fill(.black.opacity(0.55))
-                                    LiquidFill().frame(width: geo.size.width * fraction)
+                                    LiquidFill(leadingGlow: fraction < 0.99).frame(width: geo.size.width * fraction)
                                 }
                                 .clipShape(Capsule())
                             }
@@ -1347,6 +1362,21 @@ private struct RatingPopover: View {
     }
 }
 
+private struct LibraryGroup: Identifiable {
+    let id: String
+    let isShow: Bool
+    let episodes: [Film]
+    let active: Film
+
+    var badgeText: String? {
+        if isShow {
+            return episodes.count > 1 ? "\(episodes.count) eps" : active.label
+        }
+        if episodes.count > 1 { return "\(episodes.count) Versions" }
+        return active.isBluRayDisc ? "Blu-ray" : nil
+    }
+}
+
 struct Home: View {
     @ObservedObject var library: Library
     @State private var ratingOpen = false
@@ -1463,11 +1493,43 @@ struct Home: View {
         }
     }
 
-    /// Groups episodes of the same TV show into one poster card while keeping movies individual.
+    private func movieVersionKey(for film: Film) -> String {
+        if let tid = library.info[film.id]?.id, tid > 0 { return "tmdb::\(tid)" }
+        let normTitle = film.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let yr = String((library.info[film.id]?.release_date ?? film.year).prefix(4))
+        return "mv::\(normTitle)|\(yr)"
+    }
+
+    private func versionLabel(for film: Film) -> String {
+        let name = (film.bdmvRoot ?? film.url).lastPathComponent.lowercased()
+        var tags = [String]()
+        if film.isBluRayDisc { tags.append("Blu-ray") }
+        if name.contains("2160") || name.contains("4k") || name.contains("uhd") { tags.append("4K") }
+        else if name.contains("1080") { tags.append("1080p") }
+        else if name.contains("720") { tags.append("720p") }
+        if name.contains("dovi") || name.contains("dv.") || name.contains("dolby.vision") { tags.append("DV") }
+        else if name.contains("hdr10+") || name.contains("hdr10plus") { tags.append("HDR10+") }
+        else if name.contains("hdr") { tags.append("HDR") }
+        if name.contains("remux") { tags.append("Remux") }
+        if name.contains("director") { tags.append("Director's Cut") }
+        else if name.contains("extended") { tags.append("Extended") }
+        else if name.contains("imax") { tags.append("IMAX") }
+        return tags.isEmpty ? film.url.deletingPathExtension().lastPathComponent : tags.joined(separator: " · ")
+    }
+
+    private func movieVersions(for film: Film) -> [Film] {
+        guard film.episode == nil else { return [] }
+        let key = movieVersionKey(for: film)
+        return library.films.filter { $0.episode == nil && movieVersionKey(for: $0) == key }
+    }
+
+    /// Groups episodes of the same TV show and multi-version editions of the same movie into one poster card.
     private var groupedVisible: [LibraryGroup] {
         var result = [LibraryGroup]()
         var showBuckets = [String: [Film]]()
         var showOrder = [String]()
+        var movieBuckets = [String: [Film]]()
+        var movieOrder = [String]()
 
         for film in visible {
             if film.episode != nil {
@@ -1475,7 +1537,19 @@ struct Home: View {
                 if showBuckets[key] == nil { showOrder.append(key) }
                 showBuckets[key, default: []].append(film)
             } else {
-                result.append(LibraryGroup(id: film.id, isShow: false, episodes: [film], active: film))
+                let key = movieVersionKey(for: film)
+                if movieBuckets[key] == nil { movieOrder.append(key) }
+                movieBuckets[key, default: []].append(film)
+            }
+        }
+
+        for key in movieOrder {
+            guard let versions = movieBuckets[key], !versions.isEmpty else { continue }
+            if versions.count == 1 {
+                result.append(LibraryGroup(id: versions[0].id, isShow: false, episodes: versions, active: versions[0]))
+            } else {
+                let active = (library.selected.flatMap { sel in versions.first { $0 == sel } }) ?? versions[0]
+                result.append(LibraryGroup(id: "ver::\(key)", isShow: false, episodes: versions, active: active))
             }
         }
 
@@ -1600,6 +1674,7 @@ struct Home: View {
         let rewatch = watched && !resume
         let meta = heroMeta(for: film, match: match)
         let episodes = showEpisodes(for: film)
+        let versions = movieVersions(for: film)
         let primaryLabel = film.episode != nil
             ? (resume ? "Resume \(film.label)" : (rewatch ? "Rewatch \(film.label)" : "Play \(film.label)"))
             : (resume ? "Resume" : (rewatch ? "Rewatch" : "Play"))
@@ -1699,6 +1774,32 @@ struct Home: View {
             HStack(spacing: 12) {
                 ResumeProgressButton(title: primaryLabel, mode: buttonMode) {
                     library.play(film, restart: rewatch)
+                }
+                if versions.count > 1 {
+                    Menu {
+                        ForEach(versions) { ver in
+                            Button {
+                                library.select(ver)
+                            } label: {
+                                if ver == film {
+                                    Label(versionLabel(for: ver), systemImage: "checkmark")
+                                } else {
+                                    Text(versionLabel(for: ver))
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(versionLabel(for: film), systemImage: "square.on.square")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
+                            .glassEffect(.regular.interactive(), in: Capsule())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Switch movie version or cut")
                 }
                 if let col = collectionFor(film) {
                     let filtering = activeCollection?.id == col.id
@@ -1910,12 +2011,14 @@ struct Home: View {
                             ForEach(groupedVisible) { group in
                                 let film = group.active
                                 let isSelected = library.selected == film ||
-                                    (group.isShow && library.selected != nil && group.episodes.contains(library.selected!))
+                                    (library.selected != nil && group.episodes.contains(library.selected!))
                                 let tileWatched = library.isWatched(film)
+                                let rawProgress = library.progress[film.id] ?? 0
+                                let tileProgress = (tileWatched && !(rawProgress > 0 && rawProgress < 95)) ? 100.0 : rawProgress
                                 LibraryTile(film: film,
                                             hit: library.info[film.id],
                                             selected: isSelected,
-                                            progress: library.progress[film.id] ?? 0,
+                                            progress: tileProgress,
                                             badgeText: group.badgeText) {
                                     library.select(film)
                                 }
@@ -2070,12 +2173,14 @@ struct Preferences: View {
     @AppStorage("matchRefreshRate") var matchRefreshRate = true
     @AppStorage("motionSmoothing") var motionSmoothing = false
     @AppStorage("enableNativeAppleHDR") var enableNativeAppleHDR = true
+    @AppStorage("enableGpuNext") var enableGpuNext = false
     @AppStorage("enableCinemaUpscaling") var enableCinemaUpscaling = false
     @AppStorage("enableIVTC") var enableIVTC = false
     @AppStorage("blackoutOtherScreens") var blackoutOtherScreens = true
     @AppStorage("enableSkipSegments") var enableSkipSegments = true
     @AppStorage("autoSkipIntro") var autoSkipIntro = false
     @AppStorage("autoplayNextEpisode") var autoplayNextEpisode = true
+    @AppStorage("autoPiPOnBackground") var autoPiPOnBackground = false
     @AppStorage("autoFetchMissingSubs") var autoFetchMissingSubs = true
     @AppStorage("keepBlackBars") var keepBlackBars = false
     @AppStorage("disableAmbient") var disableAmbient = false
@@ -2098,6 +2203,7 @@ struct Preferences: View {
     @AppStorage("subPosPercentScreen") var subPosScreen = 5.0
     @AppStorage("subBackdrop") var subBackdrop = false
     @AppStorage("hideSubs") var hide = false
+    @AppStorage("smartForcedSubs") var smartForcedSubs = false
     @State var audioDevices = [CoreAudioDevice]()
     @State var activeDisplayLUT = ""
     @State var activeAutoEQName = ""
@@ -2221,6 +2327,11 @@ struct Preferences: View {
                 Toggle("Show Skip Intro & Credits buttons", isOn: $enableSkipSegments)
                 Toggle("Auto-skip intros & recaps", isOn: $autoSkipIntro)
                 Toggle("Autoplay next episode when finished", isOn: $autoplayNextEpisode)
+                optionToggle(
+                    "Automatic Picture in Picture",
+                    subtitle: "Switches to PiP when Mavlo leaves view and returns when the full window is back in view.",
+                    isOn: $autoPiPOnBackground
+                )
             }
 
             Section("Widescreen & Ambient") {
@@ -2278,6 +2389,11 @@ struct Preferences: View {
                         "Native Apple Dolby Vision & HDR10+",
                         subtitle: "Uses macOS's built-in HDR display engine on supported XDR screens and HDR TVs.",
                         isOn: $enableNativeAppleHDR
+                    )
+                    optionToggle(
+                        "libplacebo Vulkan Engine (DV Profile 7 FEL)",
+                        subtitle: "Experimental gpu-next Vulkan renderer for dual-layer Blu-ray Dolby Vision FEL & per-frame HDR10+.",
+                        isOn: $enableGpuNext
                     )
                     optionToggle(
                         "Fix old DVD & TV cadence (IVTC)",
@@ -2524,6 +2640,11 @@ struct Preferences: View {
                     "Auto-sync to voices",
                     subtitle: "Automatically lines up text subtitles if they're ahead or behind speech.",
                     isOn: Binding(get: { !disableAutoSyncSubs }, set: { disableAutoSyncSubs = !$0 })
+                )
+                optionToggle(
+                    "Forced-only when audio matches language",
+                    subtitle: "Keeps only forced captions when dialogue matches your language, and enables full subs on foreign audio.",
+                    isOn: $smartForcedSubs
                 )
                 Toggle("Start with subtitles off", isOn: $hide)
             } header: {
@@ -2838,7 +2959,11 @@ struct Mavlo: App {
             .onContinueUserActivity(CSSearchableItemActionType) { activity in
                 if let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String { library.openFromSpotlight(id: id) }
             }
-            .onOpenURL { url in if url.isFileURL { library.openDropped(urls: [url]) } else { library.playStream(url: url) } }
+            .onOpenURL { url in
+                if url.isFileURL { library.openDropped(urls: [url]) }
+                else if url.scheme?.lowercased() == "mavlo" { library.openDeepLink(url: url) }
+                else { library.playStream(url: url) }
+            }
             .dropDestination(for: URL.self) { urls, _ in library.openDropped(urls: urls); return !urls.isEmpty }
         }
         .defaultSize(width: 1200, height: 780)

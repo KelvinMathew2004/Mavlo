@@ -6,7 +6,7 @@
 	<dict>
 		<key>Resources/Assets.car</key>
 		<data>
-		x2mxPRNRwtouC91qjH+0KGC/ZoI=
+		BA1CmJytJtHN40FkGFGUt4Ad8Y0=
 		</data>
 		<key>Resources/Mavlo.icns</key>
 		<data>
@@ -23,7 +23,7 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			QvVofdcZ2CK5RD1PJvAmvuGzBOA=
+			PIC0vFEo25Sy1fxg28TLBKTm8Gc=
 			</data>
 			<key>requirement</key>
 			<string>identifier "libmpv.2" and anchor apple generic and certificate leaf[subject.CN] = "Apple Development: Fnu Kelvin Mathew (56X8263N7T)" and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */</string>
@@ -32,7 +32,7 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			BXVZ5UgyQEdb+hH5EJiSaPp8e8DoLo386et08erHc8k=
+			DisAktoBN+FmHxGUE5mh18I78b1H2xprxL8GjzHYeig=
 			</data>
 		</dict>
 		<key>Resources/Mavlo.icns</key>

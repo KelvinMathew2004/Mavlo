@@ -79,6 +79,14 @@ enableBitstream:(BOOL)enableBitstream
 /// Polls the next pending mpv event name without blocking (returns @"" if none).
 - (NSString *)poll;
 
+/// Asynchronous startup with optional libplacebo Vulkan (gpu-next) rendering for DV Profile 7 FEL.
+- (void)start:(NSString *)path
+      options:(NSDictionary<NSString *, NSString *> *)options
+  audioDevice:(nullable NSString *)audioDevice
+enableBitstream:(BOOL)enableBitstream
+   useGpuNext:(BOOL)useGpuNext
+   completion:(void (^)(BOOL ok, BOOL usingGpuNext))completion;
+
 /// Tears down the Metal/IOSurface bridge, render context, and mpv handle cleanly.
 - (void)shutdown;
 

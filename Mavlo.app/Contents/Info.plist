@@ -2,6 +2,47 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mkv</string>
+				<string>mp4</string>
+				<string>m4v</string>
+				<string>mov</string>
+				<string>avi</string>
+				<string>ts</string>
+				<string>mts</string>
+				<string>m2ts</string>
+				<string>webm</string>
+				<string>mpg</string>
+				<string>mpeg</string>
+				<string>wmv</string>
+				<string>flv</string>
+				<string>vob</string>
+				<string>ogv</string>
+				<string>mxf</string>
+				<string>3gp</string>
+				<string>iso</string>
+				<string>img</string>
+				<string>dsf</string>
+				<string>dff</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Video File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.movie</string>
+				<string>public.mpeg-4</string>
+				<string>com.apple.quicktime-movie</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>Mavlo</string>
 	<key>CFBundleIconFile</key>
@@ -14,11 +55,25 @@
 	<string>Mavlo</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Mavlo URL</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>mavlo</string>
+				<string>defuse</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>NSDownloadsFolderUsageDescription</key>
 	<string>Mavlo reads your movie library and subtitle files in Downloads.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Mavlo transcribes movie audio offline on your Mac to generate subtitles.</string>
 </dict>
 </plist>

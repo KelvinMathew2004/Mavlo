@@ -630,6 +630,18 @@ actor Artwork {
         return (names, director, cast.isEmpty ? nil : Array(cast), trailer, details.belongs_to_collection?.id, details.belongs_to_collection?.name, true)
     }
 
+    private func overlayLocalSidecar(_ base: Match?, film: Film) -> Match? {
+        guard let local = LocalSidecarLoader.load(for: film) else { return base }
+        guard var hit = base else { return local }
+        if (hit.poster_path ?? "").isEmpty { hit.poster_path = local.poster_path }
+        if (hit.backdrop_path ?? "").isEmpty { hit.backdrop_path = local.backdrop_path }
+        if (hit.logo_path ?? "").isEmpty { hit.logo_path = local.logo_path }
+        if (hit.overview ?? "").isEmpty { hit.overview = local.overview }
+        if hit.director == nil { hit.director = local.director }
+        if (hit.cast ?? []).isEmpty { hit.cast = local.cast }
+        return hit
+    }
+
     func match(_ film: Film, token: String) async throws -> Match? {
         let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let movie = film.episode == nil
@@ -663,9 +675,9 @@ actor Artwork {
             if changed {
                 try? JSONEncoder().encode(hit).write(to: file, options: .atomic)
             }
-            return hit
+            return overlayLocalSidecar(hit, film: film)
         }
-        guard !token.isEmpty else { return nil }
+        guard !token.isEmpty else { return LocalSidecarLoader.load(for: film) }
         var hit: Match?
         if let tmdbID = film.remoteTMDBID, movie,
            let directURL = URL(string: "https://api.themoviedb.org/3/movie/\(tmdbID)") {
@@ -688,7 +700,7 @@ actor Artwork {
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
             hit = try JSONDecoder().decode(Results.self, from: data).results.first
         }
-        guard var hit else { return nil }
+        guard var hit else { return LocalSidecarLoader.load(for: film) }
         let result = await logo(id: hit.id, movie: movie, token: token)
         if result.checked {
             hit.logo_path = result.path
@@ -708,6 +720,6 @@ actor Artwork {
             hit.collection_checked = true
         }
         try JSONEncoder().encode(hit).write(to: file, options: .atomic)
-        return hit
+        return overlayLocalSidecar(hit, film: film)
     }
 }

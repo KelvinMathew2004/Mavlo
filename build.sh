@@ -1,8 +1,8 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")"
-source_dir=${DEFUSE_MPV_DIR:-"$PWD/.build/mpv"}
-identity=${DEFUSE_SIGNING_IDENTITY:-"Apple Development"}
+source_dir=${MAVLO_MPV_DIR:-"$PWD/.build/mpv"}
+identity=${MAVLO_SIGNING_IDENTITY:-"Apple Development"}
 if [ ! -d "$source_dir" ]; then
     mkdir -p "$(dirname "$source_dir")"
     git clone --filter=blob:none https://github.com/mpv-player/mpv.git "$source_dir"
@@ -40,7 +40,36 @@ cat > "$app/Info.plist" <<'PLIST'
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>NSDownloadsFolderUsageDescription</key><string>Mavlo reads your movie library and subtitle files in Downloads.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Mavlo transcribes movie audio offline on your Mac to generate subtitles.</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>CFBundleURLTypes</key>
+<array>
+  <dict>
+    <key>CFBundleURLName</key><string>Mavlo URL</string>
+    <key>CFBundleURLSchemes</key>
+    <array><string>mavlo</string><string>defuse</string></array>
+  </dict>
+</array>
+<key>CFBundleDocumentTypes</key>
+<array>
+  <dict>
+    <key>CFBundleTypeName</key><string>Video File</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+    <key>CFBundleTypeExtensions</key>
+    <array>
+      <string>mkv</string><string>mp4</string><string>m4v</string><string>mov</string>
+      <string>avi</string><string>ts</string><string>mts</string><string>m2ts</string>
+      <string>webm</string><string>mpg</string><string>mpeg</string><string>wmv</string>
+      <string>flv</string><string>vob</string><string>ogv</string><string>mxf</string>
+      <string>3gp</string><string>iso</string><string>img</string><string>dsf</string><string>dff</string>
+    </array>
+    <key>LSItemContentTypes</key>
+    <array>
+      <string>public.movie</string><string>public.mpeg-4</string><string>com.apple.quicktime-movie</string>
+    </array>
+  </dict>
+</array>
 </dict></plist>
 PLIST
 /usr/libexec/PlistBuddy -c "Merge $stage/icon.plist" "$app/Info.plist"
