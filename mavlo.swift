@@ -270,147 +270,101 @@ private struct LaunchSplashView: View {
     let isReady: Bool
     let onFinished: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var startDate = Date()
     @State private var revealStarted = false
     @State private var bgOpacity: Double = 1.0
-    @State private var logoScale: CGFloat = 0.80
+    @State private var logoScale: CGFloat = 0.84
     @State private var logoOpacity: Double = 1.0
 
     private func triggerRevealIfReady(elapsed: TimeInterval) {
-        guard !revealStarted, isReady, elapsed >= 2.15 else { return }
+        guard !revealStarted, isReady, elapsed >= 2.0 else { return }
         revealStarted = true
-        withAnimation(.easeInOut(duration: 0.54)) {
+        withAnimation(.easeInOut(duration: 0.50)) {
             bgOpacity = 0.0
         }
-        withAnimation(.easeIn(duration: 0.48)) {
-            logoScale = 1.24
+        withAnimation(.easeIn(duration: 0.44)) {
+            logoScale = 1.18
             logoOpacity = 0.0
         }
         Task {
-            try? await Task.sleep(for: .milliseconds(560))
+            try? await Task.sleep(for: .milliseconds(520))
             onFinished()
         }
     }
 
     var body: some View {
+        let isDark = (colorScheme == .dark)
         TimelineView(.animation) { timeline in
             let elapsed = max(0, timeline.date.timeIntervalSince(startDate))
-            let rawFill = min(1.0, elapsed / 1.70)
+            let rawFill = min(1.0, elapsed / 1.55)
             let easedFill = 1.0 - pow(1.0 - rawFill, 2.2)
             let fillLevel = CGFloat(easedFill * 1.08)
-            let phase = CGFloat(elapsed * 5.8)
-            let settleGlow = rawFill >= 1.0 ? min(1.0, (elapsed - 1.70) / 0.35) : 0.0
-            let activeScale: CGFloat = revealStarted ? logoScale : (0.80 + 0.22 * CGFloat(easedFill))
+            let phase = CGFloat(elapsed * 5.6)
+            let activeScale: CGFloat = revealStarted ? logoScale : (0.84 + 0.16 * CGFloat(easedFill))
 
-            let logoSize: CGFloat = 224
+            let logoSize: CGFloat = 216
             let tubeWidth: CGFloat = logoSize * 0.148
             let tubeStyle = StrokeStyle(lineWidth: tubeWidth, lineCap: .round, lineJoin: .round)
             let liquidStyle = StrokeStyle(lineWidth: tubeWidth * 0.90, lineCap: .round, lineJoin: .round)
 
             ZStack {
-                ZStack {
-                    ink
-                    RadialGradient(
-                        colors: [
-                            Color(red: 1.0, green: 0.44, blue: 0.02).opacity(0.24 * Double(easedFill) + 0.08 * settleGlow),
-                            Color(red: 0.96, green: 0.28, blue: 0.00).opacity(0.08 * Double(easedFill)),
-                            Color.clear
-                        ],
-                        center: .center,
-                        startRadius: 18,
-                        endRadius: 380
-                    )
-                }
-                .ignoresSafeArea()
-                .opacity(bgOpacity)
+                (isDark ? Color(red: 0.098, green: 0.100, blue: 0.108) : Color(nsColor: .windowBackgroundColor))
+                    .ignoresSafeArea()
+                    .opacity(bgOpacity)
 
                 ZStack {
-                    // 1. Hollow 3D clear glass play-triangle tube shell
+                    // 1. Hollow 3D neutral tube outline (zero bloom / zero glow)
                     PlayTriangleShape()
                         .stroke(
-                            LinearGradient(
-                                colors: [.white.opacity(0.26), .white.opacity(0.08), .white.opacity(0.18)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
+                            isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.09),
                             style: tubeStyle
                         )
-                        .shadow(color: .black.opacity(0.65), radius: 22, y: 10)
 
-                    // Recessed dark interior bore of the empty glass tube
                     PlayTriangleShape()
-                        .stroke(Color.black.opacity(0.46), style: liquidStyle)
+                        .stroke(
+                            isDark ? Color(white: 0.08) : Color(white: 0.90),
+                            style: liquidStyle
+                        )
 
-                    // 2. Molten 3D orange-to-tangerine liquid rising strictly inside the hollow glass tube
+                    // 2. Clean 3D orange-to-tangerine liquid rising inside the hollow play triangle
                     ZStack {
                         LinearGradient(
                             colors: [
-                                Color(red: 0.98, green: 0.22, blue: 0.00),
-                                Color(red: 1.00, green: 0.44, blue: 0.00),
-                                Color(red: 1.00, green: 0.65, blue: 0.06)
+                                Color(red: 0.98, green: 0.28, blue: 0.00),
+                                Color(red: 1.00, green: 0.46, blue: 0.00),
+                                Color(red: 1.00, green: 0.65, blue: 0.08)
                             ],
                             startPoint: .bottomLeading,
                             endPoint: .topTrailing
                         )
-                        .mask(
-                            LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 11.5)
-                        )
+                        .mask(LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 10.0))
 
-                        // Luminous golden-amber surface crest riding the rising liquid wave
-                        LinearGradient(
-                            colors: [Color(red: 1.0, green: 0.88, blue: 0.42).opacity(0.55), .clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .mask(
-                            LiquidWaveShape(progress: max(0, fillLevel - 0.02), phase: -phase * 0.9 + 1.5, amplitude: 8.5)
-                        )
-
-                        // Cylindrical 3D depth shading inside the filled liquid matching Mavlo's glossy logo
                         PlayTriangleShape()
                             .stroke(
                                 LinearGradient(
-                                    colors: [Color(red: 1.0, green: 0.86, blue: 0.44).opacity(0.70), .clear],
+                                    colors: [Color(red: 1.0, green: 0.86, blue: 0.44).opacity(0.65), .clear],
                                     startPoint: .topTrailing,
                                     endPoint: .bottomLeading
                                 ),
                                 style: StrokeStyle(lineWidth: tubeWidth * 0.34, lineCap: .round, lineJoin: .round)
                             )
                             .offset(x: 3.5, y: -5.5)
-                            .blur(radius: 5.5)
+                            .blur(radius: 5.0)
                             .blendMode(.screen)
-                            .mask(
-                                LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 11.5)
-                            )
+                            .mask(LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 10.0))
 
                         PlayTriangleShape()
                             .stroke(
-                                Color(red: 0.62, green: 0.08, blue: 0.00).opacity(0.45),
+                                Color(red: 0.62, green: 0.10, blue: 0.00).opacity(0.42),
                                 style: StrokeStyle(lineWidth: tubeWidth * 0.30, lineCap: .round, lineJoin: .round)
                             )
                             .offset(x: -3.5, y: 6.0)
                             .blur(radius: 5.0)
                             .blendMode(.multiply)
-                            .mask(
-                                LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 11.5)
-                            )
+                            .mask(LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 10.0))
                     }
                     .mask(PlayTriangleShape().stroke(style: liquidStyle))
-                    .shadow(color: Color(red: 1.0, green: 0.44, blue: 0.0).opacity(0.68 * Double(easedFill)), radius: 28)
-
-                    // 3. Outer glossy glass specular highlight curving along the tube rim
-                    PlayTriangleShape()
-                        .stroke(
-                            LinearGradient(
-                                colors: [.white.opacity(0.62), .white.opacity(0.14), .clear, .white.opacity(0.24)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            style: StrokeStyle(lineWidth: max(2.5, tubeWidth * 0.14), lineCap: .round, lineJoin: .round)
-                        )
-                        .offset(x: -tubeWidth * 0.16, y: -tubeWidth * 0.18)
-                        .blur(radius: 1.2)
-                        .blendMode(.screen)
                 }
                 .frame(width: logoSize, height: logoSize)
                 .scaleEffect(activeScale)
@@ -726,6 +680,7 @@ private struct LibraryTile: View {
     let progress: Double
     let badgeText: String?
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
 
     private var title: String { hit?.title ?? hit?.name ?? film.title }
@@ -761,12 +716,13 @@ private struct LibraryTile: View {
                         }
                     }
                     .overlay {
+                        let borderBase = colorScheme == .dark ? Color.white : Color.black
                         RoundedRectangle(cornerRadius: 11)
-                            .strokeBorder(selected ? amber : .white.opacity(hovering ? 0.35 : 0.10), lineWidth: selected ? 2 : 1)
+                            .strokeBorder(selected ? amber : borderBase.opacity(hovering ? 0.32 : 0.12), lineWidth: selected ? 2 : 1)
                     }
                 Text(title)
                     .font(.subheadline.weight(selected ? .semibold : .medium))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                 Text(String((hit?.release_date ?? hit?.first_air_date ?? film.year).prefix(4)))
                     .font(.caption)
@@ -848,7 +804,6 @@ private struct ExtrasDrawer: View {
         }
         .padding(22)
         .frame(width: 500, height: 380)
-        .preferredColorScheme(.dark)
         .tint(.orange)
     }
 }
@@ -924,7 +879,6 @@ private struct BluRayDrawer: View {
         }
         .padding(22)
         .frame(width: 520, height: 420)
-        .preferredColorScheme(.dark)
         .tint(.orange)
     }
 }
@@ -1100,7 +1054,6 @@ private struct EpisodeDrawer: View {
         }
         .padding(22)
         .frame(width: 560, height: 460)
-        .preferredColorScheme(.dark)
         .tint(.orange)
         .confirmationDialog(
             pendingDelete.count > 1
@@ -1420,8 +1373,8 @@ private struct ArtworkPickerSheet: View {
                     Spacer()
                 } else {
                     let cols = tab == "posters"
-                        ? [GridItem(.adaptive(minimum: 112), spacing: 14)]
-                        : [GridItem(.adaptive(minimum: 196), spacing: 14)]
+                        ? [GridItem(.adaptive(minimum: 120, maximum: 150), spacing: 14)]
+                        : [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 14)]
                     ScrollView {
                         LazyVGrid(columns: cols, spacing: 14) {
                             ForEach(items) { item in
@@ -1435,12 +1388,15 @@ private struct ArtworkPickerSheet: View {
                                     dismiss()
                                 } label: {
                                     ZStack(alignment: .topTrailing) {
+                                        Color.white.opacity(0.05)
                                         if let req = ArtworkRequests.request(item.file_path, size: tab == "posters" ? "w342" : "w500") {
                                             AsyncImage(request: req) { phase in
                                                 if let img = phase.image {
-                                                    img.resizable()
-                                                        .aspectRatio(contentMode: tab == "logos" ? .fit : .fill)
-                                                        .padding(tab == "logos" ? 12 : 0)
+                                                    if tab == "logos" {
+                                                        img.resizable().scaledToFit().padding(12)
+                                                    } else {
+                                                        img.resizable().scaledToFit()
+                                                    }
                                                 } else {
                                                     Color.white.opacity(0.06)
                                                 }
@@ -1452,9 +1408,8 @@ private struct ArtworkPickerSheet: View {
                                                 .padding(6)
                                         }
                                     }
-                                    .frame(height: tab == "posters" ? 168 : (tab == "backdrops" ? 112 : 84))
                                     .frame(maxWidth: .infinity)
-                                    .background(Color.white.opacity(0.05))
+                                    .aspectRatio(tab == "posters" ? (2.0 / 3.0) : (tab == "backdrops" ? (16.0 / 9.0) : 2.4), contentMode: .fit)
                                     .clipShape(RoundedRectangle(cornerRadius: 10))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 10)
@@ -1471,7 +1426,6 @@ private struct ArtworkPickerSheet: View {
         }
         .padding(20)
         .frame(width: 640, height: 480)
-        .preferredColorScheme(.dark)
         .tint(.orange)
         .task {
             let id = match?.id ?? 0
@@ -1482,8 +1436,191 @@ private struct ArtworkPickerSheet: View {
     }
 }
 
+private struct LiquidTileRevealModifier: ViewModifier {
+    let isNew: Bool
+    @State private var isAnimating = false
+    @State private var revealProgress: CGFloat = 1.15
+    @State private var wavePhase: CGFloat = 0.0
+    @State private var tileScale: CGFloat = 1.0
+
+    func body(content: Content) -> some View {
+        Group {
+            if isAnimating {
+                content
+                    .scaleEffect(tileScale)
+                    .mask(LiquidWaveShape(progress: revealProgress, phase: wavePhase, amplitude: 7.0))
+            } else {
+                content
+            }
+        }
+        .onAppear {
+            guard isNew else { return }
+            isAnimating = true
+            revealProgress = 0.0
+            wavePhase = 0.0
+            tileScale = 0.90
+            withAnimation(.easeOut(duration: 0.72)) {
+                revealProgress = 1.12
+                wavePhase = .pi * 2.2
+            }
+            withAnimation(.spring(response: 0.50, dampingFraction: 0.78)) {
+                tileScale = 1.0
+            }
+            Task {
+                try? await Task.sleep(for: .milliseconds(760))
+                isAnimating = false
+            }
+        }
+    }
+}
+
+private struct ProfileAvatarCircle: View {
+    let profile: ViewerProfile
+    var size: CGFloat = 24
+
+    var body: some View {
+        let rendered = profile.avatarImage ?? ProfileAvatarRenderer.image(for: profile.effectivePreset, size: max(48, size * 2))
+        Image(nsImage: rendered)
+            .resizable()
+            .renderingMode(.original)
+            .scaledToFill()
+            .frame(width: size, height: size)
+            .clipShape(Circle())
+    }
+}
+
+private struct WatchStatsSheet: View {
+    @ObservedObject var library: Library
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let blob = WatchStatsStore.shared.current
+        let watchedFilms = library.films.filter { library.isWatched($0) }
+        let completedCount = max(blob.completedShortKeys.count, watchedFilms.count)
+        let hours = blob.totalSeconds / 3600.0
+        let yearKey = String(Calendar.current.component(.year, from: Date()))
+        let thisYear = blob.yearlyCompleted[yearKey] ?? 0
+        let completionPct = library.films.isEmpty ? 0 : Int((Double(watchedFilms.count) / Double(library.films.count) * 100.0).rounded())
+
+        let topGenres: [(String, Int)] = {
+            var counts = [String: Int]()
+            let pool = watchedFilms.isEmpty ? library.films : watchedFilms
+            for f in pool {
+                for g in (library.info[f.id]?.genreNames ?? []) { counts[g, default: 0] += 1 }
+            }
+            return counts.sorted { $0.value > $1.value }.prefix(4).map { ($0.key, $0.value) }
+        }()
+
+        let topDirectors: [(String, Int)] = {
+            var counts = [String: Int]()
+            for f in library.films {
+                if let d = library.info[f.id]?.director, !d.isEmpty { counts[d, default: 0] += 1 }
+            }
+            return counts.sorted { $0.value > $1.value }.prefix(4).map { ($0.key, $0.value) }
+        }()
+
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("Watch Stats", systemImage: "chart.bar.xaxis")
+                        .font(.title3.bold())
+                        .foregroundStyle(amber)
+                    Text("\(library.activeProfile.name) · Offline Library Summary")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+
+            HStack(spacing: 12) {
+                statCard(title: "Hours Watched", value: hours >= 1 ? String(format: "%.1f h", hours) : "\(Int((blob.totalSeconds / 60).rounded())) m")
+                statCard(title: "Completed", value: "\(completedCount)")
+                statCard(title: "In \(yearKey)", value: "\(thisYear)")
+                statCard(title: "Library Seen", value: "\(completionPct)%")
+            }
+
+            HStack(alignment: .top, spacing: 18) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Top Genres").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    if topGenres.isEmpty {
+                        Text("Watch a few titles to populate").font(.caption).foregroundStyle(.tertiary)
+                    } else {
+                        let maxG = max(1, topGenres.first?.1 ?? 1)
+                        ForEach(topGenres, id: \.0) { name, count in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(name).font(.subheadline)
+                                    Spacer()
+                                    Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                }
+                                GeometryReader { g in
+                                    Capsule()
+                                        .fill(amber.opacity(0.82))
+                                        .frame(width: max(8, g.size.width * CGFloat(count) / CGFloat(maxG)), height: 4)
+                                }
+                                .frame(height: 4)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Top Directors in Library").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    if topDirectors.isEmpty {
+                        Text("No director metadata yet").font(.caption).foregroundStyle(.tertiary)
+                    } else {
+                        ForEach(topDirectors, id: \.0) { name, count in
+                            HStack {
+                                Text(name).font(.subheadline).lineLimit(1)
+                                Spacer()
+                                Text("\(count) \(count == 1 ? "title" : "titles")")
+                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Spacer(minLength: 0)
+
+            HStack {
+                Text("Compact local ledger · <5 KB")
+                    .font(.caption2).foregroundStyle(.tertiary)
+                Spacer()
+                if blob.totalSeconds > 0 || !blob.completedShortKeys.isEmpty {
+                    Button("Reset Stats", role: .destructive) {
+                        WatchStatsStore.shared.reset()
+                        dismiss()
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 520, height: 350)
+        .tint(.orange)
+    }
+
+    private func statCard(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(value).font(.title2.bold().monospacedDigit())
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
 struct Home: View {
     @ObservedObject var library: Library
+    @Environment(\.colorScheme) private var colorScheme
+    private var canvasColor: Color {
+        colorScheme == .dark ? ink : Color(nsColor: .windowBackgroundColor)
+    }
     @State private var ratingOpen = false
     @State private var episodesOpen = false
     @State private var bluRayOpen = false
@@ -1491,8 +1628,11 @@ struct Home: View {
     @State private var artworkPickerFilm: Film?
     @State private var queueOpen = false
     @State private var addProfileOpen = false
+    @State private var statsOpen = false
     @State private var newProfileName = ""
     @State private var castOpen = false
+    @State private var overviewOpen = false
+    @State private var profileFlipAngle: Double = 0
     @State private var activeCollection: (id: Int, name: String)?
     @State private var pendingDelete: [Film] = []
     @State private var pendingDeleteTitle = ""
@@ -1501,6 +1641,39 @@ struct Home: View {
     @State private var sortBy = "title"
     @State private var search = ""
     @State private var durations = [String: Double]()
+    @State private var knownFilmIDs = Set<String>()
+    @State private var newlyAddedIDs = Set<String>()
+    @State private var seededKnownIDs = false
+    @State private var preloadTask: Task<Void, Never>?
+
+    private func preloadLibraryAssets(_ list: [Film]) {
+        preloadTask?.cancel()
+        let targets = Array(list.prefix(24))
+        preloadTask = Task(priority: .utility) {
+            for film in targets {
+                if Task.isCancelled { return }
+                await library.metadata(film)
+                if durations[film.id] == nil, let sec = await Artwork.shared.duration(film), !Task.isCancelled {
+                    durations[film.id] = sec
+                }
+                if let hit = library.info[film.id] {
+                    _ = await RatingLookup.ratings(id: hit.id, movie: film.episode == nil)
+                    if let bd = hit.backdrop_path, !bd.hasPrefix("file://"),
+                       let req = ArtworkRequests.request(bd, wide: true),
+                       ArtworkRequests.session.configuration.urlCache?.cachedResponse(for: req) == nil {
+                        _ = try? await ArtworkRequests.session.data(for: req)
+                    }
+                    if let lg = hit.logo_path, !lg.hasPrefix("file://") {
+                        let resolved = lg.lowercased().hasSuffix(".svg") ? String(lg.dropLast(4)) + ".png" : lg
+                        if let req = ArtworkRequests.request(resolved, size: "w500"),
+                           ArtworkRequests.session.configuration.urlCache?.cachedResponse(for: req) == nil {
+                            _ = try? await ArtworkRequests.session.data(for: req)
+                        }
+                    }
+                }
+            }
+        }
+    }
     private var generation: Int { library.generation }
 
     /// Smart library search: matches titles, cast, directors, genres, years, and natural phrases.
@@ -1824,8 +1997,31 @@ struct Home: View {
                     .shadow(color: .black.opacity(0.7), radius: 4, y: 1)
                 }
                 if let overview = match?.overview, !overview.isEmpty {
-                    Text(overview).font(.system(size: 18)).lineSpacing(3)
-                        .lineLimit(2).foregroundStyle(.white.opacity(0.9)).frame(maxWidth: 640, alignment: .leading)
+                    Button { overviewOpen.toggle() } label: {
+                        Text(overview).font(.system(size: 18)).lineSpacing(3)
+                            .lineLimit(2).foregroundStyle(.white.opacity(0.9))
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: 640, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to read full description")
+                    .popover(isPresented: $overviewOpen) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(match?.title ?? match?.name ?? film.title)
+                                .font(.headline)
+                            ScrollView {
+                                Text(overview)
+                                    .font(.body)
+                                    .lineSpacing(4)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                            .frame(maxHeight: 240)
+                        }
+                        .padding(16)
+                        .frame(width: 400)
+                    }
                 }
                 if let match, (match.director != nil || !(match.cast ?? []).isEmpty) {
                     let creditRole = film.episode == nil ? "Directed by" : "Created by"
@@ -1999,95 +2195,55 @@ struct Home: View {
                     if panel.runModal() == .OK { library.play(film, subtitle: panel.url) }
                 } label: { icon("captions.bubble") }
                 .help("Play with a subtitle file").disabled(library.playing)
-                Menu {
-                    Button {
-                        library.enqueueNext(film)
-                    } label: {
-                        Label("Play Next", systemImage: "text.insert")
-                    }
+                GlassIconMenuButton(systemImage: "ellipsis", tintColor: .white, helpText: "More options") {
+                    var items = [NativeMenuEntry]()
+                    items.append(.item("Play Next", symbol: "text.insert") { library.enqueueNext(film) })
                     if let col = collectionFor(film) {
-                        Button {
+                        items.append(.item("Queue \(col.name)", symbol: "square.stack.3d.up") {
                             let seriesFilms = library.films.filter { library.info[$0.id]?.collection_id == col.id }
                             library.enqueueCollection(seriesFilms)
-                        } label: {
-                            Label("Queue \(col.name)", systemImage: "square.stack.3d.up")
-                        }
+                        })
                     }
-                    Button {
+                    items.append(.item(watched ? "Mark as Unwatched" : "Mark as Watched",
+                                       symbol: watched ? "eye.slash" : "checkmark.circle") {
                         library.toggleWatched(for: film)
-                    } label: {
-                        Label(watched ? "Mark as Unwatched" : "Mark as Watched",
-                              systemImage: watched ? "eye.slash" : "checkmark.circle")
-                    }
+                    })
                     if let key = match?.trailer_key, let url = URL(string: "https://www.youtube.com/watch?v=\(key)") {
-                        Button {
-                            NSWorkspace.shared.open(url)
-                        } label: {
-                            Label("Watch Trailer", systemImage: "play.tv")
-                        }
+                        items.append(.item("Watch Trailer", symbol: "play.tv") { NSWorkspace.shared.open(url) })
                     }
                     if !film.isRemote {
-                        Button {
-                            NSWorkspace.shared.activateFileViewerSelecting([film.bdmvRoot ?? film.url])
-                        } label: {
-                            Label("Reveal in Finder", systemImage: "folder")
-                        }
+                        items.append(.item("Reveal in Finder", symbol: "folder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([film.bdmvRoot ?? film.dvdRoot ?? film.url])
+                        })
                     }
-                    Button {
-                        library.refreshMetadata(for: film)
-                    } label: {
-                        Label("Refresh Artwork & Info", systemImage: "arrow.clockwise")
-                    }
+                    items.append(.item("Refresh Artwork & Info", symbol: "arrow.clockwise") { library.refreshMetadata(for: film) })
                     if (library.info[film.id]?.id ?? 0) > 0 {
-                        Button {
-                            artworkPickerFilm = film
-                        } label: {
-                            Label("Choose Artwork…", systemImage: "photo.on.rectangle.angled")
-                        }
+                        items.append(.item("Choose Artwork…", symbol: "photo.on.rectangle.angled") { artworkPickerFilm = film })
                     }
                     if position > 0 || watched {
-                        Button {
-                            library.resetProgress(for: film)
-                        } label: {
-                            Label("Reset Watch Progress", systemImage: "arrow.counterclockwise")
-                        }
+                        items.append(.item("Reset Watch Progress", symbol: "arrow.counterclockwise") { library.resetProgress(for: film) })
                     }
-                    Divider()
+                    items.append(.separator)
                     if episodes.count > 1 {
-                        Button(role: .destructive) {
+                        items.append(.item("Move \(film.label) to Trash…", symbol: "trash", destructive: true) {
                             pendingDelete = [film]
                             pendingDeleteTitle = "\(match?.name ?? film.title) · \(film.label)"
                             deletePromptOpen = true
-                        } label: {
-                            Label("Move \(film.label) to Trash…", systemImage: "trash")
-                        }
-                        Button(role: .destructive) {
+                        })
+                        items.append(.item("Move Entire Show to Trash…", symbol: "trash.fill", destructive: true) {
                             pendingDelete = episodes
                             pendingDeleteTitle = "\(match?.name ?? film.title) (\(episodes.count) episodes)"
                             deletePromptOpen = true
-                        } label: {
-                            Label("Move Entire Show to Trash…", systemImage: "trash.fill")
-                        }
+                        })
                     } else {
-                        Button(role: .destructive) {
+                        items.append(.item(film.isRemote ? "Remove from Library" : "Move to Trash…", symbol: "trash", destructive: true) {
                             pendingDelete = [film]
                             pendingDeleteTitle = match?.title ?? match?.name ?? film.title
                             deletePromptOpen = true
-                        } label: {
-                            Label(film.isRemote ? "Remove from Library" : "Move to Trash…", systemImage: "trash")
-                        }
+                        })
                     }
-                } label: {
-                    icon("ellipsis")
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .glassEffect(.regular.interactive(), in: Circle())
-                        .contentShape(Circle())
+                    return items
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("More options")
                 if let match {
                     RatingStrip(match: match, movie: film.episode == nil, generation: generation)
                 }
@@ -2166,6 +2322,7 @@ struct Home: View {
                                             badgeText: group.badgeText) {
                                     library.select(film)
                                 }
+                                .modifier(LiquidTileRevealModifier(isNew: newlyAddedIDs.contains(film.id)))
                                 .contextMenu {
                                     Button {
                                         library.play(film)
@@ -2225,6 +2382,7 @@ struct Home: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, horizontalPadding)
                         .padding(.vertical, 8)
+                        .animation(.spring(response: 0.52, dampingFraction: 0.82), value: groupedVisible.map(\.id))
                     }
                     .frame(height: shelfHeight)
                 }
@@ -2232,18 +2390,20 @@ struct Home: View {
             .frame(width: rect.size.width, height: rect.size.height)
             .background {
                 if let film = library.selected, !visible.isEmpty {
+                    let heroVeil = colorScheme == .dark ? ink : Color.black
                     HeroBackdrop(film: film, remote: library.info[film.id]?.backdrop_path)
-                        .overlay(LinearGradient(colors: [ink.opacity(0.84), .clear], startPoint: .leading, endPoint: .trailing))
+                        .overlay(LinearGradient(colors: [heroVeil.opacity(colorScheme == .dark ? 0.84 : 0.68), .clear], startPoint: .leading, endPoint: .trailing))
                         .overlay(LinearGradient(stops: [
-                            .init(color: ink.opacity(0.28), location: 0),
+                            .init(color: heroVeil.opacity(0.24), location: 0),
                             .init(color: .clear, location: 0.24),
-                            .init(color: ink, location: 0.81)
+                            .init(color: heroVeil.opacity(colorScheme == .dark ? 0.55 : 0.38), location: 0.58),
+                            .init(color: canvasColor, location: 0.80)
                         ], startPoint: .top, endPoint: .bottom))
                         .allowsHitTesting(false)
                 }
             }
         }
-        .background(ink)
+        .background(canvasColor)
         .ignoresSafeArea(.container, edges: .top)
     }
 
@@ -2256,6 +2416,7 @@ struct Home: View {
         }
         .tabViewStyle(.tabBarOnly)
         .asyncImageURLSession(ArtworkRequests.session)
+        .navigationTitle("")
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
             if (!tabItems.isEmpty || !search.isEmpty) && groupedVisible.count > 1 {
@@ -2316,6 +2477,16 @@ struct Home: View {
                         }
                     }
 
+                    if !library.privateFolders.isEmpty {
+                        Button {
+                            library.togglePrivateFoldersLock()
+                        } label: {
+                            Image(systemName: library.privateFoldersUnlocked ? "lock.open" : "lock.fill")
+                                .foregroundStyle(library.privateFoldersUnlocked ? amber : .primary)
+                        }
+                        .help(library.privateFoldersUnlocked ? "Lock Private Folders" : "Unlock Private Folders with Touch ID")
+                    }
+
                     Menu {
                         ForEach(library.profiles) { prof in
                             Button {
@@ -2330,6 +2501,11 @@ struct Home: View {
                         }
                         Divider()
                         Button {
+                            statsOpen = true
+                        } label: {
+                            Label("Watch Stats…", systemImage: "chart.bar.xaxis")
+                        }
+                        Button {
                             newProfileName = ""
                             addProfileOpen = true
                         } label: {
@@ -2343,9 +2519,15 @@ struct Home: View {
                             }
                         }
                     } label: {
-                        Image(systemName: library.isGuestProfile ? "person.crop.circle.dashed" : "person.crop.circle")
+                        ProfileAvatarCircle(profile: library.activeProfile, size: 22)
+                            .rotation3DEffect(.degrees(profileFlipAngle), axis: (x: 0, y: 1, z: 0), perspective: 0.45)
                     }
                     .help("Profile: \(library.activeProfile.name)")
+                    .onChange(of: library.activeProfileID) { _, _ in
+                        withAnimation(.spring(response: 0.48, dampingFraction: 0.72)) {
+                            profileFlipAngle += 360
+                        }
+                    }
                 }
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
@@ -2357,7 +2539,6 @@ struct Home: View {
                 .sharedBackgroundVisibility(.hidden)
             }
         }
-        .preferredColorScheme(.dark)
         .onKeyPress(.leftArrow) {
             stepSelection(by: -1)
             return .handled
@@ -2366,11 +2547,53 @@ struct Home: View {
             stepSelection(by: 1)
             return .handled
         }
+        .onAppear {
+            if library.initialScanDone && !seededKnownIDs {
+                knownFilmIDs = Set(library.films.map(\.id))
+                seededKnownIDs = true
+            }
+            if !library.films.isEmpty {
+                preloadLibraryAssets(library.films)
+            }
+        }
+        .onChange(of: library.initialScanDone) { _, done in
+            if done && !seededKnownIDs {
+                knownFilmIDs = Set(library.films.map(\.id))
+                seededKnownIDs = true
+            }
+            if done && !library.films.isEmpty {
+                preloadLibraryAssets(library.films)
+            }
+        }
+        .onChange(of: library.films) { _, updated in
+            let nextIDs = Set(updated.map(\.id))
+            guard seededKnownIDs else {
+                if library.initialScanDone {
+                    knownFilmIDs = nextIDs
+                    seededKnownIDs = true
+                }
+                return
+            }
+            let added = nextIDs.subtracting(knownFilmIDs)
+            knownFilmIDs = nextIDs
+            if !added.isEmpty {
+                newlyAddedIDs.formUnion(added)
+                let addedFilms = updated.filter { added.contains($0.id) }
+                preloadLibraryAssets(addedFilms + updated)
+                Task {
+                    try? await Task.sleep(for: .milliseconds(1400))
+                    newlyAddedIDs.subtract(added)
+                }
+            }
+        }
         .onChange(of: visible) { _, list in
             if let first = list.first, !list.contains(where: { $0 == library.selected }) { library.select(first) }
         }
         .sheet(item: $artworkPickerFilm) { target in
             ArtworkPickerSheet(library: library, film: target)
+        }
+        .sheet(isPresented: $statsOpen) {
+            WatchStatsSheet(library: library)
         }
         .alert("New Viewer Profile", isPresented: $addProfileOpen) {
             TextField("Name", text: $newProfileName)
@@ -2414,6 +2637,7 @@ struct Preferences: View {
     @AppStorage("enableSkipSegments") var enableSkipSegments = true
     @AppStorage("autoSkipIntro") var autoSkipIntro = false
     @AppStorage("autoplayNextEpisode") var autoplayNextEpisode = true
+    @AppStorage("autoSkipCredits") var autoSkipCredits = false
     @AppStorage("autoPiPOnBackground") var autoPiPOnBackground = false
     @AppStorage("autoFetchMissingSubs") var autoFetchMissingSubs = true
     @AppStorage("keepBlackBars") var keepBlackBars = false
@@ -2562,6 +2786,7 @@ struct Preferences: View {
                 Toggle("Show Skip Intro & Credits buttons", isOn: $enableSkipSegments)
                 Toggle("Auto-skip intros & recaps", isOn: $autoSkipIntro)
                 Toggle("Autoplay next episode when finished", isOn: $autoplayNextEpisode)
+                Toggle("Auto-skip credits for next episode (Binge Mode)", isOn: $autoSkipCredits)
                 optionToggle(
                     "Automatic Picture in Picture",
                     subtitle: "Switches to PiP when Mavlo leaves view and returns when the full window is back in view.",
@@ -2626,13 +2851,23 @@ struct Preferences: View {
                         isOn: $enableNativeAppleHDR
                     )
                     optionToggle(
-                        "libplacebo Vulkan Engine (DV Profile 7 FEL)",
-                        subtitle: "Experimental gpu-next Vulkan renderer for dual-layer Blu-ray Dolby Vision FEL & per-frame HDR10+.",
+                        "4K Blu-ray Dual-Layer HDR Engine",
+                        subtitle: "Experimental renderer (libplacebo / Vulkan gpu-next) for dual-layer Blu-ray Dolby Vision Profile 7 FEL & per-frame HDR10+.",
                         isOn: $enableGpuNext
                     )
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Display Calibration Pattern (SMPTE PLUGE)")
+                            Text("Visually dial in TV or projector black level, white clipping, and overscan.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Open Pattern…") { calibrationOpen = true }
+                            .controlSize(.small)
+                    }
                     optionToggle(
-                        "Fix old DVD & TV cadence (IVTC)",
-                        subtitle: "Restores 29.97 fps interlaced broadcast or DVD rips back to smooth 24 fps film.",
+                        "Fix Old DVD & TV Motion",
+                        subtitle: "Restores 29.97 fps interlaced DVD or broadcast rips back to smooth 24 fps film (IVTC).",
                         isOn: $enableIVTC
                     )
                     HStack {
@@ -2897,8 +3132,115 @@ struct Preferences: View {
         .formStyle(.grouped)
     }
 
+    @State private var addProfileNameSettings = ""
+    @State private var editingAvatarProfileID: String? = nil
+    @State private var calibrationOpen = false
+
     private var accountsTab: some View {
         Form {
+            Section {
+                ForEach(library.profiles) { prof in
+                    HStack(spacing: 12) {
+                        Button {
+                            editingAvatarProfileID = prof.id
+                        } label: {
+                            ProfileAvatarCircle(profile: prof, size: 34)
+                                .overlay(
+                                    Circle().strokeBorder(library.activeProfileID == prof.id ? amber : .white.opacity(0.18),
+                                                          lineWidth: library.activeProfileID == prof.id ? 2 : 0.8)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Choose avatar or import photo")
+                        .popover(isPresented: Binding(
+                            get: { editingAvatarProfileID == prof.id },
+                            set: { if !$0 { editingAvatarProfileID = nil } }
+                        )) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("Choose Avatar").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 46), spacing: 10)], spacing: 10) {
+                                    ForEach(ViewerProfile.presets) { preset in
+                                        let selected = prof.avatarImagePath == nil && prof.effectivePreset.id == preset.id
+                                        Button {
+                                            library.setProfilePreset(prof.id, presetID: preset.id)
+                                            editingAvatarProfileID = nil
+                                        } label: {
+                                            Image(nsImage: ProfileAvatarRenderer.image(for: preset, size: 64))
+                                                .resizable()
+                                                .renderingMode(.original)
+                                                .frame(width: 44, height: 44)
+                                                .clipShape(Circle())
+                                                .overlay(
+                                                    Circle().strokeBorder(selected ? amber : .clear, lineWidth: 2.5)
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(preset.name)
+                                    }
+                                }
+                                Divider()
+                                Button {
+                                    editingAvatarProfileID = nil
+                                    library.importProfileAvatar(for: prof.id)
+                                } label: {
+                                    Label("Import Custom Photo…", systemImage: "photo.badge.plus")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(14)
+                            .frame(width: 244)
+                        }
+
+                        if prof.isGuest {
+                            Text(prof.name)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            TextField("Profile Name", text: Binding(
+                                get: { prof.name },
+                                set: { library.renameProfile(prof.id, to: $0) }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                        }
+
+                        if library.activeProfileID == prof.id {
+                            Text("Active")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(amber)
+                        } else {
+                            Button("Switch") { library.switchProfile(to: prof.id) }
+                                .controlSize(.small)
+                        }
+
+                        if prof.id != "default" && prof.id != "guest" {
+                            Button(role: .destructive) {
+                                library.removeProfile(prof.id)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+                HStack {
+                    TextField("New profile name…", text: $addProfileNameSettings)
+                        .onSubmit {
+                            library.addProfile(name: addProfileNameSettings)
+                            addProfileNameSettings = ""
+                        }
+                    Button("Add Profile") {
+                        library.addProfile(name: addProfileNameSettings)
+                        addProfileNameSettings = ""
+                    }
+                    .disabled(addProfileNameSettings.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            } header: {
+                Text("Viewer Profiles")
+            } footer: {
+                Text("Rename your primary profile, import custom avatar photos, or switch to Guest so visitors never affect your watch history or Trakt.")
+            }
+
             Section {
                 Toggle("Sync watch progress, ratings & delays", isOn: $enableCloudSync)
                 HStack {
@@ -3025,6 +3367,15 @@ struct Preferences: View {
                             Image(systemName: "folder.fill").foregroundStyle(.orange)
                             Text(root).lineLimit(1).truncationMode(.middle)
                             Spacer()
+                            let isLocked = library.privateFolders.contains(root)
+                            Button {
+                                library.togglePrivateFolder(root)
+                            } label: {
+                                Image(systemName: isLocked ? "lock.fill" : "lock.open")
+                                    .foregroundStyle(isLocked ? amber : .secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help(isLocked ? "Remove Touch ID lock" : "Require Touch ID to show this folder")
                             Button(role: .destructive) { library.remove(root) } label: {
                                 Image(systemName: "trash")
                             }
@@ -3185,6 +3536,9 @@ struct Preferences: View {
                 speakerEngineStatus = await CoreMLActiveSpeakerEngine.shared.statusLabel()
             }
         }
+        .sheet(isPresented: $calibrationOpen) {
+            SMPTECalibrationView()
+        }
         .onDisappear {
             lanDiscovery.stop()
             _ = save()
@@ -3195,6 +3549,27 @@ struct Preferences: View {
 @MainActor
 final class MavloAppDelegate: NSObject, NSApplicationDelegate {
     static weak var sharedLibrary: Library?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let ws = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            ws.addObserver(forName: name, object: nil, queue: .main) { _ in
+                Task { @MainActor in Self.sharedLibrary?.lockPrivateFolders() }
+            }
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        for win in sender.windows {
+            for sheet in win.sheets {
+                win.endSheet(sheet)
+            }
+        }
+        Self.sharedLibrary?.playback?.close()
+        NightShiftGuard.shared.restore()
+        DockLiquidIcon.clear()
+        return .terminateNow
+    }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         guard let library = Self.sharedLibrary else { return nil }
@@ -3250,6 +3625,8 @@ struct Mavlo: App {
     @NSApplicationDelegateAdaptor(MavloAppDelegate.self) private var appDelegate
     @StateObject private var library = Library()
     @State private var splashVisible = true
+    @State private var openURLSheetOpen = false
+    @State private var streamURLInput = ""
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -3266,7 +3643,8 @@ struct Mavlo: App {
                 }
             }
             .frame(minWidth: 800, minHeight: 500)
-            .preferredColorScheme(.dark)
+            .navigationTitle("")
+            .background(WindowTitleHider().allowsHitTesting(false))
             .task {
                 MavloAppDelegate.sharedLibrary = library
                 try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
@@ -3282,12 +3660,30 @@ struct Mavlo: App {
                 else { library.playStream(url: url) }
             }
             .dropDestination(for: URL.self) { urls, _ in library.openDropped(urls: urls); return !urls.isEmpty }
+            .alert("Open Stream or Video URL", isPresented: $openURLSheetOpen) {
+                TextField("https://… (Direct stream, HLS, or YouTube)", text: $streamURLInput)
+                Button("Play") {
+                    let trimmed = streamURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let url = URL(string: trimmed) {
+                        library.playStream(url: url)
+                    }
+                    streamURLInput = ""
+                }
+                Button("Cancel", role: .cancel) { streamURLInput = "" }
+            } message: {
+                Text("Plays direct video/HLS URLs, or YouTube & web links automatically when yt-dlp is installed.")
+            }
         }
         .defaultSize(width: 1200, height: 780)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Add Movies or Folders…") { library.browse() }.keyboardShortcut("o", modifiers: .command)
+                Button("Open Stream or URL…") { openURLSheetOpen = true }.keyboardShortcut("u", modifiers: .command)
                 Button("Rescan Library") { library.scan() }.keyboardShortcut("r", modifiers: .command)
+                if !library.privateFolders.isEmpty {
+                    Button("Lock Private Folders") { library.panicLockPrivateFolders() }
+                        .keyboardShortcut("l", modifiers: [.command, .shift])
+                }
             }
         }
         Settings { Preferences(library: library, trakt: library.trakt) }

@@ -2,6 +2,7 @@
 #define GL_SILENCE_DEPRECATION 1
 #endif
 #import "MovieView.h"
+#import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <OpenGL/CGLIOSurface.h>
@@ -158,6 +159,19 @@ static NSString *const kMetalShadersSource =
  "    return half4(half3(c), half(1.0));\n"
  "}\n"
  "\n"
+ "fragment half4 fragPiPCompose(VertexOut in [[stage_in]],\n"
+ "                              texture2d<half> videoTex [[texture(0)]],\n"
+ "                              texture2d<half> subTex [[texture(1)]],\n"
+ "                              sampler linearSamp [[sampler(0)]],\n"
+ "                              constant AmbientUniforms &u [[buffer(0)]]) {\n"
+ "    float2 uv = u.rect.xy + clamp(in.uv, float2(0.0), float2(1.0)) * u.rect.zw;\n"
+ "    float3 c = clamp(float3(videoTex.sample(linearSamp, uv).rgb), float3(0.0), float3(1.0));\n"
+ "    half4 sub = subTex.sample(linearSamp, in.uv);\n"
+ "    float a = clamp(float(sub.a), 0.0, 1.0);\n"
+ "    float3 outRGB = c * (1.0 - a) + float3(sub.rgb);\n"
+ "    return half4(half3(clamp(outRGB, float3(0.0), float3(1.0))), half(1.0));\n"
+ "}\n"
+ "\n"
  "fragment half4 fragTemporalBlend(VertexOut in [[stage_in]],\n"
  "                                 texture2d<half> prevTex [[texture(0)]],\n"
  "                                 texture2d<half> currTex [[texture(1)]],\n"
@@ -252,6 +266,22 @@ static NSString *const kMetalShadersSource =
     id<MTLRenderPipelineState> pipeCompose;
     id<MTLRenderPipelineState> pipeSnapshot;
     id<MTLRenderPipelineState> pipeTemporalBlend;
+    id<MTLRenderPipelineState> pipePiPCompose;
+    id<MTLTexture> emptySubTex;
+    id<MTLTexture> pipSubTex;
+    CVMetalTextureCacheRef pipTexCache;
+    CVPixelBufferPoolRef pipPool;
+    int displayLinkTickCount;
+    int pipW;
+    int pipH;
+    os_unfair_lock pipLock;
+    void (^pipFrameHandler)(CVPixelBufferRef pixelBuffer);
+    NSString *pipSubText;
+    BOOL pipSubItalic;
+    BOOL pipSubBackdrop;
+    NSString *pipSubFontDesign;
+    BOOL pipSubDirty;
+    BOOL pipSubHasContent;
     id<MTLSamplerState> linearSampler;
     id<MTLTexture> ioMetalTex;
     id<MTLTexture> blurA1;
@@ -265,9 +295,13 @@ static NSString *const kMetalShadersSource =
     id<MTLTexture> snapshotTex;
     id<MTLTexture> lumaSampleTex;
     atomic_bool lumaSampleInFlight;
+    atomic_bool frameAnalysisEnabled;
+    atomic_bool liveResizing;
     double lastLumaSampleTime;
     os_unfair_lock lumaLock;
     double smoothedFrameLuma;
+    double smoothedFrameChroma;
+    double preferredVideoFPS;
 
     BOOL metalFXAvailable;
     BOOL metalFXEnabled;
@@ -353,11 +387,18 @@ static NSString *const kMetalShadersSource =
     atomic_init(&speakerTrackingEnabled, false);
     atomic_init(&snapshotInFlight, false);
     atomic_init(&lumaSampleInFlight, false);
+    atomic_init(&frameAnalysisEnabled, true);
+    atomic_init(&liveResizing, false);
     lastSnapshotTime = 0.0;
     lastLumaSampleTime = 0.0;
     snapshotLock = OS_UNFAIR_LOCK_INIT;
     lumaLock = OS_UNFAIR_LOCK_INIT;
+    pipLock = OS_UNFAIR_LOCK_INIT;
+    pipSubText = @"";
+    pipSubFontDesign = @"sans";
     smoothedFrameLuma = -1.0;
+    smoothedFrameChroma = -1.0;
+    preferredVideoFPS = 0.0;
     cachedDrawableWidth = 0;
     cachedDrawableHeight = 0;
 
@@ -372,6 +413,7 @@ static NSString *const kMetalShadersSource =
     layer.framebufferOnly = YES;
     layer.opaque = YES;
     layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    layer.contentsGravity = kCAGravityResizeAspect;
     CGFloat scale = NSScreen.mainScreen.backingScaleFactor;
     layer.contentsScale = (scale > 0.0) ? scale : 2.0;
 
@@ -403,30 +445,71 @@ static NSString *const kMetalShadersSource =
     return fps;
 }
 
+- (void)applyProMotionFrameRateRange API_AVAILABLE(macos(14.0)) {
+    if (!displayLink) return;
+    double maxHz = (double)(self.window.screen.maximumFramesPerSecond ?: 60);
+    if (maxHz < 90.0 || preferredVideoFPS < 20.0) {
+        displayLink.preferredFrameRateRange = CAFrameRateRangeDefault;
+        return;
+    }
+    double target = 120.0;
+    if (fabs(preferredVideoFPS - 25.0) < 0.6 || fabs(preferredVideoFPS - 50.0) < 0.6) {
+        target = (maxHz >= 100.0) ? 100.0 : 50.0;
+    } else if (fabs(preferredVideoFPS - 23.976) < 0.25 || fabs(preferredVideoFPS - 24.0) < 0.25) {
+        target = (maxHz >= 120.0) ? 120.0 : 48.0;
+    } else if (fabs(preferredVideoFPS - 29.97) < 0.25 || fabs(preferredVideoFPS - 30.0) < 0.25 || fabs(preferredVideoFPS - 59.94) < 0.5 || fabs(preferredVideoFPS - 60.0) < 0.5) {
+        target = (maxHz >= 120.0) ? 120.0 : 60.0;
+    }
+    float f = (float)fmin(maxHz, target);
+    displayLink.preferredFrameRateRange = CAFrameRateRangeMake(f, f, f);
+}
+
+- (void)setPreferredVideoFPS:(double)fps {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->preferredVideoFPS = fps;
+        if (@available(macOS 14.0, *)) {
+            [self applyProMotionFrameRateRange];
+        }
+    });
+}
+
+- (void)setLiveResizing:(BOOL)resizing {
+    atomic_store(&liveResizing, resizing);
+    if (!resizing) {
+        [self syncLayerMetrics];
+        [self scheduleRender];
+    }
+}
+
+- (void)setFrameAnalysisEnabled:(BOOL)enabled {
+    atomic_store(&frameAnalysisEnabled, enabled);
+}
+
+- (double)currentFrameAverageChroma {
+    os_unfair_lock_lock(&lumaLock);
+    double v = smoothedFrameChroma;
+    os_unfair_lock_unlock(&lumaLock);
+    return v;
+}
+
 - (void)handleDisplayLinkTick:(CADisplayLink *)link API_AVAILABLE(macos(14.0)) {
     if (atomic_load(&shuttingDown)) return;
-    double now = CACurrentMediaTime();
+    displayLinkTickCount += 1;
+    if (displayLinkTickCount < 24 && smoothedDisplayFPS > 1.0) {
+        lastVSyncTimestamp = link.timestamp;
+        return;
+    }
+    displayLinkTickCount = 0;
     double dt = link.targetTimestamp - link.timestamp;
     if ((dt <= 0.002 || dt >= 0.06) && lastVSyncTimestamp > 0.0) {
         dt = link.timestamp - lastVSyncTimestamp;
     }
     lastVSyncTimestamp = link.timestamp;
-    os_unfair_lock_lock(&fpsLock);
-    lastVSyncWall = now;
     if (dt > 0.002 && dt < 0.06) {
         double instFPS = 1.0 / dt;
+        os_unfair_lock_lock(&fpsLock);
         smoothedDisplayFPS = (smoothedDisplayFPS > 1.0) ? (smoothedDisplayFPS * 0.85 + instFPS * 0.15) : instFPS;
-    }
-    os_unfair_lock_unlock(&fpsLock);
-
-    if (!gpuNextActive && atomic_exchange(&frameRequested, false)) {
-        bool expected = false;
-        if (atomic_compare_exchange_strong(&renderPending, &expected, true)) {
-            dispatch_async(renderQueue, ^{
-                atomic_store(&self->renderPending, false);
-                [self renderFrameOnRenderQueue];
-            });
-        }
+        os_unfair_lock_unlock(&fpsLock);
     }
 }
 
@@ -444,6 +527,7 @@ static NSString *const kMetalShadersSource =
             lastVSyncWall = CACurrentMediaTime();
             os_unfair_lock_unlock(&fpsLock);
             displayLink = [self displayLinkWithTarget:displayLinkProxy selector:@selector(tick:)];
+            [self applyProMotionFrameRateRange];
             [displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
             atomic_store(&hasActiveDisplayLink, true);
         }
@@ -536,6 +620,14 @@ static NSString *const kMetalShadersSource =
     pipeCompose = [self makePipelineWithLibrary:lib fragment:@"fragCompose" pixelFormat:MTLPixelFormatRGBA16Float];
     pipeSnapshot = [self makePipelineWithLibrary:lib fragment:@"fragSnapshot" pixelFormat:MTLPixelFormatBGRA8Unorm];
     pipeTemporalBlend = [self makePipelineWithLibrary:lib fragment:@"fragTemporalBlend" pixelFormat:MTLPixelFormatRGBA16Float];
+    pipePiPCompose = [self makePipelineWithLibrary:lib fragment:@"fragPiPCompose" pixelFormat:MTLPixelFormatBGRA8Unorm];
+
+    MTLTextureDescriptor *ed = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1 height:1 mipmapped:NO];
+    ed.usage = MTLTextureUsageShaderRead;
+    ed.storageMode = MTLStorageModeShared;
+    emptySubTex = [metalDevice newTextureWithDescriptor:ed];
+    uint32_t zeroPx = 0;
+    [emptySubTex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&zeroPx bytesPerRow:4];
 
     MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
     sd.minFilter = MTLSamplerMinMagFilterLinear;
@@ -759,6 +851,193 @@ static NSString *const kMetalShadersSource =
         }
         [self scheduleRender];
     });
+}
+
+
+#pragma mark - Native Apple AVPictureInPictureController GPU Frame Feed
+
+- (void)setPiPFrameHandler:(nullable void (^)(CVPixelBufferRef pixelBuffer))handler {
+    os_unfair_lock_lock(&pipLock);
+    pipFrameHandler = [handler copy];
+    os_unfair_lock_unlock(&pipLock);
+    if (handler) {
+        [self scheduleRender];
+    }
+}
+
+- (void)setPiPSubtitleText:(NSString *)text italic:(BOOL)italic backdrop:(BOOL)backdrop fontDesign:(NSString *)fontDesign {
+    NSString *copyText = [text ?: @"" copy];
+    NSString *copyDesign = [fontDesign ?: @"sans" copy];
+    os_unfair_lock_lock(&pipLock);
+    BOOL changed = ![pipSubText isEqualToString:copyText] || pipSubItalic != italic || pipSubBackdrop != backdrop || ![pipSubFontDesign isEqualToString:copyDesign];
+    if (changed) {
+        pipSubText = copyText;
+        pipSubItalic = italic;
+        pipSubBackdrop = backdrop;
+        pipSubFontDesign = copyDesign;
+        pipSubDirty = YES;
+    }
+    BOOL active = (pipFrameHandler != nil);
+    os_unfair_lock_unlock(&pipLock);
+    if (changed && active) {
+        [self scheduleRender];
+    }
+}
+
+- (void)destroyPiPBuffers {
+    if (pipPool) {
+        CVPixelBufferPoolRelease(pipPool);
+        pipPool = NULL;
+    }
+    pipSubTex = nil;
+    pipW = 0;
+    pipH = 0;
+    if (pipTexCache) {
+        CVMetalTextureCacheFlush(pipTexCache, 0);
+    }
+}
+
+- (BOOL)ensurePiPBuffersForAspect:(double)aspect {
+    if (!metalDevice) return NO;
+    double safeAR = fmax(0.5, fmin(3.5, aspect > 0.2 ? aspect : (16.0 / 9.0)));
+    int targetW = 960;
+    int targetH = ((int)llround((double)targetW / safeAR)) & ~1;
+    if (targetH < 240) targetH = 240;
+    if (targetH > 960) targetH = 960;
+
+    if (!pipTexCache) {
+        CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, metalDevice, NULL, &pipTexCache);
+    }
+    if (!pipTexCache) return NO;
+    if (pipPool && pipW == targetW && pipH == targetH) return YES;
+
+    [self destroyPiPBuffers];
+    NSDictionary *poolAttrs = @{
+        (id)kCVPixelBufferPoolMinimumBufferCountKey: @4
+    };
+    NSDictionary *pbAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferWidthKey: @(targetW),
+        (id)kCVPixelBufferHeightKey: @(targetH),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+        (id)kCVPixelBufferCGImageCompatibilityKey: @YES
+    };
+    CVReturn r = CVPixelBufferPoolCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)poolAttrs, (__bridge CFDictionaryRef)pbAttrs, &pipPool);
+    if (r != kCVReturnSuccess || !pipPool) {
+        [self destroyPiPBuffers];
+        return NO;
+    }
+    pipW = targetW;
+    pipH = targetH;
+    os_unfair_lock_lock(&pipLock);
+    pipSubDirty = YES;
+    os_unfair_lock_unlock(&pipLock);
+    return YES;
+}
+
+- (void)updatePiPSubtitleTextureIfNeeded {
+    NSString *text = nil;
+    BOOL italic = NO;
+    BOOL backdrop = NO;
+    NSString *design = nil;
+    BOOL dirty = NO;
+    os_unfair_lock_lock(&pipLock);
+    dirty = pipSubDirty;
+    if (dirty) {
+        text = pipSubText;
+        italic = pipSubItalic;
+        backdrop = pipSubBackdrop;
+        design = pipSubFontDesign;
+        pipSubDirty = NO;
+    }
+    os_unfair_lock_unlock(&pipLock);
+    if (!dirty || pipW <= 0 || pipH <= 0 || !metalDevice) return;
+
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) {
+        pipSubHasContent = NO;
+        return;
+    }
+
+    if (!pipSubTex || (int)pipSubTex.width != pipW || (int)pipSubTex.height != pipH) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:(NSUInteger)pipW height:(NSUInteger)pipH mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        pipSubTex = [metalDevice newTextureWithDescriptor:td];
+    }
+    if (!pipSubTex) return;
+
+    size_t bpr = (size_t)pipW * 4;
+    NSMutableData *buf = [NSMutableData dataWithLength:bpr * (size_t)pipH];
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGBitmapInfo info = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
+    CGContextRef cg = CGBitmapContextCreate(buf.mutableBytes, (size_t)pipW, (size_t)pipH, 8, bpr, cs, info);
+    CGColorSpaceRelease(cs);
+    if (!cg) return;
+
+    CGContextClearRect(cg, CGRectMake(0, 0, pipW, pipH));
+    // Flip CGContext so top-left is (0,0), matching Metal texture UV coordinates.
+    CGContextTranslateCTM(cg, 0, pipH);
+    CGContextScaleCTM(cg, 1.0, -1.0);
+
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext *nsCtx = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES];
+    [NSGraphicsContext setCurrentContext:nsCtx];
+
+    CGFloat fontSize = fmax(24.0, fmin(38.0, (CGFloat)pipH * 0.064));
+    NSFont *baseFont = [NSFont systemFontOfSize:fontSize weight:NSFontWeightSemibold];
+    if ([design isEqualToString:@"serif"]) {
+        NSFontDescriptor *d = [[baseFont fontDescriptor] fontDescriptorWithDesign:NSFontDescriptorSystemDesignSerif];
+        if (d) baseFont = [NSFont fontWithDescriptor:d size:fontSize] ?: baseFont;
+    } else if ([design isEqualToString:@"rounded"]) {
+        NSFontDescriptor *d = [[baseFont fontDescriptor] fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
+        if (d) baseFont = [NSFont fontWithDescriptor:d size:fontSize] ?: baseFont;
+    }
+    if (italic) {
+        baseFont = [[NSFontManager sharedFontManager] convertFont:baseFont toHaveTrait:NSItalicFontMask] ?: baseFont;
+    }
+
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    para.alignment = NSTextAlignmentCenter;
+    para.lineBreakMode = NSLineBreakByWordWrapping;
+
+    NSShadow *shadow = [[NSShadow alloc] init];
+    shadow.shadowColor = [[NSColor blackColor] colorWithAlphaComponent:0.95];
+    shadow.shadowOffset = NSMakeSize(0, 2.0);
+    shadow.shadowBlurRadius = 5.0;
+
+    NSDictionary *attrs = @{
+        NSFontAttributeName: baseFont,
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+        NSParagraphStyleAttributeName: para,
+        NSShadowAttributeName: shadow
+    };
+    NSAttributedString *attrStr = [[NSAttributedString alloc] initWithString:trimmed attributes:attrs];
+    CGFloat maxTextW = (CGFloat)pipW * 0.86;
+    NSRect bounds = [attrStr boundingRectWithSize:NSMakeSize(maxTextW, (CGFloat)pipH * 0.40)
+                                          options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
+    CGFloat textW = ceil(bounds.size.width);
+    CGFloat textH = ceil(bounds.size.height);
+    CGFloat bottomPad = fmax(22.0, (CGFloat)pipH * 0.055);
+    NSRect drawRect = NSMakeRect(((CGFloat)pipW - textW) * 0.5, (CGFloat)pipH - textH - bottomPad, textW, textH);
+
+    if (backdrop) {
+        NSRect bgRect = NSInsetRect(drawRect, -18.0, -9.0);
+        NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:bgRect xRadius:12.0 yRadius:12.0];
+        [[[NSColor blackColor] colorWithAlphaComponent:0.62] setFill];
+        [pill fill];
+    }
+    [attrStr drawWithRect:drawRect options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
+
+    [NSGraphicsContext restoreGraphicsState];
+    CGContextRelease(cg);
+
+    [pipSubTex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)pipW, (NSUInteger)pipH)
+                 mipmapLevel:0
+                   withBytes:buf.bytes
+                 bytesPerRow:bpr];
+    pipSubHasContent = YES;
 }
 
 #pragma mark - Speaker Tracking Snapshots
@@ -1224,17 +1503,24 @@ enableBitstream:(BOOL)enableBitstream
     outRect[3] = fmaxf(0.05f, 1.0f - 2.0f * (padY + trimY));
 }
 
+- (void)renderNextFrameWithCompletion:(void (^)(void))completion {
+    [self syncLayerMetrics];
+    if (atomic_load(&shuttingDown) || gpuNextActive) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion();
+        });
+        return;
+    }
+    dispatch_async(renderQueue, ^{
+        [self renderFrameOnRenderQueue];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion();
+        });
+    });
+}
+
 - (void)scheduleRender {
     if (atomic_load(&shuttingDown) || gpuNextActive) return;
-    if (atomic_load(&hasActiveDisplayLink)) {
-        os_unfair_lock_lock(&fpsLock);
-        double age = CACurrentMediaTime() - lastVSyncWall;
-        os_unfair_lock_unlock(&fpsLock);
-        if (age < 0.15) {
-            atomic_store(&frameRequested, true);
-            return;
-        }
-    }
     bool expected = false;
     if (!atomic_compare_exchange_strong(&renderPending, &expected, true)) {
         return;
@@ -1302,7 +1588,13 @@ enableBitstream:(BOOL)enableBitstream
         }
     }
 
-    if (![self ensureIOSurfaceWidth:renderW height:renderH]) return;
+    if (atomic_load(&liveResizing) && ioSurface && ioFBO && ioMetalTex && surfaceWidth > 0 && surfaceHeight > 0) {
+        renderW = surfaceWidth;
+        renderH = surfaceHeight;
+        useMetalFX = NO;
+    } else if (![self ensureIOSurfaceWidth:renderW height:renderH]) {
+        return;
+    }
 
     CGLSetCurrentContext(cglContext);
     mpv_render_context_update(renderer);
@@ -1319,10 +1611,15 @@ enableBitstream:(BOOL)enableBitstream
     glFlush();
     CGLSetCurrentContext(NULL);
 
+    void (^activePiPHandler)(CVPixelBufferRef) = nil;
+    os_unfair_lock_lock(&pipLock);
+    activePiPHandler = pipFrameHandler;
+    os_unfair_lock_unlock(&pipLock);
+
     CAMetalLayer *layer = [self metalLayer];
     @autoreleasepool {
         id<CAMetalDrawable> drawable = [layer nextDrawable];
-        if (!drawable) return;
+        if (!drawable && !activePiPHandler) return;
 
         id<MTLCommandBuffer> cmdBuf = [commandQueue commandBuffer];
         if (!cmdBuf) return;
@@ -1362,6 +1659,7 @@ enableBitstream:(BOOL)enableBitstream
         u.dynamicGain = dynamicSceneGain;
         u.shadowToeLift = shadowToeLift;
 
+        if (drawable) {
         if (!useAmbient) {
             [self encodePassWithCommandBuffer:cmdBuf
                                        target:drawable.texture
@@ -1421,6 +1719,7 @@ enableBitstream:(BOOL)enableBitstream
                                          tex2:blurB1
                                      uniforms:&u];
         }
+        }
 
         // Capture downscaled active-picture BGRA8 snapshots at ~25 Hz (0.038 s) so CoreML LR-ASD
         // and Vision AV-Synchrony receive native 25 fps temporal mouth sequences.
@@ -1466,7 +1765,8 @@ enableBitstream:(BOOL)enableBitstream
             }];
         }
 
-        if (pipeSnapshot &&
+        if (atomic_load(&frameAnalysisEnabled) &&
+            pipeSnapshot &&
             !atomic_load(&lumaSampleInFlight) &&
             (now - lastLumaSampleTime >= 0.33) &&
             [self ensureLumaSampleTexture]) {
@@ -1489,24 +1789,68 @@ enableBitstream:(BOOL)enableBitstream
                     uint8_t bytes[16 * 9 * 4];
                     [lTex getBytes:bytes bytesPerRow:16 * 4 fromRegion:MTLRegionMake2D(0, 0, 16, 9) mipmapLevel:0];
                     double sum = 0.0;
+                    double chromaSum = 0.0;
                     for (int p = 0; p < 16 * 9; ++p) {
                         double b = bytes[p * 4] / 255.0;
                         double g = bytes[p * 4 + 1] / 255.0;
                         double r = bytes[p * 4 + 2] / 255.0;
                         sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        double mx = fmax(r, fmax(g, b));
+                        double mn = fmin(r, fmin(g, b));
+                        chromaSum += (mx - mn);
                     }
                     double avg = sum / (16.0 * 9.0);
+                    double avgC = chromaSum / (16.0 * 9.0);
                     os_unfair_lock_lock(&strongSelf->lumaLock);
                     strongSelf->smoothedFrameLuma = (strongSelf->smoothedFrameLuma < 0.0)
                         ? avg
                         : (strongSelf->smoothedFrameLuma * 0.75 + avg * 0.25);
+                    strongSelf->smoothedFrameChroma = (strongSelf->smoothedFrameChroma < 0.0)
+                        ? avgC
+                        : (strongSelf->smoothedFrameChroma * 0.80 + avgC * 0.20);
                     os_unfair_lock_unlock(&strongSelf->lumaLock);
                 }
                 atomic_store(&strongSelf->lumaSampleInFlight, false);
             }];
         }
 
-        [cmdBuf presentDrawable:drawable];
+        if (activePiPHandler && pipePiPCompose && [self ensurePiPBuffersForAspect:[self videoAspect]]) {
+            [self updatePiPSubtitleTextureIfNeeded];
+            CVPixelBufferRef pb = NULL;
+            if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pipPool, &pb) == kCVReturnSuccess && pb) {
+                CVMetalTextureRef cvTex = NULL;
+                if (CVMetalTextureCacheCreateTextureFromImage(
+                        kCFAllocatorDefault, pipTexCache, pb, NULL,
+                        MTLPixelFormatBGRA8Unorm, (size_t)pipW, (size_t)pipH, 0, &cvTex) == kCVReturnSuccess && cvTex) {
+                    id<MTLTexture> dstTex = CVMetalTextureGetTexture(cvTex);
+                    id<MTLTexture> subTex = (pipSubHasContent && pipSubTex) ? pipSubTex : emptySubTex;
+                    if (dstTex && subTex) {
+                        [self encodePassWithCommandBuffer:cmdBuf
+                                                   target:dstTex
+                                                 pipeline:pipePiPCompose
+                                                     tex0:sourceTex
+                                                     tex1:subTex
+                                                     tex2:nil
+                                                 uniforms:&u];
+                        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
+                            (void)cb;
+                            CFRelease(cvTex);
+                            activePiPHandler(pb);
+                            CVPixelBufferRelease(pb);
+                        }];
+                    } else {
+                        CFRelease(cvTex);
+                        CVPixelBufferRelease(pb);
+                    }
+                } else {
+                    CVPixelBufferRelease(pb);
+                }
+            }
+        }
+
+        if (drawable) {
+            [cmdBuf presentDrawable:drawable];
+        }
         [cmdBuf commit];
         if (renderer) {
             mpv_render_context_report_swap(renderer);
@@ -1548,6 +1892,9 @@ enableBitstream:(BOOL)enableBitstream
     atomic_store(&shuttingDown, true);
     [self stopDisplayLink];
     atomic_store(&speakerTrackingEnabled, false);
+    os_unfair_lock_lock(&pipLock);
+    pipFrameHandler = nil;
+    os_unfair_lock_unlock(&pipLock);
     os_unfair_lock_lock(&snapshotLock);
     latestSnapshotData = nil;
     latestSnapshotWidth = 0;
@@ -1564,6 +1911,9 @@ enableBitstream:(BOOL)enableBitstream
             }
             self->snapshotTex = nil;
             self->lumaSampleTex = nil;
+            self->emptySubTex = nil;
+            [self destroyPiPBuffers];
+            if (self->pipTexCache) { CFRelease(self->pipTexCache); self->pipTexCache = NULL; }
             self->ambientHistA = nil;
             self->ambientHistB = nil;
             self->ambientHistoryValid = NO;

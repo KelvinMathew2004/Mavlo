@@ -195,6 +195,51 @@ final class Library: ObservableObject {
     @Published var profiles: [ViewerProfile] = ViewerProfile.loadAll()
     @Published var activeProfileID: String = defaults.string(forKey: "activeProfileID") ?? "default"
     @Published var upNextQueue = [Film]()
+    @Published var privateFolders: Set<String> = Set(defaults.stringArray(forKey: "privateFolders") ?? [])
+    @Published var privateFoldersUnlocked = false
+
+    func togglePrivateFolder(_ path: String) {
+        if privateFolders.contains(path) {
+            privateFolders.remove(path)
+        } else {
+            privateFolders.insert(path)
+            privateFoldersUnlocked = false
+        }
+        defaults.set(Array(privateFolders).sorted(), forKey: "privateFolders")
+        scan()
+    }
+
+    func togglePrivateFoldersLock() {
+        if privateFoldersUnlocked {
+            lockPrivateFolders()
+            return
+        }
+        Task { @MainActor in
+            let ok = await PrivateFolderAuth.authenticate(reason: "Unlock private folders in Mavlo")
+            if ok {
+                privateFoldersUnlocked = true
+                scan()
+            }
+        }
+    }
+
+    func lockPrivateFolders() {
+        guard privateFoldersUnlocked else { return }
+        privateFoldersUnlocked = false
+        scan()
+    }
+
+    func panicLockPrivateFolders() {
+        guard !privateFolders.isEmpty else { return }
+        if let active = playback {
+            let p = active.film.id
+            if privateFolders.contains(where: { p.hasPrefix($0) }) {
+                active.close()
+            }
+        }
+        privateFoldersUnlocked = false
+        scan()
+    }
 
     var activeProfile: ViewerProfile {
         profiles.first(where: { $0.id == activeProfileID }) ?? .primary
@@ -224,14 +269,65 @@ final class Library: ObservableObject {
     func addProfile(name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let prof = ViewerProfile(id: UUID().uuidString.prefix(8).lowercased(), name: trimmed, isGuest: false)
+        let nextPreset = ViewerProfile.presets[profiles.count % ViewerProfile.presets.count].id
+        let prof = ViewerProfile(id: UUID().uuidString.prefix(8).lowercased(), name: trimmed, isGuest: false, avatarSymbol: nil, avatarPresetID: nextPreset, avatarImagePath: nil)
         profiles.insert(prof, at: max(1, profiles.count - 1))
         ViewerProfile.saveAll(profiles)
         switchProfile(to: prof.id)
     }
 
+    func renameProfile(_ id: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
+        profiles[idx].name = trimmed
+        ViewerProfile.saveAll(profiles)
+    }
+
+    func setProfilePreset(_ id: String, presetID: String) {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
+        profiles[idx].avatarPresetID = presetID
+        profiles[idx].avatarImagePath = nil
+        ViewerProfile.saveAll(profiles)
+    }
+
+    func importProfileAvatar(for id: String) {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let srcURL = panel.url,
+              let img = NSImage(contentsOf: srcURL) else { return }
+
+        // Render a crisp 160x160 center-cropped square PNG inside Caches/Mavlo/Avatars
+        let dim: CGFloat = 160
+        let target = NSImage(size: NSSize(width: dim, height: dim))
+        target.lockFocus()
+        let srcSize = img.size
+        let side = min(srcSize.width, srcSize.height)
+        let cropRect = NSRect(x: (srcSize.width - side) / 2, y: (srcSize.height - side) / 2, width: side, height: side)
+        img.draw(in: NSRect(x: 0, y: 0, width: dim, height: dim), from: cropRect, operation: .copy, fraction: 1.0)
+        target.unlockFocus()
+
+        guard let tiff = target.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else { return }
+        let dest = ViewerProfile.avatarsDirectory.appendingPathComponent("\(id)-\(Int(Date().timeIntervalSince1970)).png")
+        do {
+            try png.write(to: dest, options: .atomic)
+            if let old = profiles[idx].avatarImagePath, old != dest.path {
+                try? FileManager.default.removeItem(atPath: old)
+            }
+            profiles[idx].avatarImagePath = dest.path
+            ViewerProfile.saveAll(profiles)
+        } catch {}
+    }
+
     func removeProfile(_ id: String) {
         guard id != "default" && id != "guest" else { return }
+        if let old = profiles.first(where: { $0.id == id })?.avatarImagePath {
+            try? FileManager.default.removeItem(atPath: old)
+        }
         profiles.removeAll { $0.id == id }
         ViewerProfile.saveAll(profiles)
         if activeProfileID == id { switchProfile(to: "default") }
@@ -307,7 +403,30 @@ final class Library: ObservableObject {
         play(film)
     }
 
+    private func enqueueFinderSiblings(after fileURL: URL) {
+        let dir = fileURL.deletingLastPathComponent()
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let videos = items
+            .filter {
+                (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                && extensions.contains($0.pathExtension.lowercased())
+                && !Film.isExtraFile($0)
+            }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        guard let idx = videos.firstIndex(where: { $0.standardizedFileURL == fileURL.standardizedFileURL }),
+              idx + 1 < videos.count else { return }
+        let upcoming = videos[(idx + 1)...].prefix(12).map { Film($0) }
+        for f in upcoming {
+            if !upNextQueue.contains(f) { upNextQueue.append(f) }
+        }
+    }
+
     func openDropped(urls: [URL]) {
+        if urls.count == 1, let only = urls.first, only.isFileURL { enqueueFinderSiblings(after: only) }
         var addedFolder = false
         for url in urls {
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
@@ -572,7 +691,8 @@ final class Library: ObservableObject {
         roots = Array(Set(locations)).sorted()
         defaults.set(roots, forKey: "roots")
         defaults.set(bookmarks, forKey: "libraryBookmarks")
-        folderWatcher.watch(paths: paths) { [weak self] in
+        let activePaths = privateFoldersUnlocked ? paths : paths.filter { !privateFolders.contains($0) }
+        folderWatcher.watch(paths: activePaths) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, !self.playing else { return }
                 self.scan()
@@ -580,7 +700,7 @@ final class Library: ObservableObject {
         }
         let configuredServers = servers
         scanner = Task {
-            let local = await Task.detached { Film.scan(paths) }.value
+            let local = await Task.detached { Film.scan(activePaths) }.value
             var remote = [Film]()
             for server in configuredServers {
                 if let fetched = try? await MediaServerClient.shared.fetchFilms(from: server) {
@@ -933,6 +1053,7 @@ final class Library: ObservableObject {
             if event == "error" { message = "Playback failed. See playback.log in ~/Library/Caches/Mavlo." }
             if event == "credits" {
                 creditsCompleted = true
+                if !self.isGuestProfile { WatchStatsStore.shared.recordCompletion(filmKey: film.key) }
                 progress[film.id] = 100
                 defaults.set(100.0, forKey: pKey("resume.", film.key))
                 defaults.set(true, forKey: pKey("watched.", film.key))
@@ -940,6 +1061,9 @@ final class Library: ObservableObject {
                 if activeProfileID == "default" {
                     trakt.send(film, info[film.id], event: "stop", progress: 100)
                     self.pushCloudState(for: film)
+                    let svs = self.servers
+                    let dur = self.playback?.duration ?? 0
+                    Task { await MediaServerScrobbler.shared.push(film: film, servers: svs, event: "credits", progress: 100, duration: dur) }
                 }
                 return
             }
@@ -950,6 +1074,11 @@ final class Library: ObservableObject {
                 defaults.set(Date().timeIntervalSinceReferenceDate, forKey: pKey("lastWatched.", film.key))
                 if effectiveValue >= 80 {
                     defaults.set(true, forKey: pKey("watched.", film.key))
+                    if !self.isGuestProfile { WatchStatsStore.shared.recordCompletion(filmKey: film.key) }
+                }
+                if !self.isGuestProfile {
+                    if event == "progress" { WatchStatsStore.shared.recordPlaybackSeconds(3.0) }
+                    else if event == "pause" || event == "stop" { WatchStatsStore.shared.flush() }
                 }
                 if event != "progress" {
                     if activeProfileID == "default" {
@@ -957,6 +1086,9 @@ final class Library: ObservableObject {
                             trakt.send(film, info[film.id], event: event, progress: effectiveValue)
                         }
                         self.pushCloudState(for: film)
+                        let svs = self.servers
+                        let dur = self.playback?.duration ?? 0
+                        Task { await MediaServerScrobbler.shared.push(film: film, servers: svs, event: event, progress: effectiveValue, duration: dur) }
                     }
                 }
             }

@@ -6,9 +6,11 @@ import CoreImage.CIFilterBuiltins
 import CoreServices
 import Foundation
 import IOKit.ps
+import LocalAuthentication
 import Network
 import Security
 import FoundationModels
+import GameController
 import Speech
 import SwiftUI
 import Translation
@@ -43,7 +45,7 @@ enum RichSubtitleParser {
             .replacingOccurrences(of: "&nbsp;", with: " ")
     }
 
-    static func parse(plain: String, rawAss: String, baseSize: CGFloat, baseColor: Color, defaultItalic: Bool) -> AttributedString {
+    static func parse(plain: String, rawAss: String, baseSize: CGFloat, baseColor: Color, defaultItalic: Bool, fontDesign: Font.Design = .default) -> AttributedString {
         var source = rawAss.isEmpty ? plain : rawAss
         source = source
             .replacingOccurrences(of: "\\N", with: "\n")
@@ -63,7 +65,7 @@ enum RichSubtitleParser {
             guard !buffer.isEmpty else { return }
             var seg = AttributedString(decodeEntities(buffer))
             let weight: Font.Weight = bold ? .bold : .semibold
-            var font = Font.system(size: baseSize, weight: weight)
+            var font = Font.system(size: baseSize, weight: weight, design: fontDesign)
             if italic { font = font.italic() }
             seg.font = font
             seg.foregroundColor = colorStack.last ?? baseColor
@@ -127,7 +129,7 @@ enum RichSubtitleParser {
 
         if result.characters.isEmpty {
             var fallback = AttributedString(plain)
-            var font = Font.system(size: baseSize, weight: .semibold)
+            var font = Font.system(size: baseSize, weight: .semibold, design: fontDesign)
             if defaultItalic { font = font.italic() }
             fallback.font = font
             fallback.foregroundColor = baseColor
@@ -414,6 +416,14 @@ actor OnDeviceSubtitleGenerator {
 actor OnDeviceCinemaAI {
     static let shared = OnDeviceCinemaAI()
 
+    private static func sanitizeTranscriptForSummary(_ text: String) -> String {
+        let pattern = #"(?i)\b(fuck\w*|shit\w*|bitch\w*|asshole\w*|bastard\w*|motherfuck\w*|cunt\w*|dick\w*|kill\w*|murder\w*|shoot\w*|shot|gun\w*|bomb\w*|drug\w*|cocaine|heroin|suicide|rape\w*|whore\w*|slut\w*)\b"#
+        return text
+            .replacingOccurrences(of: pattern, with: "[redacted]", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     func catchMeUp(title: String,
                    mediaPath: String,
                    subPath: String?,
@@ -431,26 +441,40 @@ actor OnDeviceCinemaAI {
             return "Not enough earlier subtitle dialogue yet to build a recap."
         }
 
-        // Keep strictly earlier dialogue sampled across the watched portion so it fits cleanly in on-device context.
-        let joinedAll = prior.map(\.text).joined(separator: " ")
+        let joinedAll = Self.sanitizeTranscriptForSummary(prior.map(\.text).joined(separator: " "))
         let excerpt: String
-        if joinedAll.count <= 6500 {
+        if joinedAll.count <= 5800 {
             excerpt = joinedAll
         } else {
-            let early = String(joinedAll.prefix(2000))
-            let recent = String(joinedAll.suffix(4200))
+            let early = String(joinedAll.prefix(1800))
+            let recent = String(joinedAll.suffix(3600))
             excerpt = early + "\n[...]\n" + recent
         }
 
-        do {
-            let session = LanguageModelSession(
-                instructions: "You write concise, spoiler-free movie and TV recaps strictly from the dialogue provided. Never invent plot points or mention anything after the dialogue ends."
-            )
-            let prompt = "Title: \(title)\nDialogue watched so far:\n\(excerpt)\n\nGive a crisp 3-bullet spoiler-free recap of what has happened up to this moment."
+        let instructions = "You are a family-friendly film critic writing neutral, spoiler-free plot recaps from fictional movie subtitles. Summarize only story beats, character goals, and relationships strictly from the provided lines in 3 short sentences, one per line, with no markdown bullets."
+
+        func runPrompt(_ body: String) async throws -> String {
+            let session = LanguageModelSession(instructions: instructions)
+            let prompt = "Fictional film title: \(title)\nDialogue excerpt watched so far:\n\(body)\n\nWrite 3 short, neutral, spoiler-free plot summary sentences (one per line)."
             let response = try await session.respond(to: prompt)
             return response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        do {
+            return try await runPrompt(excerpt)
         } catch {
-            return "Could not generate recap: \(error.localizedDescription)"
+            // Automatic fallback retry with a shorter, high-level sanitized slice if guardrails fired on gritty dialogue
+            let calmLines = prior
+                .map(\.text)
+                .filter { line in
+                    let l = line.lowercased()
+                    return !l.contains("fuck") && !l.contains("shit") && !l.contains("kill") && !l.contains("gun") && !l.contains("rob") && !l.contains("dead")
+                }
+            let retryExcerpt = String(Self.sanitizeTranscriptForSummary(calmLines.suffix(45).joined(separator: " ")).prefix(2200))
+            if retryExcerpt.count >= 80, let second = try? await runPrompt(retryExcerpt), !second.isEmpty {
+                return second
+            }
+            return "Apple Intelligence paused this recap due to mature themes in the scene dialogue. Try again after a quieter dialogue scene."
         }
     }
 
@@ -619,19 +643,32 @@ final class FolderWatcher {
     private var stream: FSEventStreamRef?
     private let queue = DispatchQueue(label: "com.mavlo.fsevents", qos: .utility)
     private var debounceWork: DispatchWorkItem?
+    private var settleWork: DispatchWorkItem?
     private var onChange: (() -> Void)?
     private var watchedPaths: [String] = []
 
     func watch(paths: [String], onChange: @escaping () -> Void) {
-        let existing = paths.filter { FileManager.default.fileExists(atPath: $0) }.sorted()
-        guard existing != watchedPaths || stream == nil else {
+        let fm = FileManager.default
+        var dirs = Set<String>()
+        for raw in paths {
+            var isDir: ObjCBool = false
+            let std = URL(fileURLWithPath: raw).standardizedFileURL.resolvingSymlinksInPath().path
+            guard fm.fileExists(atPath: std, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                dirs.insert(std)
+            } else {
+                dirs.insert(URL(fileURLWithPath: std).deletingLastPathComponent().path)
+            }
+        }
+        let sorted = dirs.sorted()
+        guard sorted != watchedPaths || stream == nil else {
             self.onChange = onChange
             return
         }
         stop()
         self.onChange = onChange
-        self.watchedPaths = existing
-        guard !existing.isEmpty else { return }
+        self.watchedPaths = sorted
+        guard !sorted.isEmpty else { return }
 
         var ctx = FSEventStreamContext(
             version: 0,
@@ -645,14 +682,18 @@ final class FolderWatcher {
             let watcher = Unmanaged<FolderWatcher>.fromOpaque(info).takeUnretainedValue()
             watcher.scheduleDebounce()
         }
-        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagNoDefer)
+        let flags = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagUseCFTypes
+            | kFSEventStreamCreateFlagFileEvents
+            | kFSEventStreamCreateFlagNoDefer
+        )
         guard let ref = FSEventStreamCreate(
             kCFAllocatorDefault,
             callback,
             &ctx,
-            existing as CFArray,
+            sorted as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-            1.2,
+            0.8,
             flags
         ) else { return }
 
@@ -663,16 +704,26 @@ final class FolderWatcher {
 
     private func scheduleDebounce() {
         debounceWork?.cancel()
+        settleWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             DispatchQueue.main.async { self?.onChange?() }
         }
         debounceWork = work
-        queue.asyncAfter(deadline: .now() + 1.4, execute: work)
+        queue.asyncAfter(deadline: .now() + 1.0, execute: work)
+
+        // Secondary settle scan catches large Finder copies that finish a few seconds after file creation.
+        let followUp = DispatchWorkItem { [weak self] in
+            DispatchQueue.main.async { self?.onChange?() }
+        }
+        settleWork = followUp
+        queue.asyncAfter(deadline: .now() + 4.0, execute: followUp)
     }
 
     func stop() {
         debounceWork?.cancel()
         debounceWork = nil
+        settleWork?.cancel()
+        settleWork = nil
         if let ref = stream {
             FSEventStreamStop(ref)
             FSEventStreamInvalidate(ref)
@@ -692,143 +743,186 @@ final class FolderWatcher {
 @MainActor
 enum DockLiquidIcon {
     private static var lastPercent = -1
+    private static var lastDarkAppearance: Bool?
     private static var lastUpdate = Date.distantPast
+    private static var displayedFraction: Double = 1.0
+    private static var animTask: Task<Void, Never>?
+    private static var cachedBasePixels: [UInt8]?
+    private static var cachedMinY = 0
+    private static var cachedMaxY = 255
+    private static var cachedIsDarkIcon = true
+    private static let dim = 256
 
     static func update(percent: Double) {
         let clamped = max(0, min(100, Int(percent.rounded())))
+        let targetFrac = Double(clamped) / 100.0
+        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let now = Date()
-        guard clamped != lastPercent, (lastPercent < 0 || now.timeIntervalSince(lastUpdate) >= 5.0 || clamped == 100) else {
+
+        // First update of a playback session: smoothly drain liquid from 100% down to current watch %
+        if lastPercent < 0 {
+            lastPercent = clamped
+            lastDarkAppearance = isDark
+            lastUpdate = now
+            animate(from: displayedFraction, to: targetFrac, steps: 10, stepMs: 48, isDark: isDark, clearOnEnd: clamped >= 100)
             return
         }
+
+        guard clamped != lastPercent || isDark != lastDarkAppearance else { return }
+        guard isDark != lastDarkAppearance || now.timeIntervalSince(lastUpdate) >= 5.0 || clamped == 100 else {
+            return
+        }
+        animTask?.cancel()
+        animTask = nil
         lastPercent = clamped
+        lastDarkAppearance = isDark
         lastUpdate = now
-        NSApp.applicationIconImage = render(fraction: CGFloat(clamped) / 100.0)
+        displayedFraction = targetFrac
+        if clamped >= 100 {
+            NSApp.applicationIconImage = nil
+            return
+        }
+        NSApp.applicationIconImage = renderFromBundleIcon(fraction: targetFrac, isDark: isDark)
     }
 
     static func clear() {
-        guard lastPercent != -1 else { return }
+        guard lastPercent != -1 || animTask != nil else { return }
+        let startFrac = displayedFraction
+        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         lastPercent = -1
+        lastDarkAppearance = nil
         lastUpdate = .distantPast
-        NSApp.applicationIconImage = nil
-    }
-
-    private static func playTrianglePath(in rect: CGRect) -> CGPath {
-        let side = min(rect.width, rect.height)
-        let h = side * 0.72
-        let w = h * 0.875
-        let leftX = rect.midX - w * 0.44
-        let rightX = leftX + w
-        let p1 = CGPoint(x: leftX, y: rect.midY + h * 0.5)
-        let p2 = CGPoint(x: rightX, y: rect.midY)
-        let p3 = CGPoint(x: leftX, y: rect.midY - h * 0.5)
-        let start = CGPoint(x: leftX, y: rect.midY)
-        let radius = side * 0.092
-
-        let path = CGMutablePath()
-        path.move(to: start)
-        path.addArc(tangent1End: p1, tangent2End: p2, radius: radius)
-        path.addArc(tangent1End: p2, tangent2End: p3, radius: radius)
-        path.addArc(tangent1End: p3, tangent2End: p1, radius: radius)
-        path.closeSubpath()
-        return path
-    }
-
-    private static func render(fraction: CGFloat) -> NSImage {
-        let size = NSSize(width: 256, height: 256)
-        return NSImage(size: size, flipped: false) { bounds in
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            let card = bounds.insetBy(dx: 22, dy: 22)
-            let squircle = CGPath(roundedRect: card, cornerWidth: 48, cornerHeight: 48, transform: nil)
-
-            // Deep obsidian glass backdrop matching Mavlo's dark app icon
-            ctx.saveGState()
-            ctx.addPath(squircle)
-            ctx.clip()
-            let bgColors = [
-                NSColor(red: 0.07, green: 0.085, blue: 0.12, alpha: 1).cgColor,
-                NSColor(red: 0.035, green: 0.042, blue: 0.06, alpha: 1).cgColor
-            ] as CFArray
-            if let bgGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: bgColors, locations: [0, 1]) {
-                ctx.drawLinearGradient(bgGrad, start: CGPoint(x: card.midX, y: card.maxY), end: CGPoint(x: card.midX, y: card.minY), options: [])
-            }
-            if fraction > 0.02 {
-                let glowColors = [
-                    NSColor(red: 1.0, green: 0.44, blue: 0.02, alpha: 0.22 * fraction).cgColor,
-                    NSColor.clear.cgColor
-                ] as CFArray
-                if let glow = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: glowColors, locations: [0, 1]) {
-                    ctx.drawRadialGradient(glow, startCenter: CGPoint(x: bounds.midX, y: bounds.midY), startRadius: 8, endCenter: CGPoint(x: bounds.midX, y: bounds.midY), endRadius: 112, options: [])
-                }
-            }
-            ctx.restoreGState()
-
-            ctx.saveGState()
-            ctx.addPath(squircle)
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
-            ctx.setLineWidth(2.5)
-            ctx.strokePath()
-            ctx.restoreGState()
-
-            let logoRect = bounds.insetBy(dx: 48, dy: 48)
-            let tri = playTrianglePath(in: logoRect)
-            let tubeW: CGFloat = 24.0
-            let liquidW: CGFloat = tubeW * 0.86
-
-            // 1. Hollow glass triangle tube outline
-            ctx.saveGState()
-            ctx.addPath(tri)
-            ctx.setLineWidth(tubeW)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.20).cgColor)
-            ctx.strokePath()
-            ctx.addPath(tri)
-            ctx.setLineWidth(liquidW)
-            ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.45).cgColor)
-            ctx.strokePath()
-            ctx.restoreGState()
-
-            // 2. Molten amber liquid rising inside the hollow play-triangle tube
-            let clamped = max(0.0, min(1.0, fraction))
-            if clamped > 0.005 {
-                let strokedTri = tri.copy(strokingWithWidth: liquidW, lineCap: .round, lineJoin: .round, miterLimit: 4)
-                let box = strokedTri.boundingBoxOfPath
-                let fillTopY = box.minY + box.height * clamped
-
-                ctx.saveGState()
-                ctx.addPath(strokedTri)
-                ctx.clip()
-                ctx.clip(to: CGRect(x: box.minX - 4, y: box.minY - 4, width: box.width + 8, height: max(2, fillTopY - box.minY + 4)))
-
-                let liqColors = [
-                    NSColor(red: 0.98, green: 0.24, blue: 0.00, alpha: 1).cgColor,
-                    NSColor(red: 1.00, green: 0.46, blue: 0.02, alpha: 1).cgColor,
-                    NSColor(red: 1.00, green: 0.68, blue: 0.12, alpha: 1).cgColor
-                ] as CFArray
-                if let liqGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: liqColors, locations: [0, 0.55, 1]) {
-                    ctx.drawLinearGradient(liqGrad, start: CGPoint(x: box.minX, y: box.minY), end: CGPoint(x: box.maxX, y: box.maxY), options: [])
-                }
-                // Subtle golden meniscus crest at the liquid surface
-                if clamped < 0.98 {
-                    ctx.setFillColor(NSColor(red: 1.0, green: 0.88, blue: 0.48, alpha: 0.55).cgColor)
-                    ctx.fill(CGRect(x: box.minX, y: fillTopY - 3.5, width: box.width, height: 3.5))
-                }
-                ctx.restoreGState()
-            }
-
-            // 3. Top specular highlight along tube rim
-            ctx.saveGState()
-            ctx.translateBy(x: -3.0, y: 3.5)
-            ctx.addPath(tri)
-            ctx.setLineWidth(3.2)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.42).cgColor)
-            ctx.strokePath()
-            ctx.restoreGState()
-
-            return true
+        if startFrac < 0.98 {
+            animate(from: startFrac, to: 1.0, steps: 8, stepMs: 38, isDark: isDark, clearOnEnd: true)
+        } else {
+            animTask?.cancel()
+            animTask = nil
+            displayedFraction = 1.0
+            NSApp.applicationIconImage = nil
         }
+    }
+
+    private static func animate(from start: Double, to end: Double, steps: Int, stepMs: Int, isDark: Bool, clearOnEnd: Bool) {
+        animTask?.cancel()
+        animTask = Task { @MainActor in
+            for step in 1...steps {
+                if Task.isCancelled { return }
+                let t = Double(step) / Double(steps)
+                let eased = 1.0 - pow(1.0 - t, 2.2)
+                let frac = start + (end - start) * eased
+                displayedFraction = frac
+                if let img = renderFromBundleIcon(fraction: frac, isDark: isDark) {
+                    NSApp.applicationIconImage = img
+                }
+                if step < steps {
+                    try? await Task.sleep(for: .milliseconds(stepMs))
+                }
+            }
+            if !Task.isCancelled {
+                displayedFraction = end
+                if clearOnEnd { NSApp.applicationIconImage = nil }
+                animTask = nil
+            }
+        }
+    }
+
+    private static func loadBaseBitmapIfNeeded(isDark: Bool) -> [UInt8]? {
+        if let cached = cachedBasePixels, cachedIsDarkIcon == isDark {
+            return cached
+        }
+        let icon = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+        icon.size = NSSize(width: dim, height: dim)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: dim,
+            pixelsHigh: dim,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: dim * 4,
+            bitsPerPixel: 32
+        ) else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+            icon.draw(in: NSRect(x: 0, y: 0, width: dim, height: dim), from: .zero, operation: .copy, fraction: 1.0)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let ptr = rep.bitmapData else { return nil }
+        let pixels = Array(UnsafeBufferPointer(start: ptr, count: dim * dim * 4))
+
+        var minY = dim
+        var maxY = 0
+        for y in 0..<dim {
+            let row = y * dim * 4
+            for x in 0..<dim {
+                let i = row + x * 4
+                guard pixels[i + 3] > 30 else { continue }
+                let r = Int(pixels[i]), g = Int(pixels[i + 1]), b = Int(pixels[i + 2])
+                let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                if chroma > 40 && r > b + 35 {
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxY > minY + 20 else { return nil }
+        cachedBasePixels = pixels
+        cachedMinY = minY
+        cachedMaxY = maxY
+        cachedIsDarkIcon = isDark
+        return pixels
+    }
+
+    private static func renderFromBundleIcon(fraction: Double, isDark: Bool) -> NSImage? {
+        guard var pixels = loadBaseBitmapIfNeeded(isDark: isDark) else { return nil }
+        let span = Double(cachedMaxY - cachedMinY)
+        let fillTopY = Double(cachedMaxY) - span * max(0.0, min(1.0, fraction))
+
+        for y in cachedMinY...cachedMaxY {
+            let row = y * dim * 4
+            let dy = fillTopY - Double(y)
+            guard dy > -1.5 else { continue }
+            let emptyWeight = min(1.0, max(0.0, (dy + 1.5) / 3.0))
+            for x in 0..<dim {
+                let i = row + x * 4
+                guard pixels[i + 3] > 12 else { continue }
+                let r = Double(pixels[i]), g = Double(pixels[i + 1]), b = Double(pixels[i + 2])
+                let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                let orangeStrength = min(1.0, max(0.0, (chroma - 14.0) / 36.0)) * (r > b + 10 ? 1.0 : 0.0)
+                let blend = orangeStrength * emptyWeight
+                guard blend > 0.01 else { continue }
+
+                let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+                let targetGray: Double = isDark ? (30.0 + luma * 32.0) : (216.0 + luma * 20.0)
+                pixels[i]     = UInt8(max(0, min(255, (r * (1.0 - blend) + targetGray * blend).rounded())))
+                pixels[i + 1] = UInt8(max(0, min(255, (g * (1.0 - blend) + targetGray * blend).rounded())))
+                pixels[i + 2] = UInt8(max(0, min(255, (b * (1.0 - blend) + targetGray * blend).rounded())))
+            }
+        }
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: dim,
+            pixelsHigh: dim,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: dim * 4,
+            bitsPerPixel: 32
+        ), let dst = rep.bitmapData else { return nil }
+        pixels.withUnsafeBufferPointer { src in
+            dst.update(from: src.baseAddress!, count: pixels.count)
+        }
+        let img = NSImage(size: NSSize(width: dim, height: dim))
+        img.addRepresentation(rep)
+        return img
     }
 }
 
@@ -986,13 +1080,124 @@ final class LANDiscoveryBrowser: ObservableObject {
 
 // MARK: - 10. Multi-User & Guest Viewer Profiles
 
+struct ProfileAvatarPreset: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let emoji: String
+    let topR: Double, topG: Double, topB: Double
+    let botR: Double, botG: Double, botB: Double
+}
+
+@MainActor
+enum ProfileAvatarRenderer {
+    private static var cacheImages = [String: NSImage]()
+
+    static func image(for preset: ProfileAvatarPreset, size: CGFloat = 64) -> NSImage {
+        let key = "\(preset.id)-\(Int(size))"
+        if let hit = cacheImages[key] { return hit }
+        let px = max(48, Int((size * 2).rounded()))
+        let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            let circle = CGPath(ellipseIn: rect.insetBy(dx: 0.5, dy: 0.5), transform: nil)
+
+            ctx.saveGState()
+            ctx.addPath(circle)
+            ctx.clip()
+
+            let top = NSColor(red: preset.topR, green: preset.topG, blue: preset.topB, alpha: 1).cgColor
+            let bot = NSColor(red: preset.botR, green: preset.botG, blue: preset.botB, alpha: 1).cgColor
+            if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [top, bot] as CFArray, locations: [0, 1]) {
+                ctx.drawLinearGradient(grad, start: CGPoint(x: rect.minX, y: rect.maxY), end: CGPoint(x: rect.maxX, y: rect.minY), options: [])
+            }
+
+            // Subtle upper specular sheen so medallions feel tactile like Apple/Netflix avatars
+            let glossColors = [NSColor.white.withAlphaComponent(0.32).cgColor, NSColor.clear.cgColor] as CFArray
+            if let gloss = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: glossColors, locations: [0, 1]) {
+                ctx.drawRadialGradient(
+                    gloss,
+                    startCenter: CGPoint(x: rect.midX, y: rect.maxY * 0.88),
+                    startRadius: 0,
+                    endCenter: CGPoint(x: rect.midX, y: rect.maxY * 0.72),
+                    endRadius: rect.width * 0.65,
+                    options: []
+                )
+            }
+            ctx.restoreGState()
+
+            // Crisp full-color Apple character emoji centered inside the medallion
+            let fontSize = rect.width * 0.56
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: fontSize)]
+            let str = NSAttributedString(string: preset.emoji, attributes: attrs)
+            let sz = str.size()
+            str.draw(at: NSPoint(x: (rect.width - sz.width) * 0.5, y: (rect.height - sz.height) * 0.5 - rect.height * 0.03))
+
+            // Subtle rim border
+            ctx.saveGState()
+            ctx.addPath(circle)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
+            ctx.setLineWidth(max(0.8, rect.width * 0.03))
+            ctx.strokePath()
+            ctx.restoreGState()
+            _ = px
+            return true
+        }
+        img.isTemplate = false
+        cacheImages[key] = img
+        return img
+    }
+}
+
 struct ViewerProfile: Identifiable, Codable, Hashable, Sendable {
     let id: String
     var name: String
     var isGuest: Bool
+    var avatarSymbol: String?
+    var avatarPresetID: String?
+    var avatarImagePath: String?
 
-    static let primary = ViewerProfile(id: "default", name: "Primary", isGuest: false)
-    static let guest = ViewerProfile(id: "guest", name: "Guest (No Tracking)", isGuest: true)
+    static let presets: [ProfileAvatarPreset] = [
+        ProfileAvatarPreset(id: "fox",       name: "Cinema Fox",  emoji: "🦊", topR: 1.00, topG: 0.58, topB: 0.14, botR: 0.86, botG: 0.24, botB: 0.04),
+        ProfileAvatarPreset(id: "popcorn",   name: "Popcorn",     emoji: "🍿", topR: 0.99, topG: 0.36, topB: 0.36, botR: 0.74, botG: 0.10, botB: 0.22),
+        ProfileAvatarPreset(id: "astronaut", name: "Astronaut",   emoji: "🧑‍🚀", topR: 0.22, topG: 0.56, topB: 0.98, botR: 0.12, botG: 0.22, botB: 0.68),
+        ProfileAvatarPreset(id: "alien",     name: "Sci-Fi",      emoji: "👽", topR: 0.20, topG: 0.84, topB: 0.58, botR: 0.06, botG: 0.48, botB: 0.42),
+        ProfileAvatarPreset(id: "cat",       name: "Cool Cat",    emoji: "🐱", topR: 1.00, topG: 0.76, topB: 0.24, botR: 0.92, botG: 0.44, botB: 0.08),
+        ProfileAvatarPreset(id: "robot",     name: "Cinebot",     emoji: "🤖", topR: 0.42, topG: 0.48, topB: 0.98, botR: 0.24, botG: 0.18, botB: 0.66),
+        ProfileAvatarPreset(id: "ghost",     name: "Midnight",    emoji: "👻", topR: 0.72, topG: 0.36, topB: 0.96, botR: 0.36, botG: 0.12, botB: 0.62),
+        ProfileAvatarPreset(id: "panda",     name: "Panda",       emoji: "🐼", topR: 0.30, topG: 0.78, topB: 0.86, botR: 0.12, botG: 0.44, botB: 0.64),
+        ProfileAvatarPreset(id: "dragon",    name: "Dragon",      emoji: "🐉", topR: 0.18, topG: 0.76, topB: 0.42, botR: 0.08, botG: 0.40, botB: 0.22),
+        ProfileAvatarPreset(id: "bear",      name: "Cozy Bear",   emoji: "🐻", topR: 0.82, topG: 0.54, topB: 0.32, botR: 0.46, botG: 0.24, botB: 0.12),
+        ProfileAvatarPreset(id: "ninja",     name: "Shadow",      emoji: "🥷", topR: 0.32, topG: 0.36, topB: 0.44, botR: 0.12, botG: 0.14, botB: 0.18),
+        ProfileAvatarPreset(id: "octopus",   name: "Octo",        emoji: "🐙", topR: 0.98, topG: 0.38, topB: 0.68, botR: 0.68, botG: 0.14, botB: 0.44)
+    ]
+
+    static let guestPreset = ProfileAvatarPreset(
+        id: "guest", name: "Guest", emoji: "🕶️",
+        topR: 0.42, topG: 0.46, topB: 0.54, botR: 0.18, botG: 0.20, botB: 0.26
+    )
+
+    var effectivePreset: ProfileAvatarPreset {
+        if let pid = avatarPresetID, let match = Self.presets.first(where: { $0.id == pid }) {
+            return match
+        }
+        return isGuest ? Self.guestPreset : Self.presets[0]
+    }
+
+    static var avatarsDirectory: URL {
+        let dir = cache.appendingPathComponent("Avatars", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    var avatarImage: NSImage? {
+        guard let path = avatarImagePath, !path.isEmpty,
+              FileManager.default.fileExists(atPath: path) else { return nil }
+        let img = NSImage(contentsOfFile: path)
+        img?.isTemplate = false
+        return img
+    }
+
+    static let primary = ViewerProfile(id: "default", name: "Primary", isGuest: false, avatarSymbol: nil, avatarPresetID: "fox", avatarImagePath: nil)
+    static let guest = ViewerProfile(id: "guest", name: "Guest (No Tracking)", isGuest: true, avatarSymbol: nil, avatarPresetID: "guest", avatarImagePath: nil)
 
     static func loadAll() -> [ViewerProfile] {
         var list: [ViewerProfile]
@@ -1012,6 +1217,58 @@ struct ViewerProfile: Identifiable, Codable, Hashable, Sendable {
         if let data = try? JSONEncoder().encode(profiles) {
             defaults.set(data, forKey: "viewerProfiles")
         }
+    }
+}
+
+// MARK: - 24. Per-Device 10-Band Manual Graphic Equalizer
+
+enum GraphicEQStore {
+    static let frequencies: [Int] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    static let labels: [String] = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
+
+    static let presets: [(name: String, bands: [Double])] = [
+        ("Flat", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("Cinema Warm", [2.5, 2.0, 1.0, 0, -0.5, 0, 0.5, 1.0, 1.0, 0.5]),
+        ("Vocal Clarity", [-1.5, -1.0, 0, 1.0, 2.0, 3.0, 3.5, 2.0, 0.5, 0]),
+        ("Bass Punch", [4.5, 3.5, 2.0, 0.5, 0, 0, 0.5, 1.0, 1.5, 1.0]),
+        ("Late Night", [-3.0, -2.0, 0, 1.0, 1.5, 2.0, 2.0, 1.0, 0, -1.0])
+    ]
+
+    private static func key(for uid: String) -> String {
+        "geq." + (uid.isEmpty ? "default" : uid)
+    }
+
+    static func load(forDeviceUID uid: String) -> [Double] {
+        if let saved = defaults.array(forKey: key(for: uid)) as? [Double], saved.count == 10 {
+            return saved
+        }
+        return Array(repeating: 0.0, count: 10)
+    }
+
+    static func save(_ bands: [Double], forDeviceUID uid: String) {
+        let clamped = (bands.count == 10 ? bands : Array(repeating: 0.0, count: 10)).map { min(12.0, max(-12.0, $0)) }
+        if clamped.allSatisfy({ abs($0) < 0.05 }) {
+            defaults.removeObject(forKey: key(for: uid))
+        } else {
+            defaults.set(clamped, forKey: key(for: uid))
+        }
+    }
+
+    static func filterString(for bands: [Double]) -> String? {
+        guard bands.count == 10 else { return nil }
+        var parts = [String]()
+        var maxBoost = 0.0
+        for (idx, gain) in bands.enumerated() where abs(gain) >= 0.1 {
+            let g = min(12.0, max(-12.0, gain))
+            if g > maxBoost { maxBoost = g }
+            parts.append(String(format: "equalizer=f=%d:t=o:w=1.0:g=%.1f", frequencies[idx], g))
+        }
+        guard !parts.isEmpty else { return nil }
+        if maxBoost > 1.0 {
+            // Gentle automatic headroom preamp so boosted bands never clip
+            parts.insert(String(format: "volume=-%.1fdB", min(9.0, maxBoost * 0.75)), at: 0)
+        }
+        return parts.joined(separator: ",")
     }
 }
 
@@ -2304,5 +2561,664 @@ final class ChromecastEngine: ObservableObject {
         }
         isActive = false
         activeDeviceName = ""
+    }
+}
+
+// MARK: - 19. Authentic Liquid Glass Circle Menu Button (Native Button + NSMenu)
+
+struct NativeMenuEntry {
+    enum Kind {
+        case item(title: String, symbol: String? = nil, destructive: Bool = false, action: () -> Void)
+        case submenu(title: String, symbol: String? = nil, entries: [NativeMenuEntry])
+        case separator
+    }
+    let kind: Kind
+
+    static func item(_ title: String, symbol: String? = nil, destructive: Bool = false, action: @escaping () -> Void) -> NativeMenuEntry {
+        NativeMenuEntry(kind: .item(title: title, symbol: symbol, destructive: destructive, action: action))
+    }
+    static func submenu(_ title: String, symbol: String? = nil, entries: [NativeMenuEntry]) -> NativeMenuEntry {
+        NativeMenuEntry(kind: .submenu(title: title, symbol: symbol, entries: entries))
+    }
+    static var separator: NativeMenuEntry { NativeMenuEntry(kind: .separator) }
+}
+
+@MainActor
+private final class NativeMenuActionTarget: NSObject {
+    static let shared = NativeMenuActionTarget()
+    private var actions = [ObjectIdentifier: () -> Void]()
+
+    func bind(_ item: NSMenuItem, action: @escaping () -> Void) {
+        let id = ObjectIdentifier(item)
+        actions[id] = action
+        item.target = self
+        item.action = #selector(invoke(_:))
+    }
+
+    func reset() {
+        actions.removeAll()
+    }
+
+    @objc private func invoke(_ sender: NSMenuItem) {
+        let id = ObjectIdentifier(sender)
+        let fn = actions[id]
+        actions.removeAll()
+        fn?()
+    }
+}
+
+private struct MenuAnchorNSView: NSViewRepresentable {
+    let onReady: (NSView) -> Void
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: .zero)
+        DispatchQueue.main.async { onReady(v) }
+        return v
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { onReady(nsView) }
+    }
+}
+
+struct GlassIconMenuButton: View {
+    let systemImage: String
+    var tintColor: Color? = nil
+    let helpText: String
+    let entries: () -> [NativeMenuEntry]
+    var onHoverChange: ((Bool) -> Void)? = nil
+
+    @State private var anchorView: NSView?
+
+    private func buildMenu(from list: [NativeMenuEntry]) -> NSMenu {
+        let menu = NSMenu()
+        for entry in list {
+            switch entry.kind {
+            case .separator:
+                menu.addItem(.separator())
+            case .item(let title, let symbol, let destructive, let action):
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+                    item.image = img
+                }
+                if destructive {
+                    item.attributedTitle = NSAttributedString(
+                        string: title,
+                        attributes: [.foregroundColor: NSColor.systemRed]
+                    )
+                }
+                NativeMenuActionTarget.shared.bind(item, action: action)
+                menu.addItem(item)
+            case .submenu(let title, let symbol, let subEntries):
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+                    item.image = img
+                }
+                item.submenu = buildMenu(from: subEntries)
+                menu.addItem(item)
+            }
+        }
+        return menu
+    }
+
+    var body: some View {
+        Button {
+            guard let anchor = anchorView else { return }
+            NativeMenuActionTarget.shared.reset()
+            let menu = buildMenu(from: entries())
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchor)
+        } label: {
+            Image(systemName: systemImage)
+                .foregroundStyle(tintColor ?? .primary)
+                .frame(width: 24, height: 24)
+        }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+        .controlSize(.large)
+        .tint(nil)
+        .background(MenuAnchorNSView { anchorView = $0 }.allowsHitTesting(false))
+        .help(helpText)
+        .onHover { hovering in onHoverChange?(hovering) }
+    }
+}
+
+// MARK: - 20. Game Controller Couch Support (PS5 DualSense / Xbox / MFi)
+
+@MainActor
+final class GameControllerBridge {
+    private var connectObs: NSObjectProtocol?
+    private var handlers: (toggle: () -> Void, seek: (Double) -> Void, chapter: (Int) -> Void, volume: (Double) -> Void, hud: () -> Void)?
+
+    func attach(onToggle: @escaping () -> Void,
+                onSeek: @escaping (Double) -> Void,
+                onChapter: @escaping (Int) -> Void,
+                onVolume: @escaping (Double) -> Void,
+                onHUD: @escaping () -> Void) {
+        detach()
+        handlers = (onToggle, onSeek, onChapter, onVolume, onHUD)
+        for c in GCController.controllers() { bind(c) }
+        connectObs = NotificationCenter.default.addObserver(
+            forName: .GCControllerDidConnect,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let c = note.object as? GCController else { return }
+            Task { @MainActor [weak self] in self?.bind(c) }
+        }
+    }
+
+    private func bind(_ controller: GCController) {
+        guard let gp = controller.extendedGamepad else { return }
+        gp.buttonA.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor [weak self] in self?.handlers?.hud(); self?.handlers?.toggle() }
+        }
+        gp.buttonB.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor [weak self] in self?.handlers?.hud() }
+        }
+        gp.leftShoulder.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor [weak self] in self?.handlers?.hud(); self?.handlers?.chapter(-1) }
+        }
+        gp.rightShoulder.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor [weak self] in self?.handlers?.hud(); self?.handlers?.chapter(1) }
+        }
+        gp.leftTrigger.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor [weak self] in self?.handlers?.hud(); self?.handlers?.seek(-30) }
+        }
+        gp.rightTrigger.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor [weak self] in self?.handlers?.hud(); self?.handlers?.seek(30) }
+        }
+        gp.dpad.left.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor [weak self] in self?.handlers?.hud(); self?.handlers?.seek(-10) }
+        }
+        gp.dpad.right.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor [weak self] in self?.handlers?.hud(); self?.handlers?.seek(10) }
+        }
+        gp.dpad.up.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor [weak self] in self?.handlers?.hud(); self?.handlers?.volume(5) }
+        }
+        gp.dpad.down.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor [weak self] in self?.handlers?.hud(); self?.handlers?.volume(-5) }
+        }
+    }
+
+    func detach() {
+        if let connectObs {
+            NotificationCenter.default.removeObserver(connectObs)
+            self.connectObs = nil
+        }
+        for c in GCController.controllers() {
+            guard let gp = c.extendedGamepad else { continue }
+            gp.buttonA.pressedChangedHandler = nil
+            gp.buttonB.pressedChangedHandler = nil
+            gp.leftShoulder.pressedChangedHandler = nil
+            gp.rightShoulder.pressedChangedHandler = nil
+            gp.leftTrigger.pressedChangedHandler = nil
+            gp.rightTrigger.pressedChangedHandler = nil
+            gp.dpad.left.pressedChangedHandler = nil
+            gp.dpad.right.pressedChangedHandler = nil
+            gp.dpad.up.pressedChangedHandler = nil
+            gp.dpad.down.pressedChangedHandler = nil
+        }
+        handlers = nil
+    }
+}
+
+// MARK: - 21. Automatic Broken Single-Channel Stereo Repair Probe
+
+enum MonoChannelRepairProbe {
+    /// Checks 4 seconds of a 2.0 stereo track; returns `"left"` or `"right"` if one channel is dead (>28 dB quieter).
+    static func detectLiveOnlyChannel(mediaPath: String, audioFFIndex: Int?, at seconds: Double) async -> String? {
+        guard FileManager.default.fileExists(atPath: mediaPath) else { return nil }
+        return await Task.detached(priority: .utility) { () -> String? in
+            let map = audioFFIndex.map { "0:\($0)" } ?? "0:a:0"
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.qualityOfService = .utility
+            task.arguments = [
+                "-nostdin", "-v", "error", "-drc_scale", "0",
+                "-ss", String(format: "%.1f", max(0, seconds)), "-t", "5",
+                "-i", mediaPath, "-map", map, "-vn", "-sn", "-dn",
+                "-ac", "2", "-ar", "8000", "-f", "f32le", "-"
+            ]
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = FileHandle.nullDevice
+            do { try task.run() } catch { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard task.terminationStatus == 0, data.count >= 8000 * 2 * 4 * 2 else { return nil }
+
+            let frames = data.count / 8
+            var sumL = 0.0, sumR = 0.0
+            data.withUnsafeBytes { raw in
+                let f = raw.bindMemory(to: Float.self)
+                for i in 0..<frames {
+                    let l = Double(f[i * 2])
+                    let r = Double(f[i * 2 + 1])
+                    sumL += l * l
+                    sumR += r * r
+                }
+            }
+            let rmsL = sqrt(sumL / Double(frames))
+            let rmsR = sqrt(sumR / Double(frames))
+            let dbL = 20.0 * log10(max(1e-9, rmsL))
+            let dbR = 20.0 * log10(max(1e-9, rmsR))
+            if dbL > -34.0 && dbR < -62.0 && (dbL - dbR) >= 28.0 { return "left" }
+            if dbR > -34.0 && dbL < -62.0 && (dbR - dbL) >= 28.0 { return "right" }
+            return nil
+        }.value
+    }
+}
+
+// MARK: - 22. Direct Jellyfin / Emby / Plex Server Watch-Progress Push
+
+actor MediaServerScrobbler {
+    static let shared = MediaServerScrobbler()
+
+    func push(film: Film, servers: [MediaServer], event: String, progress: Double, duration: Double) async {
+        guard let sid = film.remoteServerID,
+              let itemID = film.remoteItemID,
+              !itemID.isEmpty,
+              let server = servers.first(where: { $0.id == sid }) else { return }
+
+        var base = server.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !base.contains("://") { base = "http://" + base }
+        while base.hasSuffix("/") { base.removeLast() }
+        let key = server.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, !key.isEmpty else { return }
+
+        let totalSec = duration > 0 ? duration : (film.remoteDuration ?? 0)
+        let posSec = totalSec > 0 ? (totalSec * min(100, max(0, progress)) / 100.0) : 0
+
+        switch server.kind {
+        case .jellyfin, .emby:
+            let ticks = Int64((posSec * 10_000_000.0).rounded())
+            let endpoint = (event == "stop" || event == "credits") ? "/Sessions/Playing/Stopped" : "/Sessions/Playing/Progress"
+            guard let url = URL(string: base + endpoint) else { return }
+            var req = URLRequest(url: url, timeoutInterval: 6)
+            req.httpMethod = "POST"
+            req.setValue(key, forHTTPHeaderField: "X-Emby-Token")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: [String: Any] = [
+                "ItemId": itemID,
+                "PositionTicks": ticks,
+                "IsPaused": event == "pause"
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            _ = try? await URLSession.shared.data(for: req)
+
+        case .plex:
+            let state = (event == "stop" || event == "credits") ? "stopped" : (event == "pause" ? "paused" : "playing")
+            let ms = Int((posSec * 1000.0).rounded())
+            let durMs = Int((totalSec * 1000.0).rounded())
+            if progress >= 90 || event == "credits" {
+                if let url = URL(string: "\(base)/:/scrobble?identifier=com.plexapp.plugins.library&key=\(itemID)&X-Plex-Token=\(key)") {
+                    _ = try? await URLSession.shared.data(from: url)
+                }
+            } else if let url = URL(string: "\(base)/:/timeline?ratingKey=\(itemID)&key=/library/metadata/\(itemID)&state=\(state)&time=\(ms)&duration=\(durMs)&X-Plex-Token=\(key)") {
+                _ = try? await URLSession.shared.data(from: url)
+            }
+
+        default:
+            break
+        }
+    }
+}
+
+// MARK: - 23. Hide Window Toolbar Title ("Mavlo") Cleanly
+
+struct WindowTitleHider: NSViewRepresentable {
+    final class HelperView: NSView {
+        private var clickMonitor: Any?
+        private var savedRestoreFrame: NSRect?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+            installMonitorIfNeeded()
+        }
+
+        override func layout() {
+            super.layout()
+            apply()
+        }
+
+        private func apply() {
+            guard let win = window else { return }
+            if win.titleVisibility != .hidden { win.titleVisibility = .hidden }
+            if !win.title.isEmpty { win.title = "" }
+        }
+
+        private func isInteractiveView(_ view: NSView?) -> Bool {
+            var cur = view
+            while let v = cur {
+                if v is NSControl || v is NSText || v is NSTextView { return true }
+                let cls = NSStringFromClass(type(of: v))
+                if cls.contains("Tab") || cls.contains("Button") || cls.contains("TextField") || cls.contains("Search") || cls.contains("Segmented") || cls.contains("PopUp") {
+                    return true
+                }
+                cur = v.superview
+            }
+            return false
+        }
+
+        private func toggleFillScreen(window win: NSWindow) {
+            guard !win.styleMask.contains(.fullScreen),
+                  let visible = (win.screen ?? NSScreen.main)?.visibleFrame else { return }
+            let cur = win.frame
+            let alreadyFilled = abs(cur.minX - visible.minX) <= 10
+                && abs(cur.minY - visible.minY) <= 10
+                && abs(cur.width - visible.width) <= 10
+                && abs(cur.height - visible.height) <= 10
+
+            if alreadyFilled, let prev = savedRestoreFrame {
+                savedRestoreFrame = nil
+                win.setFrame(prev, display: true, animate: true)
+            } else if alreadyFilled {
+                let defaultSize = NSSize(width: min(1200, visible.width * 0.82), height: min(780, visible.height * 0.82))
+                let origin = NSPoint(x: visible.midX - defaultSize.width / 2, y: visible.midY - defaultSize.height / 2)
+                win.setFrame(NSRect(origin: origin, size: defaultSize), display: true, animate: true)
+            } else {
+                savedRestoreFrame = cur
+                win.setFrame(visible, display: true, animate: true)
+            }
+        }
+
+        private func installMonitorIfNeeded() {
+            if window == nil {
+                if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+                return
+            }
+            guard clickMonitor == nil else { return }
+            clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let self,
+                      event.clickCount == 2,
+                      let win = self.window,
+                      event.windowNumber == win.windowNumber,
+                      win.sheets.isEmpty else { return event }
+
+                let loc = event.locationInWindow
+                let titlebarBandY = win.frame.height - 56
+                guard loc.y >= titlebarBandY && loc.y <= win.frame.height else { return event }
+                if loc.x < 78 { return event }
+
+                let hit = win.contentView?.superview?.hitTest(loc)
+                if self.isInteractiveView(hit) { return event }
+
+                self.toggleFillScreen(window: win)
+                return nil
+            }
+        }
+
+        deinit {
+            if let m = clickMonitor { NSEvent.removeMonitor(m) }
+        }
+    }
+
+    func makeNSView(context: Context) -> HelperView { HelperView(frame: .zero) }
+    func updateNSView(_ nsView: HelperView, context: Context) {
+        if let win = nsView.window {
+            if win.titleVisibility != .hidden { win.titleVisibility = .hidden }
+            if !win.title.isEmpty { win.title = "" }
+        }
+    }
+}
+
+// MARK: - 25. Touch ID / System Biometric Auth for Private Folders
+
+enum PrivateFolderAuth {
+    static func authenticate(reason: String) async -> Bool {
+        await withCheckedContinuation { cont in
+            let ctx = LAContext()
+            ctx.localizedFallbackTitle = "Use Password"
+            var err: NSError?
+            let policy: LAPolicy = ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err)
+                ? .deviceOwnerAuthentication
+                : .deviceOwnerAuthentication
+            guard ctx.canEvaluatePolicy(policy, error: &err) else {
+                cont.resume(returning: false)
+                return
+            }
+            ctx.evaluatePolicy(policy, localizedReason: reason) { ok, _ in
+                cont.resume(returning: ok)
+            }
+        }
+    }
+}
+
+// MARK: - 26. Ultra-Compact Offline Watch Stats (<5 KB even for 500+ movies)
+
+struct WatchStatsBlob: Codable {
+    var totalSeconds: Double = 0
+    var completedShortKeys: [String] = []   // 8-char key prefixes (8 bytes/title)
+    var yearlyCompleted: [String: Int] = [:]
+}
+
+@MainActor
+final class WatchStatsStore {
+    static let shared = WatchStatsStore()
+    private var blob: WatchStatsBlob
+    private var pendingSeconds: Double = 0
+    private var lastFlush = Date()
+
+    private init() {
+        if let data = defaults.data(forKey: "watchStatsV1"),
+           let decoded = try? JSONDecoder().decode(WatchStatsBlob.self, from: data) {
+            blob = decoded
+        } else {
+            blob = WatchStatsBlob()
+        }
+    }
+
+    var current: WatchStatsBlob {
+        var copy = blob
+        copy.totalSeconds += pendingSeconds
+        return copy
+    }
+
+    func recordPlaybackSeconds(_ seconds: Double) {
+        guard seconds > 0, seconds < 30 else { return }
+        pendingSeconds += seconds
+        if Date().timeIntervalSince(lastFlush) >= 60.0 {
+            flush()
+        }
+    }
+
+    func recordCompletion(filmKey: String) {
+        let short = String(filmKey.prefix(8))
+        guard !short.isEmpty, !blob.completedShortKeys.contains(short) else {
+            flush()
+            return
+        }
+        blob.completedShortKeys.append(short)
+        if blob.completedShortKeys.count > 1000 {
+            blob.completedShortKeys.removeFirst(blob.completedShortKeys.count - 1000)
+        }
+        let yearKey = String(Calendar.current.component(.year, from: Date()))
+        blob.yearlyCompleted[yearKey, default: 0] += 1
+        flush()
+    }
+
+    func flush() {
+        if pendingSeconds > 0 {
+            blob.totalSeconds += pendingSeconds
+            pendingSeconds = 0
+        }
+        lastFlush = Date()
+        if let data = try? JSONEncoder().encode(blob) {
+            defaults.set(data, forKey: "watchStatsV1")
+        }
+    }
+
+    func reset() {
+        pendingSeconds = 0
+        blob = WatchStatsBlob()
+        defaults.removeObject(forKey: "watchStatsV1")
+    }
+}
+
+// MARK: - 27. Built-In SMPTE PLUGE / Black & White Clipping Calibration Pattern
+
+struct SMPTECalibrationView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var pattern = "pluge"
+
+    var body: some View {
+        VStack(spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Display Calibration").font(.title3.bold())
+                    Text("Dial in TV or projector Brightness, Contrast, and Overscan visually")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker("Pattern", selection: $pattern) {
+                    Text("Black & White").tag("pluge")
+                    Text("Color & Ramp").tag("color")
+                    Text("Overscan").tag("overscan")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 280)
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+
+            Group {
+                if pattern == "pluge" {
+                    plugePattern
+                } else if pattern == "color" {
+                    colorAndRampPattern
+                } else {
+                    overscanPattern
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.14), lineWidth: 1))
+
+            Text(guideText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(18)
+        .frame(width: 760, height: 500)
+        .preferredColorScheme(.dark)
+        .tint(.orange)
+    }
+
+    private var guideText: String {
+        switch pattern {
+        case "pluge":
+            return "Brightness: Lower until 0% blends seamlessly with the pure black canvas while +2% stays barely visible. Contrast: Adjust so 98% and 100% remain subtly distinct without clipping into one flat block."
+        case "color":
+            return "Grayscale ramp should transition smoothly without green/magenta tinting or hard banding steps. Primary bars should look saturated without glowing neon."
+        default:
+            return "All four orange corner brackets and the 1px outer border should be completely visible. If cropped, set your TV/projector to 'Just Scan', '1:1 Pixel', or disable Overscan."
+        }
+    }
+
+    private var plugePattern: some View {
+        VStack(spacing: 0) {
+            // Top half: PLUGE near-black shadow-toe bars on true 0% black
+            ZStack {
+                Color.black
+                HStack(spacing: 18) {
+                    ForEach([("0%", 0.000), ("+1%", 0.012), ("+2%", 0.024), ("+4%", 0.045), ("+8%", 0.085), ("+16%", 0.165)], id: \.0) { label, luma in
+                        VStack(spacing: 6) {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color(white: luma))
+                                .frame(width: 78, height: 126)
+                                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.06), lineWidth: 0.5))
+                            Text(label).font(.caption2.monospacedDigit()).foregroundStyle(.white.opacity(0.45))
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+
+            // Bottom half: Highlight white clipping bars on 90% white field
+            ZStack {
+                Color(white: 0.90)
+                HStack(spacing: 18) {
+                    ForEach([("92%", 0.92), ("95%", 0.95), ("97%", 0.97), ("98.5%", 0.985), ("100%", 1.00)], id: \.0) { label, luma in
+                        VStack(spacing: 6) {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color(white: luma))
+                                .frame(width: 96, height: 112)
+                            Text(label).font(.caption2.monospacedDigit()).foregroundStyle(.black.opacity(0.55))
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+        }
+    }
+
+    private var colorAndRampPattern: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Color(red: 0.75, green: 0.75, blue: 0.75)
+                Color(red: 0.75, green: 0.75, blue: 0.00)
+                Color(red: 0.00, green: 0.75, blue: 0.75)
+                Color(red: 0.00, green: 0.75, blue: 0.00)
+                Color(red: 0.75, green: 0.00, blue: 0.75)
+                Color(red: 0.75, green: 0.00, blue: 0.00)
+                Color(red: 0.00, green: 0.00, blue: 0.75)
+            }
+            .frame(maxHeight: .infinity)
+
+            HStack(spacing: 0) {
+                ForEach(0..<16, id: \.self) { step in
+                    Color(white: Double(step) / 15.0)
+                }
+            }
+            .frame(height: 82)
+
+            LinearGradient(colors: [.black, .white], startPoint: .leading, endPoint: .trailing)
+                .frame(height: 58)
+        }
+    }
+
+    private var overscanPattern: some View {
+        ZStack {
+            Color(white: 0.08)
+            GeometryReader { geo in
+                Path { path in
+                    let cols = 12, rows = 8
+                    for i in 1..<cols {
+                        let x = geo.size.width * CGFloat(i) / CGFloat(cols)
+                        path.move(to: CGPoint(x: x, y: 0))
+                        path.addLine(to: CGPoint(x: x, y: geo.size.height))
+                    }
+                    for j in 1..<rows {
+                        let y = geo.size.height * CGFloat(j) / CGFloat(rows)
+                        path.move(to: CGPoint(x: 0, y: y))
+                        path.addLine(to: CGPoint(x: geo.size.width, y: y))
+                    }
+                }
+                .stroke(.white.opacity(0.14), lineWidth: 1)
+
+                Circle()
+                    .stroke(.white.opacity(0.55), lineWidth: 1.5)
+                    .frame(width: min(geo.size.width, geo.size.height) * 0.62,
+                           height: min(geo.size.width, geo.size.height) * 0.62)
+                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
+
+                Rectangle()
+                    .stroke(.orange, lineWidth: 2)
+                Rectangle()
+                    .inset(by: 16)
+                    .stroke(.white.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [6, 6]))
+            }
+        }
     }
 }

@@ -2,8 +2,10 @@ import Accelerate
 import AppKit
 import AudioToolbox
 import AVFoundation
+import AVKit
 import CoreAudio
 import CoreMedia
+import CoreVideo
 import Foundation
 import IOKit
 import IOSurface
@@ -566,15 +568,62 @@ final class CoreAudioRouteMonitor {
 
 /// Container view that hosts `MovieView` with edge-to-edge Auto Layout constraints so it can be
 /// cleanly reparented into native macOS Picture-in-Picture (`PIP.framework`) and restored seamlessly.
+final class PiPLayerHostView: NSView {
+    let displayLayer = AVSampleBufferDisplayLayer()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer = CALayer()
+        layer?.backgroundColor = CGColor.clear
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = CGColor.black
+        var tb: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb) == noErr, let tb {
+            CMTimebaseSetTime(tb, time: .zero)
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+        }
+        layer?.addSublayer(displayLayer)
+        alphaValue = 0.001
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.frame = bounds
+        CATransaction.commit()
+    }
+}
+
 final class SurfaceHostView: NSView {
     weak var movieView: MovieView?
+    let pipLayerHost = PiPLayerHostView(frame: .zero)
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        pipLayerHost.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(pipLayerHost)
+        NSLayoutConstraint.activate([
+            pipLayerHost.leadingAnchor.constraint(equalTo: leadingAnchor),
+            pipLayerHost.trailingAnchor.constraint(equalTo: trailingAnchor),
+            pipLayerHost.topAnchor.constraint(equalTo: topAnchor),
+            pipLayerHost.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
 
     func attach(_ view: MovieView) {
         movieView = view
         if view.superview !== self {
             view.removeFromSuperview()
             view.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(view)
+            addSubview(view, positioned: .above, relativeTo: pipLayerHost)
             NSLayoutConstraint.activate([
                 view.leadingAnchor.constraint(equalTo: leadingAnchor),
                 view.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -588,6 +637,7 @@ final class SurfaceHostView: NSView {
 
     override func layout() {
         super.layout()
+        pipLayerHost.frame = bounds
         if let movieView, movieView.superview === self {
             movieView.frame = bounds
         }
@@ -611,184 +661,205 @@ struct MovieSurface: NSViewRepresentable {
     }
 }
 
-private final class PiPPassThroughView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
-private final class PiPPassThroughLabel: NSTextField {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
 private final class PiPFloatingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
-}
-
-private struct PiPGlassCircleButton: View {
-    let symbol: String
-    let size: CGFloat
-    let iconSize: CGFloat
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: iconSize, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: size, height: size)
-                .glassEffect(.regular.interactive(), in: Circle())
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct PiPTuckPillView: View {
-    let symbol: String
-
-    var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: 15, weight: .bold))
-            .foregroundStyle(.white)
-            .frame(width: 26, height: 54)
-            .glassEffect(.regular, in: Capsule())
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
     }
 }
 
 @MainActor
-private final class PiPControlsOverlayView: NSView {
+private final class PiPOverlayState: ObservableObject {
+    @Published var paused = false
+    @Published var hovered = false
+    @Published var tuckedSide = 0 // 0 = visible, -1 = tucked left, 1 = tucked right
+    @Published var backPulse = 0
+    @Published var fwdPulse = 0
+    @Published var subtitleText = ""
+    @Published var subtitleItalic = false
+    @Published var subtitleBackdrop = false
+    @Published var subtitleFontDesign: Font.Design = .default
+}
+
+private struct PiPSwiftUIOverlay: View {
+    @ObservedObject var state: PiPOverlayState
+    let onClose: () -> Void
+    let onReturn: () -> Void
+    let onTogglePlayPause: () -> Void
+    let onSeekBack15: () -> Void
+    let onSeekFwd15: () -> Void
+    let onUntuck: () -> Void
+
+    private func glassCircle<Content: View>(size: CGFloat, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .glassEffect(.clear.interactive(), in: Circle())
+            .overlay(
+                Circle().strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.42), .white.opacity(0.10), .white.opacity(0.24)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.75
+                )
+            )
+            .shadow(color: .black.opacity(0.32), radius: 8, y: 3)
+            .contentShape(Circle())
+    }
+
+    var body: some View {
+        ZStack {
+            if state.tuckedSide != 0 {
+                HStack(spacing: 0) {
+                    if state.tuckedSide < 0 { Spacer(minLength: 0) }
+                    Button(action: onUntuck) {
+                        Image(systemName: state.tuckedSide < 0 ? "chevron.right" : "chevron.left")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 28, height: 60)
+                            .glassEffect(.clear.interactive(), in: Capsule())
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.34), lineWidth: 0.75))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(state.tuckedSide < 0 ? .trailing : .leading, 4)
+                    if state.tuckedSide > 0 { Spacer(minLength: 0) }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                if !state.subtitleText.isEmpty {
+                    VStack {
+                        Spacer()
+                        let base = state.subtitleItalic ? Text(state.subtitleText).italic() : Text(state.subtitleText)
+                        base
+                            .font(.system(size: 15.5, weight: .semibold, design: state.subtitleFontDesign))
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.95), radius: 2.2, x: 0, y: 1.2)
+                            .padding(.horizontal, state.subtitleBackdrop ? 10 : 4)
+                            .padding(.vertical, state.subtitleBackdrop ? 5 : 2)
+                            .background(state.subtitleBackdrop ? Color.black.opacity(0.62) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 12)
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                GlassEffectContainer(spacing: 16) {
+                    if state.hovered {
+                        ZStack {
+                            VStack {
+                                HStack {
+                                    Button(action: onClose) {
+                                        glassCircle(size: 36) {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 13.5, weight: .semibold))
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Close Picture in Picture")
+                                    Spacer()
+                                    Button(action: onReturn) {
+                                        glassCircle(size: 36) {
+                                            Image(systemName: "pip.exit")
+                                                .font(.system(size: 14, weight: .semibold))
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Return to Window")
+                                }
+                                .padding(14)
+                                Spacer()
+                            }
+
+                            HStack(spacing: 18) {
+                                Button {
+                                    state.backPulse += 1
+                                    onSeekBack15()
+                                } label: {
+                                    glassCircle(size: 42) {
+                                        Image(systemName: "gobackward.15")
+                                            .font(.system(size: 18, weight: .semibold))
+                                            .symbolEffect(.rotate.counterClockwise.byLayer, value: state.backPulse)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .help("Back 15 seconds")
+
+                                Button(action: onTogglePlayPause) {
+                                    glassCircle(size: 58) {
+                                        Image(systemName: state.paused ? "play.fill" : "pause.fill")
+                                            .font(.system(size: 24, weight: .semibold))
+                                            .contentTransition(.symbolEffect(.replace))
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .help(state.paused ? "Play" : "Pause")
+
+                                Button {
+                                    state.fwdPulse += 1
+                                    onSeekFwd15()
+                                } label: {
+                                    glassCircle(size: 42) {
+                                        Image(systemName: "goforward.15")
+                                            .font(.system(size: 18, weight: .semibold))
+                                            .symbolEffect(.rotate.clockwise.byLayer, value: state.fwdPulse)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .help("Forward 15 seconds")
+                            }
+                        }
+                    }
+                }
+                .animation(.smooth(duration: 0.20), value: state.hovered)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .preferredColorScheme(.dark)
+    }
+}
+
+@MainActor
+private final class PiPContainerView: NSView {
     enum ResizeZone {
         case none, topLeft, topRight, bottomLeft, bottomRight, top, bottom, left, right
     }
 
-    var onTogglePlayPause: (() -> Void)?
-    var onSeekBackward: (() -> Void)?
-    var onSeekForward: (() -> Void)?
-    var onReturn: (() -> Void)?
-    var onClose: (() -> Void)?
-    var onDragEnded: (() -> Void)?
-    var onUntuck: (() -> Void)?
+    var state: PiPOverlayState
+    weak var movieView: MovieView?
+    weak var hostingView: NSView?
     var aspectRatio: CGFloat = 16.0 / 9.0
     var minPanelWidth: CGFloat = 260
     var maxPanelWidth: CGFloat = 860
+    var onDragFinished: (() -> Void)?
+    var onUntuck: (() -> Void)?
+    var onDoubleClickReturn: (() -> Void)?
 
-    private let chrome = NSView()
-    private var closeHost: NSHostingView<PiPGlassCircleButton>!
-    private var returnHost: NSHostingView<PiPGlassCircleButton>!
-    private var playHost: NSHostingView<PiPGlassCircleButton>!
-    private var backHost: NSHostingView<PiPGlassCircleButton>!
-    private var fwdHost: NSHostingView<PiPGlassCircleButton>!
-    private var tuckHost: NSHostingView<PiPTuckPillView>!
-    private var tuckEdgeConstraint: NSLayoutConstraint?
-    private var hoverTracking: NSTrackingArea?
-    private var activeZone: ResizeZone = .none
-    private(set) var tuckedSide: Int = 0 // 0 = visible, -1 = tucked left, 1 = tucked right
+    private var tracking: NSTrackingArea?
+    private var lastZone: ResizeZone = .none
 
-    override init(frame: NSRect) {
+    init(frame: NSRect, state: PiPOverlayState) {
+        self.state = state
         super.init(frame: frame)
         wantsLayer = true
-        chrome.translatesAutoresizingMaskIntoConstraints = false
-        chrome.wantsLayer = true
-        chrome.alphaValue = 0
-        addSubview(chrome)
-        NSLayoutConstraint.activate([
-            chrome.leadingAnchor.constraint(equalTo: leadingAnchor),
-            chrome.trailingAnchor.constraint(equalTo: trailingAnchor),
-            chrome.topAnchor.constraint(equalTo: topAnchor),
-            chrome.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
-
-        closeHost = makeHost(PiPGlassCircleButton(symbol: "xmark", size: 36, iconSize: 14) { [weak self] in self?.onClose?() })
-        returnHost = makeHost(PiPGlassCircleButton(symbol: "pip.exit", size: 36, iconSize: 15) { [weak self] in self?.onReturn?() })
-        playHost = makeHost(PiPGlassCircleButton(symbol: "pause.fill", size: 56, iconSize: 23) { [weak self] in self?.onTogglePlayPause?() })
-        backHost = makeHost(PiPGlassCircleButton(symbol: "gobackward.10", size: 36, iconSize: 15) { [weak self] in self?.onSeekBackward?() })
-        fwdHost = makeHost(PiPGlassCircleButton(symbol: "goforward.10", size: 36, iconSize: 15) { [weak self] in self?.onSeekForward?() })
-
-        chrome.addSubview(closeHost)
-        chrome.addSubview(returnHost)
-        chrome.addSubview(playHost)
-        chrome.addSubview(backHost)
-        chrome.addSubview(fwdHost)
-
-        NSLayoutConstraint.activate([
-            closeHost.widthAnchor.constraint(equalToConstant: 36),
-            closeHost.heightAnchor.constraint(equalToConstant: 36),
-            closeHost.leadingAnchor.constraint(equalTo: chrome.leadingAnchor, constant: 14),
-            closeHost.topAnchor.constraint(equalTo: chrome.topAnchor, constant: 14),
-
-            returnHost.widthAnchor.constraint(equalToConstant: 36),
-            returnHost.heightAnchor.constraint(equalToConstant: 36),
-            returnHost.trailingAnchor.constraint(equalTo: chrome.trailingAnchor, constant: -14),
-            returnHost.topAnchor.constraint(equalTo: chrome.topAnchor, constant: 14),
-
-            playHost.widthAnchor.constraint(equalToConstant: 56),
-            playHost.heightAnchor.constraint(equalToConstant: 56),
-            playHost.centerXAnchor.constraint(equalTo: chrome.centerXAnchor),
-            playHost.centerYAnchor.constraint(equalTo: chrome.centerYAnchor),
-
-            backHost.widthAnchor.constraint(equalToConstant: 36),
-            backHost.heightAnchor.constraint(equalToConstant: 36),
-            backHost.trailingAnchor.constraint(equalTo: playHost.leadingAnchor, constant: -16),
-            backHost.centerYAnchor.constraint(equalTo: playHost.centerYAnchor),
-
-            fwdHost.widthAnchor.constraint(equalToConstant: 36),
-            fwdHost.heightAnchor.constraint(equalToConstant: 36),
-            fwdHost.leadingAnchor.constraint(equalTo: playHost.trailingAnchor, constant: 16),
-            fwdHost.centerYAnchor.constraint(equalTo: playHost.centerYAnchor)
-        ])
-
-        tuckHost = makeHost(PiPTuckPillView(symbol: "chevron.left"))
-        tuckHost.isHidden = true
-        addSubview(tuckHost)
-        NSLayoutConstraint.activate([
-            tuckHost.widthAnchor.constraint(equalToConstant: 26),
-            tuckHost.heightAnchor.constraint(equalToConstant: 54),
-            tuckHost.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private func makeHost<V: View>(_ root: V) -> NSHostingView<V> {
-        let hv = NSHostingView(rootView: root)
-        hv.translatesAutoresizingMaskIntoConstraints = false
-        hv.wantsLayer = true
-        hv.layer?.backgroundColor = NSColor.clear.cgColor
-        return hv
-    }
-
-    func setPaused(_ paused: Bool) {
-        playHost.rootView = PiPGlassCircleButton(
-            symbol: paused ? "play.fill" : "pause.fill",
-            size: 56,
-            iconSize: 23
-        ) { [weak self] in self?.onTogglePlayPause?() }
-    }
-
-    func setTucked(side: Int) {
-        tuckedSide = side
-        if side == 0 {
-            tuckHost.isHidden = true
-            chrome.isHidden = false
-            return
-        }
-        chrome.alphaValue = 0
-        chrome.isHidden = true
-        tuckHost.rootView = PiPTuckPillView(symbol: side < 0 ? "chevron.right" : "chevron.left")
-        tuckHost.isHidden = false
-        tuckEdgeConstraint?.isActive = false
-        if side < 0 {
-            tuckEdgeConstraint = tuckHost.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3)
-        } else {
-            tuckEdgeConstraint = tuckHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3)
-        }
-        tuckEdgeConstraint?.isActive = true
+    override func layout() {
+        super.layout()
+        movieView?.frame = bounds
+        hostingView?.frame = bounds
     }
 
     private func resizeZone(at pt: NSPoint) -> ResizeZone {
-        guard tuckedSide == 0 else { return .none }
-        let corner: CGFloat = 14
-        let edge: CGFloat = 8
+        guard state.tuckedSide == 0 else { return .none }
+        let corner: CGFloat = 18
+        let edge: CGFloat = 10
         let nearLeft = pt.x <= corner
         let nearRight = pt.x >= bounds.width - corner
         let nearBottom = pt.y <= corner
@@ -805,46 +876,67 @@ private final class PiPControlsOverlayView: NSView {
         return .none
     }
 
-    private func applyCursor(for zone: ResizeZone) {
+    private func cursor(for zone: ResizeZone) -> NSCursor {
         if #available(macOS 15.0, *) {
             switch zone {
-            case .topLeft: NSCursor.frameResize(position: .topLeft, directions: .all).set()
-            case .topRight: NSCursor.frameResize(position: .topRight, directions: .all).set()
-            case .bottomLeft: NSCursor.frameResize(position: .bottomLeft, directions: .all).set()
-            case .bottomRight: NSCursor.frameResize(position: .bottomRight, directions: .all).set()
-            case .left: NSCursor.frameResize(position: .left, directions: .all).set()
-            case .right: NSCursor.frameResize(position: .right, directions: .all).set()
-            case .top: NSCursor.frameResize(position: .top, directions: .all).set()
-            case .bottom: NSCursor.frameResize(position: .bottom, directions: .all).set()
-            case .none: NSCursor.arrow.set()
-            }
-        } else {
-            switch zone {
-            case .left, .right: NSCursor.resizeLeftRight.set()
-            case .top, .bottom: NSCursor.resizeUpDown.set()
-            default: NSCursor.arrow.set()
+            case .topLeft: return NSCursor.frameResize(position: .topLeft, directions: .all)
+            case .topRight: return NSCursor.frameResize(position: .topRight, directions: .all)
+            case .bottomLeft: return NSCursor.frameResize(position: .bottomLeft, directions: .all)
+            case .bottomRight: return NSCursor.frameResize(position: .bottomRight, directions: .all)
+            case .left: return NSCursor.frameResize(position: .left, directions: .all)
+            case .right: return NSCursor.frameResize(position: .right, directions: .all)
+            case .top: return NSCursor.frameResize(position: .top, directions: .all)
+            case .bottom: return NSCursor.frameResize(position: .bottom, directions: .all)
+            case .none: return NSCursor.arrow
             }
         }
+        switch zone {
+        case .left, .right: return NSCursor.resizeLeftRight
+        case .top, .bottom: return NSCursor.resizeUpDown
+        default: return NSCursor.arrow
+        }
+    }
+
+    private func isOverInteractiveButton(_ pt: NSPoint) -> Bool {
+        if state.tuckedSide != 0 { return true }
+        guard state.hovered else { return false }
+        let w = bounds.width, h = bounds.height
+        let closeRect = CGRect(x: 10, y: h - 54, width: 44, height: 44)
+        let returnRect = CGRect(x: w - 54, y: h - 54, width: 44, height: 44)
+        let centerBar = CGRect(x: w / 2 - 110, y: h / 2 - 36, width: 220, height: 72)
+        return closeRect.contains(pt) || returnRect.contains(pt) || centerBar.contains(pt)
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         guard bounds.contains(local) else { return nil }
-        if tuckedSide != 0 { return self }
+        if state.tuckedSide != 0 { return self }
         if resizeZone(at: local) != .none { return self }
-        if chrome.alphaValue > 0.1 {
-            for btnView: NSView in [closeHost, returnHost, playHost, backHost, fwdHost] {
-                if btnView.frame.contains(local) {
-                    return super.hitTest(point)
-                }
-            }
+        if isOverInteractiveButton(local), let host = hostingView {
+            return host.hitTest(host.convert(local, from: self)) ?? self
         }
         return self
     }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard state.tuckedSide == 0 else { return }
+        let w = bounds.width, h = bounds.height
+        let c: CGFloat = 18, e: CGFloat = 10
+        guard w > c * 2, h > c * 2 else { return }
+        addCursorRect(NSRect(x: 0, y: h - c, width: c, height: c), cursor: cursor(for: .topLeft))
+        addCursorRect(NSRect(x: w - c, y: h - c, width: c, height: c), cursor: cursor(for: .topRight))
+        addCursorRect(NSRect(x: 0, y: 0, width: c, height: c), cursor: cursor(for: .bottomLeft))
+        addCursorRect(NSRect(x: w - c, y: 0, width: c, height: c), cursor: cursor(for: .bottomRight))
+        addCursorRect(NSRect(x: 0, y: c, width: e, height: h - c * 2), cursor: cursor(for: .left))
+        addCursorRect(NSRect(x: w - e, y: c, width: e, height: h - c * 2), cursor: cursor(for: .right))
+        addCursorRect(NSRect(x: c, y: h - e, width: w - c * 2, height: e), cursor: cursor(for: .top))
+        addCursorRect(NSRect(x: c, y: 0, width: w - c * 2, height: e), cursor: cursor(for: .bottom))
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        if let tracking { removeTrackingArea(tracking) }
         let area = NSTrackingArea(
             rect: .zero,
             options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect],
@@ -852,47 +944,46 @@ private final class PiPControlsOverlayView: NSView {
             userInfo: nil
         )
         addTrackingArea(area)
-        hoverTracking = area
+        tracking = area
     }
 
     override func cursorUpdate(with event: NSEvent) {
         let loc = convert(event.locationInWindow, from: nil)
-        activeZone = resizeZone(at: loc)
-        applyCursor(for: activeZone)
+        let z = resizeZone(at: loc)
+        lastZone = z
+        cursor(for: z).set()
     }
 
     override func mouseMoved(with event: NSEvent) {
         let loc = convert(event.locationInWindow, from: nil)
-        activeZone = resizeZone(at: loc)
-        applyCursor(for: activeZone)
+        let z = resizeZone(at: loc)
+        if z != lastZone || z != .none {
+            lastZone = z
+            cursor(for: z).set()
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
+        state.hovered = true
         let loc = convert(event.locationInWindow, from: nil)
-        activeZone = resizeZone(at: loc)
-        applyCursor(for: activeZone)
-        guard tuckedSide == 0 else { return }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.16
-            chrome.animator().alphaValue = 1
-        }
+        let z = resizeZone(at: loc)
+        lastZone = z
+        cursor(for: z).set()
     }
 
     override func mouseExited(with event: NSEvent) {
-        activeZone = .none
+        state.hovered = false
+        lastZone = .none
         NSCursor.arrow.set()
-        guard tuckedSide == 0 else { return }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.20
-            chrome.animator().alphaValue = 0
-        }
     }
 
     private func performAspectResize(zone: ResizeZone, in win: NSWindow) {
         let startMouse = NSEvent.mouseLocation
         let startFrame = win.frame
         let ratio = max(0.5, min(3.5, aspectRatio))
-        applyCursor(for: zone)
+        let activeCursor = cursor(for: zone)
+        activeCursor.set()
+        movieView?.setLiveResizing(true)
 
         win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: .greatestFiniteMagnitude, mode: .eventTracking) { event, stop in
             guard let event else { stop.pointee = true; return }
@@ -927,94 +1018,462 @@ private final class PiPControlsOverlayView: NSView {
             }
 
             win.setFrame(NSRect(x: originX, y: originY, width: newW, height: newH), display: true)
-            self.applyCursor(for: zone)
+            activeCursor.set()
         }
 
+        movieView?.setLiveResizing(false)
+        win.invalidateCursorRects(for: self)
         defaults.set(Double(win.frame.width), forKey: "pipSavedWidth")
-        onDragEnded?()
+        onDragFinished?()
+    }
+
+    private func performWindowDrag(in win: NSWindow) {
+        let startMouse = NSEvent.mouseLocation
+        let startOrigin = win.frame.origin
+        var moved = false
+
+        win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: .greatestFiniteMagnitude, mode: .eventTracking) { event, stop in
+            guard let event else { stop.pointee = true; return }
+            if event.type == .leftMouseUp { stop.pointee = true; return }
+            let cur = NSEvent.mouseLocation
+            let dx = cur.x - startMouse.x
+            let dy = cur.y - startMouse.y
+            if abs(dx) > 2 || abs(dy) > 2 { moved = true }
+            win.setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+        }
+
+        if moved {
+            onDragFinished?()
+        } else if state.tuckedSide != 0 {
+            onUntuck?()
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
-        if tuckedSide != 0 {
-            onUntuck?()
+        guard let win = window else { return }
+        if state.tuckedSide != 0 {
+            performWindowDrag(in: win)
             return
         }
         let loc = convert(event.locationInWindow, from: nil)
         let zone = resizeZone(at: loc)
-        if zone != .none, let win = window {
+        if zone != .none {
             performAspectResize(zone: zone, in: win)
             return
         }
         if event.clickCount == 2 {
-            onReturn?()
+            onDoubleClickReturn?()
             return
         }
-        window?.performDrag(with: event)
-        onDragEnded?()
+        performWindowDrag(in: win)
     }
 }
 
-/// Native, zero-glitch floating Picture-in-Picture panel with SwiftUI Liquid Glass controls,
-/// corner/edge resize cursors, vertical side-sticking, and Apple-style edge tucking.
+/// Apple's REAL public macOS Picture-in-Picture (`AVPictureInPictureController` + `AVSampleBufferDisplayLayer`)
+/// delivering authentic macOS 26/27 Liquid Glass buttons, native edge tucking, native resize cursors,
+/// zero stretch frames (`MovieView` never leaves the window), and automatic fallback panel if unavailable.
+private final class PiPBufferFeeder: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.mavlo.pip.feed", qos: .userInteractive)
+    private weak var layer: AVSampleBufferDisplayLayer?
+
+    func attach(_ layer: AVSampleBufferDisplayLayer?) {
+        queue.sync { self.layer = layer }
+    }
+
+    func enqueue(_ pb: CVPixelBuffer) {
+        queue.async { [weak self] in
+            guard let layer = self?.layer else { return }
+            let renderer = layer.sampleBufferRenderer
+            if renderer.status == .failed { renderer.flush() }
+            var fmtDesc: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pb,
+                formatDescriptionOut: &fmtDesc
+            ) == noErr, let fmtDesc else { return }
+            let nowCM: CMTime = {
+                if let tb = layer.controlTimebase {
+                    let t = CMTimebaseGetTime(tb)
+                    if t.isValid && t.isNumeric { return t }
+                }
+                return .zero
+            }()
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 30),
+                presentationTimeStamp: nowCM,
+                decodeTimeStamp: .invalid
+            )
+            var sampleBuf: CMSampleBuffer?
+            guard CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pb,
+                formatDescription: fmtDesc,
+                sampleTiming: &timing,
+                sampleBufferOut: &sampleBuf
+            ) == noErr, let sampleBuf else { return }
+            if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuf, createIfNecessary: true) as? [NSMutableDictionary],
+               let first = attachments.first {
+                first[kCMSampleAttachmentKey_DisplayImmediately] = kCFBooleanTrue
+            }
+            renderer.enqueue(sampleBuf)
+        }
+    }
+}
+
 @MainActor
 final class PiPController: NSObject {
+    private var avPiP: AVPictureInPictureController?
+    private weak var pipDisplayLayer: AVSampleBufferDisplayLayer?
+    private let pipFeeder = PiPBufferFeeder()
+    private var usingSystemAVPiP = false
+    private var startPollTask: Task<Void, Never>?
+    private var didRestoreUI = false
+    private var programmaticStop = false
+
+    // Fallback custom panel (used only if AVKit reports PiP unavailable)
     private var panel: PiPFloatingPanel?
-    private var controlsOverlay: PiPControlsOverlayView?
-    private var subtitleBox: PiPPassThroughView?
-    private var subtitleLabel: PiPPassThroughLabel?
+    private var containerView: PiPContainerView?
+    private var overlayState = PiPOverlayState()
+
     private weak var hostView: SurfaceHostView?
     private weak var movieView: MovieView?
     private var onTogglePlayPause: (() -> Void)?
+    private var onSetPaused: ((Bool) -> Void)?
     private var onSeekDelta: ((Double) -> Void)?
     private var onPause: (() -> Void)?
     private var onStateChange: ((Bool) -> Void)?
+    private var timeProvider: (() -> (time: Double, duration: Double, speed: Double))?
+    private var isPausedState = false
+    private var currentAspect = 16.0 / 9.0
+    private var isTransitioning = false
 
     private(set) var active = false
     var mainWindow: NSWindow? { hostView?.window }
+
+    private func syncTimebase(time: Double, paused: Bool, speed: Double) {
+        guard let tb = pipDisplayLayer?.controlTimebase else { return }
+        let target = CMTime(seconds: max(0, time), preferredTimescale: 600)
+        let current = CMTimebaseGetTime(tb)
+        if !current.isValid || abs(current.seconds - target.seconds) > 0.35 {
+            CMTimebaseSetTime(tb, time: target)
+        }
+        let targetRate: Float64 = paused ? 0.0 : Float64(max(0.25, speed))
+        if abs(CMTimebaseGetRate(tb) - targetRate) > 0.01 {
+            CMTimebaseSetRate(tb, rate: targetRate)
+        }
+    }
+
+    private func enqueuePixelBuffer(_ pb: CVPixelBuffer) {
+        guard let layer = pipDisplayLayer else { return }
+        let renderer = layer.sampleBufferRenderer
+        if renderer.status == .failed {
+            renderer.flush()
+        }
+        var fmtDesc: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pb,
+            formatDescriptionOut: &fmtDesc
+        ) == noErr, let fmtDesc else { return }
+
+        let nowCM: CMTime = {
+            if let tb = layer.controlTimebase {
+                let t = CMTimebaseGetTime(tb)
+                if t.isValid && t.isNumeric { return t }
+            }
+            return CMTime(seconds: timeProvider?().time ?? 0, preferredTimescale: 600)
+        }()
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: nowCM,
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuf: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pb,
+            formatDescription: fmtDesc,
+            sampleTiming: &timing,
+            sampleBufferOut: &sampleBuf
+        ) == noErr, let sampleBuf else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuf, createIfNecessary: true) as? [NSMutableDictionary],
+           let first = attachments.first {
+            first[kCMSampleAttachmentKey_DisplayImmediately] = kCFBooleanTrue
+        }
+        renderer.enqueue(sampleBuf)
+    }
+
+    func updateSubtitle(_ text: String, italic: Bool, backdrop: Bool, fontDesign: Font.Design = .default) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        overlayState.subtitleText = trimmed
+        overlayState.subtitleItalic = italic
+        overlayState.subtitleBackdrop = backdrop
+        overlayState.subtitleFontDesign = fontDesign
+        let designTag: String = fontDesign == .serif ? "serif" : (fontDesign == .rounded ? "rounded" : "sans")
+        movieView?.setPiPSubtitleText(trimmed, italic: italic, backdrop: backdrop, fontDesign: designTag)
+    }
+
+    func enter(movieView: MovieView,
+               aspect: Double,
+               paused: Bool,
+               time: Double = 0,
+               duration: Double = 60,
+               speed: Double = 1.0,
+               timeProvider: (() -> (time: Double, duration: Double, speed: Double))? = nil,
+               onTogglePlayPause: @escaping () -> Void,
+               onSetPaused: ((Bool) -> Void)? = nil,
+               onSeekDelta: ((Double) -> Void)? = nil,
+               onPause: (() -> Void)? = nil,
+               onStateChange: @escaping (Bool) -> Void) {
+        guard !active, !isTransitioning else { return }
+        self.movieView = movieView
+        self.hostView = movieView.superview as? SurfaceHostView
+        self.onTogglePlayPause = onTogglePlayPause
+        self.onSetPaused = onSetPaused
+        self.onSeekDelta = onSeekDelta
+        self.onPause = onPause
+        self.onStateChange = onStateChange
+        self.timeProvider = timeProvider
+        self.isPausedState = paused
+        self.currentAspect = max(0.5, min(3.5, aspect))
+        self.didRestoreUI = false
+        self.programmaticStop = false
+
+        // 1. Primary path: Apple's REAL native macOS AVPictureInPictureController (real Liquid Glass PiP!)
+        if AVPictureInPictureController.isPictureInPictureSupported(),
+           let host = self.hostView {
+            let layer = host.pipLayerHost.displayLayer
+            self.pipDisplayLayer = layer
+            syncTimebase(time: time, paused: paused, speed: speed)
+
+            let controller: AVPictureInPictureController
+            if let existing = avPiP, existing.contentSource?.sampleBufferDisplayLayer === layer {
+                controller = existing
+            } else {
+                let source = AVPictureInPictureController.ContentSource(
+                    sampleBufferDisplayLayer: layer,
+                    playbackDelegate: self
+                )
+                controller = AVPictureInPictureController(contentSource: source)
+                controller.delegate = self
+                controller.requiresLinearPlayback = false
+                self.avPiP = controller
+            }
+
+            isTransitioning = true
+            usingSystemAVPiP = true
+            pipFeeder.attach(layer)
+            let feeder = pipFeeder
+            movieView.setPiPFrameHandler { pb in
+                feeder.enqueue(pb)
+            }
+            movieView.renderNextFrame {}
+
+            startPollTask?.cancel()
+            startPollTask = Task { @MainActor [weak self] in
+                for _ in 0..<20 {
+                    guard let self, !Task.isCancelled else { return }
+                    if controller.isPictureInPicturePossible {
+                        controller.invalidatePlaybackState()
+                        controller.startPictureInPicture()
+                        return
+                    }
+                    self.movieView?.renderNextFrame {}
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                guard let self, !Task.isCancelled, !self.active else { return }
+                // Clean fallback if macOS AVKit refused sample-buffer PiP on this system
+                self.usingSystemAVPiP = false
+                self.isTransitioning = false
+                self.movieView?.setPiPFrameHandler(nil)
+                self.enterFallbackPanel(movieView: movieView, aspect: aspect, paused: paused)
+            }
+            return
+        }
+
+        enterFallbackPanel(movieView: movieView, aspect: aspect, paused: paused)
+    }
+
+    func update(paused: Bool, aspect: Double, time: Double? = nil, speed: Double = 1.0) {
+        let changedPause = (isPausedState != paused)
+        isPausedState = paused
+        if usingSystemAVPiP {
+            if let time { syncTimebase(time: time, paused: paused, speed: speed) }
+            if changedPause { avPiP?.invalidatePlaybackState() }
+            return
+        }
+        guard active else { return }
+        overlayState.paused = paused
+        let safeAspect = max(0.5, min(3.5, aspect))
+        guard abs(safeAspect - currentAspect) > 0.025, let p = panel else { return }
+        currentAspect = safeAspect
+        containerView?.aspectRatio = CGFloat(safeAspect)
+        p.aspectRatio = NSSize(width: safeAspect * 100.0, height: 100.0)
+        p.minSize = NSSize(width: 260, height: max(110, round(260 / CGFloat(safeAspect))))
+        p.maxSize = NSSize(width: 860, height: max(260, round(860 / CGFloat(safeAspect))))
+        let cur = p.frame
+        let newH = max(120, round(cur.width / CGFloat(safeAspect)))
+        let visible = (p.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let margin: CGFloat = 20
+        let newY = min(visible.maxY - newH - margin, max(visible.minY + margin, cur.midY - newH / 2))
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.20
+            p.animator().setFrame(NSRect(x: cur.origin.x, y: newY, width: cur.width, height: newH), display: true)
+        }
+    }
+
+    func exit(activateWindow: Bool = false, immediate: Bool = false) {
+        startPollTask?.cancel()
+        startPollTask = nil
+
+        if usingSystemAVPiP {
+            programmaticStop = true
+            if let avPiP, avPiP.isPictureInPictureActive {
+                avPiP.stopPictureInPicture()
+                if immediate {
+                    finishSystemAVPiPStop()
+                }
+            } else {
+                finishSystemAVPiPStop()
+            }
+            if activateWindow, let targetWin = hostView?.window {
+                NSApp.activate(ignoringOtherApps: true)
+                targetWin.makeKeyAndOrderFront(nil)
+            }
+            return
+        }
+
+        guard active, !isTransitioning else { return }
+        let targetWin = hostView?.window
+        let mv = movieView
+        let hv = hostView
+        let oldPanel = panel
+
+        if immediate || oldPanel == nil {
+            active = false
+            isTransitioning = false
+            NSCursor.arrow.set()
+            mv?.setLiveResizing(false)
+            mv?.alphaValue = 1.0
+            if let hv, let mv { hv.attach(mv) }
+            containerView = nil
+            panel = nil
+            oldPanel?.delegate = nil
+            oldPanel?.orderOut(nil)
+            oldPanel?.contentView = nil
+            oldPanel?.close()
+            onStateChange?(false)
+            if activateWindow, let targetWin {
+                NSApp.activate(ignoringOtherApps: true)
+                targetWin.makeKeyAndOrderFront(nil)
+            }
+            return
+        }
+
+        isTransitioning = true
+        active = false
+        NSCursor.arrow.set()
+        mv?.setLiveResizing(false)
+        if activateWindow, let targetWin {
+            NSApp.activate(ignoringOtherApps: true)
+            targetWin.makeKeyAndOrderFront(nil)
+        }
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.13
+            oldPanel?.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.containerView = nil
+                self.panel = nil
+                oldPanel?.delegate = nil
+                oldPanel?.orderOut(nil)
+                oldPanel?.contentView = nil
+                oldPanel?.close()
+
+                mv?.alphaValue = 0
+                if let hv, let mv { hv.attach(mv) }
+                self.onStateChange?(false)
+                self.isTransitioning = false
+                guard let mv else { return }
+                var restored = false
+                let fadeInMain = { [weak mv] in
+                    guard !restored, let mv else { return }
+                    restored = true
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0.16
+                        mv.animator().alphaValue = 1.0
+                    }
+                }
+                mv.renderNextFrame { fadeInMain() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { fadeInMain() }
+            }
+        })
+    }
+
+    private func finishSystemAVPiPStop() {
+        let wasActive = active
+        let shouldPauseOnClose = !didRestoreUI && !programmaticStop
+        usingSystemAVPiP = false
+        isTransitioning = false
+        active = false
+        didRestoreUI = false
+        programmaticStop = false
+        movieView?.setPiPFrameHandler(nil)
+        pipFeeder.attach(nil)
+        pipDisplayLayer?.sampleBufferRenderer.flush()
+        if wasActive {
+            if shouldPauseOnClose { onPause?() }
+            onStateChange?(false)
+        }
+    }
+
+    // MARK: - Fallback Floating Panel (only if AVPictureInPictureController is unavailable)
 
     private func snapPanelToEdgeOrTuck(_ panel: NSPanel) {
         let visible = (panel.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let cur = panel.frame
         let margin: CGFloat = 20
-        let peek: CGFloat = 32
+        let peek: CGFloat = 36
         let minY = visible.minY + margin
         let maxY = max(minY, visible.maxY - cur.height - margin)
 
-        // Snap Y to top/bottom corner if close, otherwise stick cleanly at the user's middle height
         let targetY: CGFloat
         if abs(cur.origin.y - minY) <= 72 { targetY = minY }
         else if abs(cur.origin.y - maxY) <= 72 { targetY = maxY }
         else { targetY = min(maxY, max(minY, cur.origin.y)) }
 
-        let tuckedLeft = cur.minX < visible.minX - cur.width * 0.28
-        let tuckedRight = cur.maxX > visible.maxX + cur.width * 0.28
+        let tuckedLeft = cur.minX < visible.minX - cur.width * 0.24
+        let tuckedRight = cur.maxX > visible.maxX + cur.width * 0.24
 
         let targetX: CGFloat
         if tuckedLeft {
             targetX = visible.minX - cur.width + peek
-            controlsOverlay?.setTucked(side: -1)
-            subtitleBox?.alphaValue = 0
+            overlayState.tuckedSide = -1
+            overlayState.hovered = false
+            movieView?.alphaValue = 0.22
         } else if tuckedRight {
             targetX = visible.maxX - peek
-            controlsOverlay?.setTucked(side: 1)
-            subtitleBox?.alphaValue = 0
+            overlayState.tuckedSide = 1
+            overlayState.hovered = false
+            movieView?.alphaValue = 0.22
         } else {
-            controlsOverlay?.setTucked(side: 0)
-            subtitleBox?.alphaValue = 1
+            overlayState.tuckedSide = 0
+            movieView?.alphaValue = 1.0
             let distLeft = abs(cur.minX - (visible.minX + margin))
             let distRight = abs(cur.maxX - (visible.maxX - margin))
             let onRight = distRight <= distLeft
             targetX = onRight ? (visible.maxX - cur.width - margin) : (visible.minX + margin)
             defaults.set(onRight ? 1 : 0, forKey: "pipSideRight")
-            let ySpan = max(1, maxY - minY)
-            defaults.set(Double((targetY - minY) / ySpan), forKey: "pipYFraction")
+            defaults.set(Double((targetY - minY) / max(1, maxY - minY)), forKey: "pipYFraction")
         }
 
-        let target = NSRect(origin: NSPoint(x: targetX, y: targetY), size: cur.size)
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.22
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().setFrame(target, display: true)
+            panel.animator().setFrame(NSRect(origin: NSPoint(x: targetX, y: targetY), size: cur.size), display: true)
         }
     }
 
@@ -1022,109 +1481,28 @@ final class PiPController: NSObject {
         let visible = (panel.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let cur = panel.frame
         let margin: CGFloat = 20
-        let side = controlsOverlay?.tuckedSide ?? 1
+        let side = overlayState.tuckedSide != 0 ? overlayState.tuckedSide : 1
         let targetX = side < 0 ? (visible.minX + margin) : (visible.maxX - cur.width - margin)
-        controlsOverlay?.setTucked(side: 0)
-        subtitleBox?.alphaValue = 1
+        overlayState.tuckedSide = 0
+        movieView?.alphaValue = 1.0
         defaults.set(side < 0 ? 0 : 1, forKey: "pipSideRight")
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.22
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().setFrame(NSRect(origin: NSPoint(x: targetX, y: cur.origin.y), size: cur.size), display: true)
         }
     }
 
-    private func attachSubtitleOverlay(to parent: NSView) {
-        let box = PiPPassThroughView()
-        box.translatesAutoresizingMaskIntoConstraints = false
-        box.wantsLayer = true
-        box.layer?.cornerRadius = 6
-        box.layer?.masksToBounds = true
-        box.layer?.backgroundColor = NSColor.clear.cgColor
-        box.isHidden = true
-
-        let label = PiPPassThroughLabel(wrappingLabelWithString: "")
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.alignment = .center
-        label.textColor = .white
-        label.backgroundColor = .clear
-        label.drawsBackground = false
-        label.isBezeled = false
-        label.isEditable = false
-        label.isSelectable = false
-        label.maximumNumberOfLines = 3
-        label.lineBreakMode = .byWordWrapping
-        label.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
-
-        box.addSubview(label)
-        parent.addSubview(box)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 8),
-            label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
-            label.topAnchor.constraint(equalTo: box.topAnchor, constant: 4),
-            label.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -4),
-            box.centerXAnchor.constraint(equalTo: parent.centerXAnchor),
-            box.leadingAnchor.constraint(greaterThanOrEqualTo: parent.leadingAnchor, constant: 14),
-            box.trailingAnchor.constraint(lessThanOrEqualTo: parent.trailingAnchor, constant: -14),
-            box.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -12)
-        ])
-        self.subtitleBox = box
-        self.subtitleLabel = label
-    }
-
-    func updateSubtitle(_ text: String, italic: Bool, backdrop: Bool) {
-        guard let box = subtitleBox, let label = subtitleLabel else { return }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            box.isHidden = true
-            label.stringValue = ""
-            return
-        }
-        let baseFont = NSFont.systemFont(ofSize: 16, weight: .semibold)
-        let font = italic
-            ? NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
-            : baseFont
-        let para = NSMutableParagraphStyle()
-        para.alignment = .center
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.95)
-        shadow.shadowOffset = NSSize(width: 0, height: -1.2)
-        shadow.shadowBlurRadius = 3.2
-        label.attributedStringValue = NSAttributedString(
-            string: trimmed,
-            attributes: [
-                .font: font,
-                .foregroundColor: NSColor.white,
-                .paragraphStyle: para,
-                .shadow: shadow
-            ]
-        )
-        box.layer?.backgroundColor = backdrop
-            ? NSColor.black.withAlphaComponent(0.62).cgColor
-            : NSColor.clear.cgColor
-        box.isHidden = false
-    }
-
-    func enter(movieView: MovieView,
-               aspect: Double,
-               paused: Bool,
-               onTogglePlayPause: @escaping () -> Void,
-               onSeekDelta: ((Double) -> Void)? = nil,
-               onPause: (() -> Void)? = nil,
-               onStateChange: @escaping (Bool) -> Void) {
-        guard !active else { return }
-        self.movieView = movieView
-        self.hostView = movieView.superview as? SurfaceHostView
-        self.onTogglePlayPause = onTogglePlayPause
-        self.onSeekDelta = onSeekDelta
-        self.onPause = onPause
-        self.onStateChange = onStateChange
+    private func enterFallbackPanel(movieView: MovieView, aspect: Double, paused: Bool) {
+        overlayState.paused = paused
+        overlayState.hovered = false
+        overlayState.tuckedSide = 0
 
         let safeAspect = max(0.5, min(3.5, aspect))
+        currentAspect = safeAspect
         let ratio = NSSize(width: safeAspect * 100.0, height: 100.0)
         let savedW = defaults.double(forKey: "pipSavedWidth")
         let width: CGFloat = savedW >= 260 && savedW <= 860 ? CGFloat(savedW) : 460
-        let height = max(160, round(width / CGFloat(safeAspect)))
+        let height = max(140, round(width / CGFloat(safeAspect)))
         let size = NSSize(width: width, height: height)
         let screenFrame = (hostView?.window?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let margin: CGFloat = 20
@@ -1139,7 +1517,7 @@ final class PiPController: NSObject {
 
         let p = PiPFloatingPanel(
             contentRect: NSRect(origin: origin, size: size),
-            styleMask: [.borderless, .resizable, .nonactivatingPanel],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -1149,120 +1527,154 @@ final class PiPController: NSObject {
         p.level = .floating
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.aspectRatio = ratio
-        p.minSize = NSSize(width: 260, height: max(120, round(260 / CGFloat(safeAspect))))
-        p.maxSize = NSSize(width: 860, height: max(300, round(860 / CGFloat(safeAspect))))
+        p.minSize = NSSize(width: 260, height: max(110, round(260 / CGFloat(safeAspect))))
+        p.maxSize = NSSize(width: 860, height: max(260, round(860 / CGFloat(safeAspect))))
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
         p.isMovableByWindowBackground = false
         p.delegate = self
 
-        let container = NSView(frame: NSRect(origin: .zero, size: size))
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 15
+        let container = PiPContainerView(frame: NSRect(origin: .zero, size: size), state: overlayState)
+        container.movieView = movieView
+        container.aspectRatio = CGFloat(safeAspect)
+        container.layer?.cornerRadius = 16
         container.layer?.masksToBounds = true
         container.layer?.backgroundColor = NSColor.black.cgColor
         container.layer?.borderWidth = 1.0
         container.layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
 
         movieView.removeFromSuperview()
-        movieView.translatesAutoresizingMaskIntoConstraints = false
+        movieView.translatesAutoresizingMaskIntoConstraints = true
+        movieView.autoresizingMask = [.width, .height]
+        movieView.frame = container.bounds
+        movieView.alphaValue = 1.0
         container.addSubview(movieView)
-        NSLayoutConstraint.activate([
-            movieView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            movieView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            movieView.topAnchor.constraint(equalTo: container.topAnchor),
-            movieView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
 
-        attachSubtitleOverlay(to: container)
+        let swiftUIOverlay = PiPSwiftUIOverlay(
+            state: overlayState,
+            onClose: { [weak self] in self?.onPause?(); self?.exit(activateWindow: false) },
+            onReturn: { [weak self] in self?.exit(activateWindow: true) },
+            onTogglePlayPause: { [weak self] in self?.onTogglePlayPause?() },
+            onSeekBack15: { [weak self] in self?.onSeekDelta?(-15) },
+            onSeekFwd15: { [weak self] in self?.onSeekDelta?(15) },
+            onUntuck: { [weak self, weak p] in guard let self, let p else { return }; self.untuckPanel(p) }
+        )
+        let host = NSHostingView(rootView: swiftUIOverlay)
+        host.sizingOptions = []
+        host.translatesAutoresizingMaskIntoConstraints = true
+        host.autoresizingMask = [.width, .height]
+        host.frame = container.bounds
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.clear.cgColor
+        container.hostingView = host
+        container.addSubview(host)
 
-        let overlay = PiPControlsOverlayView(frame: NSRect(origin: .zero, size: size))
-        overlay.translatesAutoresizingMaskIntoConstraints = false
-        overlay.aspectRatio = CGFloat(safeAspect)
-        overlay.setPaused(paused)
-        overlay.onTogglePlayPause = { [weak self] in self?.onTogglePlayPause?() }
-        overlay.onSeekBackward = { [weak self] in self?.onSeekDelta?(-10) }
-        overlay.onSeekForward = { [weak self] in self?.onSeekDelta?(10) }
-        overlay.onReturn = { [weak self] in self?.exit(activateWindow: true) }
-        overlay.onClose = { [weak self] in
-            self?.onPause?()
-            self?.exit(activateWindow: false)
-        }
-        overlay.onDragEnded = { [weak self, weak p] in
-            guard let self, let p else { return }
-            self.snapPanelToEdgeOrTuck(p)
-        }
-        overlay.onUntuck = { [weak self, weak p] in
-            guard let self, let p else { return }
-            self.untuckPanel(p)
-        }
-        container.addSubview(overlay)
-        NSLayoutConstraint.activate([
-            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            overlay.topAnchor.constraint(equalTo: container.topAnchor),
-            overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
+        container.onDragFinished = { [weak self, weak p] in guard let self, let p else { return }; self.snapPanelToEdgeOrTuck(p) }
+        container.onUntuck = { [weak self, weak p] in guard let self, let p else { return }; self.untuckPanel(p) }
+        container.onDoubleClickReturn = { [weak self] in self?.exit(activateWindow: true) }
 
         p.contentView = container
+        p.setFrame(NSRect(origin: origin, size: size), display: false)
         p.alphaValue = 0
         p.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.18
-            p.animator().alphaValue = 1
-        }
+        p.invalidateCursorRects(for: container)
 
         self.panel = p
-        self.controlsOverlay = overlay
+        self.containerView = container
         self.active = true
-        onStateChange(true)
+        onStateChange?(true)
+
+        var revealed = false
+        let revealPanel = { [weak p] in
+            guard !revealed, let p else { return }
+            revealed = true
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                p.animator().alphaValue = 1
+            }
+        }
+        movieView.renderNextFrame { revealPanel() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { revealPanel() }
+    }
+}
+
+extension PiPController: AVPictureInPictureControllerDelegate {
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isTransitioning = false
+            self.active = true
+            self.onStateChange?(true)
+        }
     }
 
-    func update(paused: Bool, aspect: Double) {
-        guard active else { return }
-        controlsOverlay?.setPaused(paused)
-        let safeAspect = max(0.5, min(3.5, aspect))
-        controlsOverlay?.aspectRatio = CGFloat(safeAspect)
-        panel?.aspectRatio = NSSize(width: safeAspect * 100.0, height: 100.0)
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        Task { @MainActor [weak self] in
+            guard let self, let mv = self.movieView else { return }
+            self.usingSystemAVPiP = false
+            self.isTransitioning = false
+            mv.setPiPFrameHandler(nil)
+            self.enterFallbackPanel(movieView: mv, aspect: self.currentAspect, paused: self.isPausedState)
+        }
     }
 
-    func exit(activateWindow: Bool = false, immediate: Bool = false) {
-        guard active else { return }
-        _ = immediate
-        let targetWin = hostView?.window
-        active = false
-        NSCursor.arrow.set()
-
-        if let hostView, let movieView {
-            hostView.attach(movieView)
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        Task { @MainActor [weak self] in
+            guard let self else { completionHandler(true); return }
+            self.didRestoreUI = true
+            if let win = self.hostView?.window {
+                NSApp.activate(ignoringOtherApps: true)
+                win.makeKeyAndOrderFront(nil)
+            }
+            completionHandler(true)
         }
-        subtitleBox?.removeFromSuperview()
-        subtitleBox = nil
-        subtitleLabel = nil
-        controlsOverlay?.removeFromSuperview()
-        controlsOverlay = nil
+    }
 
-        if let oldPanel = panel {
-            panel = nil
-            oldPanel.delegate = nil
-            oldPanel.orderOut(nil)
-            oldPanel.contentView = nil
-            oldPanel.close()
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor [weak self] in
+            self?.finishSystemAVPiPStop()
         }
+    }
+}
 
-        onStateChange?(false)
+extension PiPController: AVPictureInPictureSampleBufferPlaybackDelegate {
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isPausedState = !playing
+            if let setP = self.onSetPaused { setP(!playing) }
+            else { self.onTogglePlayPause?() }
+            self.avPiP?.invalidatePlaybackState()
+        }
+    }
 
-        if activateWindow, let targetWin {
-            NSApp.activate(ignoringOtherApps: true)
-            targetWin.makeKeyAndOrderFront(nil)
+    nonisolated func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
+        let dur = MainActor.assumeIsolated { max(1.0, self.timeProvider?().duration ?? 60.0) }
+        return CMTimeRange(start: .zero, duration: CMTime(seconds: dur, preferredTimescale: 600))
+    }
+
+    nonisolated func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        MainActor.assumeIsolated { self.isPausedState }
+    }
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
+        let delta = skipInterval.seconds
+        Task { @MainActor [weak self] in
+            self?.onSeekDelta?(delta)
+            if let st = self?.timeProvider?() {
+                self?.syncTimebase(time: max(0, st.time + delta), paused: self?.isPausedState ?? false, speed: st.speed)
+            }
+            completionHandler()
         }
     }
 }
 
 extension PiPController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
-        if active { exit(activateWindow: false) }
+        if active { exit(activateWindow: false, immediate: true) }
     }
 }
 
@@ -3016,6 +3428,7 @@ final class Playback: ObservableObject {
     private let spatialAudio = SpatialAudioEngine()
     private let dacController = AudiophileDACController()
     private let hdmiChannelLayout = HDMIAutoChannelLayout()
+    private let gameController = GameControllerBridge()
     let airPlay = AirPlayVideoEngine()
     let nativeHDR = NativeAppleHDREngine()
     let watchParty = WatchPartySession()
@@ -3091,6 +3504,7 @@ final class Playback: ObservableObject {
     private var prewarmStarted = false
     private var audioSyncTask: Task<Void, Never>?
     private var audioTransitionTask: Task<Void, Never>?
+    private var audioFilterDebounceTask: Task<Void, Never>?
     private var mpvSupportsST2094 = false
     private var mpvSupportsContrastRecovery = false
     private var mpvSupportsDelayedPeakOpt = false
@@ -3110,6 +3524,41 @@ final class Playback: ObservableObject {
     private var lastBatteryCheckAt = Date.distantPast
     private var intermissionChecked = false
     private var workspaceObservers = [NSObjectProtocol]()
+    private var monoRepairChannel: String? = nil
+    private var monoRepairChecked = false
+    private var monoRepairTask: Task<Void, Never>?
+    private var isMonochromeFilm = false
+    private var monochromeChecked = false
+    private var stingerNotified = false
+    private var stingerDismissTask: Task<Void, Never>?
+
+    var stingerLabel: String? {
+        guard film.episode == nil else { return nil }
+        let mid = match?.has_mid_credits == true
+        let post = match?.has_post_credits == true
+        if mid && post { return "Mid & Post-Credits Scenes" }
+        if mid { return "Mid-Credits Scene" }
+        if post { return "Post-Credits Scene" }
+        return nil
+    }
+
+    func dismissStingerBanner() {
+        stingerDismissTask?.cancel()
+        stingerDismissTask = nil
+        stingerBannerText = ""
+    }
+
+    private func triggerStingerBannerIfAvailable() {
+        guard !stingerNotified, let label = stingerLabel else { return }
+        stingerNotified = true
+        stingerBannerText = label
+        stingerDismissTask?.cancel()
+        stingerDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(14))
+            guard let self, !Task.isCancelled else { return }
+            self.stingerBannerText = ""
+        }
+    }
     private var finished = false
     private var savedAt = Date.distantPast
 
@@ -3126,6 +3575,7 @@ final class Playback: ObservableObject {
     @Published var speed = 1.0
     @Published var audioDelay = 0.0
     @Published var audioProfile = "normal"
+    @Published var eqBands: [Double] = Array(repeating: 0.0, count: 10)
     @Published var fillFrame = false
     @Published var inPiP = false
     @Published var loopA: Double?
@@ -3199,6 +3649,7 @@ final class Playback: ObservableObject {
     @Published var currentAudioDeviceName = ""
     @Published var hardwareAudioLatencyMs = 0
     @Published var discMenuActive = false
+    @Published var stingerBannerText = ""
     @Published var hdrSubtitleDimScale = 1.0
 
     static let speedPresets: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
@@ -3595,25 +4046,33 @@ final class Playback: ObservableObject {
         }
     }
 
+    private func scheduleAudioFilterChain(delayMs: Int = 160) {
+        audioFilterDebounceTask?.cancel()
+        audioFilterDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard let self, !Task.isCancelled, !self.finished else { return }
+            self.applyAudioFilterChain()
+        }
+    }
+
     private func softAudioTransition(_ action: @escaping @MainActor () -> Void) {
         guard !bitstream, !inAirPlayVideo, !spatialAudioActive, !paused, !muted, volume > 5 else {
             action()
             return
         }
         audioTransitionTask?.cancel()
-        let targetVol = volume
-        surface.send(["set", "volume", String(format: "%.1f", targetVol * 0.25)])
+        audioFilterDebounceTask?.cancel()
+        surface.send(["set", "volume", String(format: "%.1f", max(1.0, volume * 0.35))])
         audioTransitionTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(15))
+            defer {
+                if let self, !self.finished {
+                    self.surface.send(["set", "volume", String(format: "%.1f", self.volume)])
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(18))
             guard let self, !Task.isCancelled, !self.finished else { return }
-            self.surface.send(["set", "volume", "0"])
             action()
-            try? await Task.sleep(for: .milliseconds(25))
-            guard !Task.isCancelled, !self.finished else { return }
-            self.surface.send(["set", "volume", String(format: "%.1f", self.volume * 0.55)])
-            try? await Task.sleep(for: .milliseconds(20))
-            guard !Task.isCancelled, !self.finished else { return }
-            self.surface.send(["set", "volume", String(format: "%.1f", self.volume)])
+            try? await Task.sleep(for: .milliseconds(32))
         }
     }
 
@@ -3694,6 +4153,7 @@ final class Playback: ObservableObject {
             resolvedAudioDevice = route.device
             currentAudioDeviceName = route.device?.name ?? ""
             hardwareAudioLatencyMs = Int(((route.device?.hardwareLatencySeconds ?? 0) * 1000.0).rounded())
+            eqBands = GraphicEQStore.load(forDeviceUID: route.device?.uid ?? "")
             lastAppliedSoxrBypass = nil
             guard previousUID != route.device?.uid
                 || previousHeadphones != route.device?.isHeadphones
@@ -4023,6 +4483,7 @@ final class Playback: ObservableObject {
         resolvedAudioDevice = route.device
         currentAudioDeviceName = route.device?.name ?? ""
         hardwareAudioLatencyMs = Int(((route.device?.hardwareLatencySeconds ?? 0) * 1000.0).rounded())
+        eqBands = GraphicEQStore.load(forDeviceUID: route.device?.uid ?? "")
         bitstream = route.bitstream
         if !route.bitstream, let dev = route.device {
             let maxVol: Double = dev.isAirPods ? 100.0 : 200.0
@@ -4085,7 +4546,7 @@ final class Playback: ObservableObject {
             "cache": "yes", "demuxer-max-bytes": "400MiB", "demuxer-max-back-bytes": "100MiB",
             "demuxer-readahead-secs": "30",
             "audio-channels": "auto-safe", "audio-normalize-downmix": "no", "audio-buffer": isAirPlayAudio ? "1.0" : "0.5",
-            "ad-lavc-downmix": "no", "ad-lavc-o": "drc_scale=0", "volume-max": "200", "volume": String(format: "%.1f", volume),
+            "ad-lavc-downmix": "no", "ad-lavc-o": "drc_scale=0", "replaygain": "no", "volume-max": "200", "volume": String(format: "%.1f", volume),
             "audio-pitch-correction": "yes",
             "audio-swresample-o": swresampleOption(for: route.device),
             "audio-stream-silence": (route.bitstream || isAirPlayAudio) ? "yes" : "no",
@@ -4126,6 +4587,8 @@ final class Playback: ObservableObject {
         }
         // Network resilience for Jellyfin / Emby / Plex / WebDAV / M3U / HTTP streams.
         if film.isRemote {
+            options["ytdl"] = "yes"
+            options["ytdl-format"] = "bestvideo[height<=2160]+bestaudio/best"
             options["demuxer-lavf-o"] = "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"
             options["network-timeout"] = "15"
             options["force-seekable"] = "yes"
@@ -4249,6 +4712,13 @@ final class Playback: ObservableObject {
         chromecast.onEnded = { [weak self] in
             self?.close(completed: true)
         }
+        gameController.attach(
+            onToggle: { [weak self] in self?.togglePlayPause() },
+            onSeek: { [weak self] d in self?.nudgeSeek(by: d) },
+            onChapter: { [weak self] d in self?.stepChapter(d) },
+            onVolume: { [weak self] d in self?.adjustVolume(by: d) },
+            onHUD: {}
+        )
         watchParty.onRoomsChanged = { [weak self] in
             self?.objectWillChange.send()
         }
@@ -4589,7 +5059,7 @@ final class Playback: ObservableObject {
             let contourBucket = clamped < 40.0 ? Int((clamped / 5.0).rounded()) : 8
             if wasBoosted != (clamped > 100.5) || contourBucket != lastContourBucket {
                 lastContourBucket = contourBucket
-                applyAudioFilterChain()
+                scheduleAudioFilterChain(delayMs: 180)
             }
         }
     }
@@ -4623,6 +5093,23 @@ final class Playback: ObservableObject {
         } else {
             surface.send(["set", "mute", muted ? "yes" : "no"])
         }
+    }
+
+    func setEQBand(_ index: Int, gain: Double) {
+        guard index >= 0 && index < 10 else { return }
+        let rounded = (min(12.0, max(-12.0, gain)) * 2.0).rounded() / 2.0
+        guard abs(eqBands[index] - rounded) >= 0.05 else { return }
+        eqBands[index] = rounded
+        GraphicEQStore.save(eqBands, forDeviceUID: resolvedAudioDevice?.uid ?? "")
+        scheduleAudioFilterChain(delayMs: 140)
+    }
+
+    func applyEQPreset(_ bands: [Double], name: String) {
+        guard bands.count == 10 else { return }
+        eqBands = bands
+        GraphicEQStore.save(eqBands, forDeviceUID: resolvedAudioDevice?.uid ?? "")
+        applyAudioFilterChain()
+        showSyncStatus("EQ: \(name)")
     }
 
     func setAudioProfile(_ profile: String) {
@@ -4706,6 +5193,12 @@ final class Playback: ObservableObject {
                 filters.append("anequalizer=c3 f=80 w=150 g=\(max(-10, min(10, lfe)))")
             }
         }
+        if let liveCh = monoRepairChannel {
+            filters.append(liveCh == "left" ? "pan=stereo|FL=FL|FR=FL" : "pan=stereo|FL=FR|FR=FR")
+        }
+        if let geq = GraphicEQStore.filterString(for: eqBands) {
+            filters.append(geq)
+        }
         if defaults.bool(forKey: "enableLoudnessNorm"), abs(loudnessGain) >= 0.1 {
             filters.append(String(format: "volume=%.2fdB", loudnessGain))
         }
@@ -4753,6 +5246,9 @@ final class Playback: ObservableObject {
         audioTransitionTask?.cancel()
         telecineProbeTask?.cancel()
         intermissionTask?.cancel()
+        stingerDismissTask?.cancel()
+        monoRepairTask?.cancel()
+        gameController.detach()
         watchParty.stopDiscovery()
         watchParty.leave()
         couchRemote.stop()
@@ -4837,13 +5333,22 @@ final class Playback: ObservableObject {
             ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain }
     }
 
+    private func resolvedSubtitleFontDesign() -> Font.Design {
+        switch defaults.string(forKey: "subFontDesign") ?? "sans" {
+        case "serif": return .serif
+        case "rounded": return .rounded
+        default: return .default
+        }
+    }
+
     private func syncPiPSubtitle() {
         guard inPiP else { return }
         let showText = subsVisible && !currentTrackUsesMpvSubRenderer && captions != "no" && !captions.isEmpty
         pipController.updateSubtitle(
             showText ? subtitleText : "",
             italic: subtitleCueStyle.italic,
-            backdrop: subBackdrop
+            backdrop: subBackdrop,
+            fontDesign: resolvedSubtitleFontDesign()
         )
     }
 
@@ -4855,7 +5360,15 @@ final class Playback: ObservableObject {
                 movieView: surface,
                 aspect: videoAspect,
                 paused: paused,
+                time: time,
+                duration: max(1, duration),
+                speed: speed,
+                timeProvider: { [weak self] in
+                    guard let self else { return (0, 60, 1) }
+                    return (self.time, max(1, self.duration), self.speed)
+                },
                 onTogglePlayPause: { [weak self] in self?.togglePlayPause() },
+                onSetPaused: { [weak self] p in self?.setPausedState(p) },
                 onSeekDelta: { [weak self] delta in self?.nudgeSeek(by: delta) },
                 onPause: { [weak self] in self?.setPausedState(true) },
                 onStateChange: { [weak self] isActive in
@@ -5247,6 +5760,87 @@ final class Playback: ObservableObject {
         surface.send(["discnav", action])
     }
 
+    /// Exports the active A->B loop (or last 15s) as a shareable H.264 MP4 with burned-in subtitles for iMessage/WhatsApp.
+    func exportClipWithSubtitles() {
+        guard film.url.isFileURL else {
+            showSyncStatus("Subtitled clip export requires a local file")
+            return
+        }
+        let srcSub = activeSubtitleSource()
+        let startSec: Double
+        let endSec: Double
+        if let a = loopA, let b = loopB, b > a + 0.5 {
+            startSec = a; endSec = b
+        } else {
+            endSec = max(1.0, time)
+            startSec = max(0.0, endSec - 15.0)
+        }
+        let span = max(0.5, endSec - startSec)
+        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+        let safeTitle = (match?.title ?? match?.name ?? film.title)
+            .replacingOccurrences(of: "[^A-Za-z0-9 _-]", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let outFile = desktop.appendingPathComponent("\(safeTitle.isEmpty ? "Mavlo" : safeTitle) \(Int(startSec))s-\(Int(endSec))s Sub.mp4")
+        let srcPath = primaryMediaPath
+        let hdrFlag = isHDR
+        let inset = cropInset
+        let cropH = cropHeight
+        let delayVal = subDelay
+        let speedVal = subSpeed
+        showSyncStatus("Exporting shareable subtitled clip…")
+        let reportStatus: @MainActor @Sendable (String) -> Void = { [weak self] msg in self?.showSyncStatus(msg) }
+
+        Task.detached(priority: .userInitiated) {
+            let cues = await SubtitleCueIO.loadCues(mediaPath: srcPath, subPath: srcSub.path, subFFIndex: srcSub.ffIndex)
+            let clippedCues = cues.compactMap { c -> SubtitleCueItem? in
+                let cs = c.start * speedVal + delayVal
+                let ce = c.end * speedVal + delayVal
+                guard ce > startSec && cs < endSec else { return nil }
+                return SubtitleCueItem(start: max(0, cs - startSec), end: min(span, ce - startSec), text: c.text)
+            }
+            let tempSRT = FileManager.default.temporaryDirectory.appendingPathComponent("mavlo-clip-\(UUID().uuidString).srt")
+            defer { try? FileManager.default.removeItem(at: tempSRT) }
+            var vf = [String]()
+            if inset > 0 && cropH > inset * 2 {
+                vf.append("crop=iw:\(cropH - 2 * inset):0:\(inset)")
+            }
+            if hdrFlag {
+                vf.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+            }
+            if !clippedCues.isEmpty, (try? SubtitleCueIO.writeSRT(clippedCues, to: tempSRT)) != nil {
+                let esc = tempSRT.path
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: ":", with: "\\:")
+                    .replacingOccurrences(of: "'", with: "\\'")
+                vf.append("subtitles='\(esc)':force_style='FontName=Helvetica Neue,FontSize=20,Outline=1.5,Shadow=1'")
+            }
+
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.qualityOfService = .userInitiated
+            var args = [
+                "-nostdin", "-v", "error", "-y",
+                "-ss", String(format: "%.2f", startSec), "-t", String(format: "%.2f", span),
+                "-i", srcPath, "-map", "0:v:0", "-map", "0:a:0?"
+            ]
+            if !vf.isEmpty { args.append(contentsOf: ["-vf", vf.joined(separator: ",")]) }
+            args.append(contentsOf: [
+                "-c:v", "h264_videotoolbox", "-b:v", "12M", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "256k", "-ac", "2", "-movflags", "+faststart",
+                outFile.path
+            ])
+            task.arguments = args
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError = FileHandle.nullDevice
+            do { try task.run(); task.waitUntilExit() } catch {
+                await reportStatus("Subtitled clip export failed")
+                return
+            }
+            await reportStatus(task.terminationStatus == 0 ? "Saved subtitled MP4 clip to Desktop" : "Subtitled clip export failed")
+        }
+    }
+
     func takeScreenshot() {
         let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser
@@ -5255,6 +5849,48 @@ final class Playback: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let stamp = Int(time)
         let file = desktop.appendingPathComponent("\(safeTitle.isEmpty ? "Mavlo" : safeTitle) \(stamp)s.png")
+
+        // On HDR10/Dolby Vision local files, tone-map cleanly to accurate sRGB/BT.709 so shared PNGs never look dark/washed out.
+        if isHDR && film.url.isFileURL {
+            let srcPath = primaryMediaPath
+            let at = max(0, time)
+            let inset = cropInset
+            let cropH = cropHeight
+            showSyncStatus("Saving tone-mapped HDR screenshot…")
+            let reportStatus: @MainActor @Sendable (String) -> Void = { [weak self] msg in self?.showSyncStatus(msg) }
+            let fallback: @MainActor @Sendable () -> Void = { [weak self] in
+                self?.surface.send(["screenshot-to-file", file.path, "video"])
+                self?.showSyncStatus("Screenshot saved to Desktop")
+            }
+            Task.detached(priority: .userInitiated) {
+                var vf = [String]()
+                if inset > 0 && cropH > inset * 2 {
+                    vf.append("crop=iw:\(cropH - 2 * inset):0:\(inset)")
+                }
+                vf.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=rgb24")
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                task.qualityOfService = .userInitiated
+                task.arguments = [
+                    "-nostdin", "-v", "error", "-y", "-an", "-sn", "-dn",
+                    "-ss", String(format: "%.3f", at), "-i", srcPath,
+                    "-frames:v", "1", "-vf", vf.joined(separator: ","), file.path
+                ]
+                task.standardOutput = FileHandle.nullDevice
+                task.standardError = FileHandle.nullDevice
+                let ok: Bool = {
+                    do { try task.run(); task.waitUntilExit(); return task.terminationStatus == 0 }
+                    catch { return false }
+                }()
+                if ok {
+                    await reportStatus("Tone-mapped screenshot saved to Desktop")
+                } else {
+                    await fallback()
+                }
+            }
+            return
+        }
+
         surface.send(["screenshot-to-file", file.path, "video"])
         showSyncStatus("Screenshot saved to Desktop")
     }
@@ -5497,98 +6133,57 @@ final class Playback: ObservableObject {
         let w = Int(surface.read("video-params/w")) ?? 0
         let h = Int(surface.read("video-params/h")) ?? 0
         let res = w >= 3800 ? "4K" : (w >= 1900 ? "1080p" : (h > 0 ? "\(h)p" : ""))
-        let winScreen = surface.window?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
-        let output = DisplaySync.resolveOutput(for: winScreen)
-        let outRes: String = {
-            if output.pixelWidth >= 3800 || output.pixelHeight >= 2100 { return "4K" }
-            if output.pixelWidth == 1920 && output.pixelHeight == 1200 { return "1200p" }
-            if output.pixelWidth == 1920 || output.pixelHeight == 1080 { return "1080p" }
-            if output.pixelWidth == 2560 || output.pixelHeight == 1440 { return "1440p" }
-            if output.pixelHeight == 720 { return "720p" }
-            if output.pixelWidth > 0 && output.pixelHeight > 0 { return "\(output.pixelWidth)×\(output.pixelHeight)" }
-            return ""
-        }()
-        let resBadge: String = {
-            let suffix = output.displayClass == .projector ? "Projector" : "HDMI"
-            if output.isExternal && !res.isEmpty && !outRes.isEmpty && res != outRes {
-                return "\(res) → \(outRes) \(suffix)"
-            }
-            return output.isExternal && !res.isEmpty ? "\(res) \(suffix)" : res
-        }()
-        let codec = surface.read("video-codec-name").uppercased()
-        let primaries = surface.read("video-params/primaries").lowercased()
-        let gamma = surface.read("video-params/gamma").lowercased()
         let matrix = surface.read("video-params/colormatrix").lowercased()
+        let gamma = surface.read("video-params/gamma").lowercased()
+        let primaries = surface.read("video-params/primaries").lowercased()
         let hdr: String = {
             if let dyn = dynamicHDRProfile?.badgeLabel { return dyn }
-            if matrix == "dolbyvision" { return dvProfile5Corrected ? "Dolby Vision P5 · Corrected" : "Dolby Vision P5" }
-            if surface.read("video-params/dolby-vision") == "yes" { return "Dolby Vision" }
+            if matrix == "dolbyvision" || surface.read("video-params/dolby-vision") == "yes" { return "DV" }
             if gamma == "pq" { return "HDR10" }
             if gamma == "hlg" { return "HLG" }
             if primaries.contains("2020") { return "HDR" }
             return "SDR"
         }()
+        let videoBadge = [res, hdr].filter { !$0.isEmpty }.joined(separator: " ")
+        let codec = surface.read("video-codec-name").uppercased()
         let fps = Double(surface.read("container-fps")) ?? Double(surface.read("estimated-vf-fps")) ?? 0
         let fpsStr = fps > 0 ? String(format: "%.3g fps", fps) : ""
-        let cadenceTag = autoCadencePacingActive ? "Oversample 24p" : ""
-        let interlaced = surface.read("video-frame-info/interlaced") == "yes" ? "Deinterlaced" : ""
-        let profileTag = (match?.genreNames ?? []).contains { $0.caseInsensitiveCompare("Animation") == .orderedSame } ? "Animation" : ""
-        let activeAudio = tracks.first { $0.kind == "audio" && $0.id == audio }?.title ?? ""
-        let outRate = Int((Double(surface.read("audio-out-params/samplerate")) ?? 0).rounded())
-        let outSummary: String = {
-            let devTag = resolvedAudioDevice.map { " (\($0.name))" } ?? ""
-            if bitstream {
-                if outRate >= 700_000 { return "HDMI Bitstream · TrueHD Atmos 768kHz" + devTag }
-                if outRate >= 170_000 { return "HDMI Bitstream · DD+ Atmos 192kHz" + devTag }
-                return "HDMI Bitstream · 48kHz" + devTag
-            }
-            if spatialAudioMode != .none {
-                return spatialAudioMode.rawValue + devTag
-            }
-            if !dacStatus.isEmpty {
-                return "USB DAC · \(dacStatus)"
-            }
+
+        let audioFormat: String = {
+            let full = tracks.first { $0.kind == "audio" && $0.id == audio }?.title ?? ""
+            let parts = full.components(separatedBy: " · ")
+            return parts.count >= 2 ? parts[1] : full
+        }()
+
+        let outMode: String = {
+            if bitstream { return "HDMI Bitstream" }
+            if spatialAudioMode != .none { return spatialAudioMode.rawValue }
+            if !dacStatus.isEmpty { return dacStatus }
             if let dev = resolvedAudioDevice {
-                return "PCM (\(dev.name) · \(dev.midiSummary))"
+                return dev.channelLabel.isEmpty ? "PCM" : "\(dev.channelLabel) PCM"
             }
             return "PCM"
         }()
-        let speakerTag = (subPlacementMode == "speaker")
-            ? (subtitleCueStyle.hasCustomPosition ? "Speaker: Embedded Pos" : (coreMLSpeakerActive ? "Speaker: CoreML ANE" : "Speaker: AV-Sync"))
-            : ""
-        let rawDropped = Int(surface.read("frame-drop-count")) ?? 0
-        let dropped = max(0, rawDropped - droppedFramesBaseline)
-        let cacheSec = Int((Double(surface.read("demuxer-cache-duration")) ?? 0).rounded())
+
+        let audioBadge = [audioFormat, outMode].filter { !$0.isEmpty }.joined(separator: " → ")
         let vBits = Double(surface.read("video-bitrate")) ?? 0
         let aBits = Double(surface.read("audio-bitrate")) ?? 0
         let totalMbps = (vBits + aBits) / 1_000_000.0
-        let bitrateTag = totalMbps >= 0.4 ? String(format: "%.1f Mbps", totalMbps) : nil
-        let sizeTag: String? = {
-            guard film.url.isFileURL,
-                  let sz = (try? FileManager.default.attributesOfItem(atPath: primaryMediaPath)[.size] as? NSNumber)?.int64Value,
-                  sz > 0 else { return nil }
-            return ByteCountFormatter.string(fromByteCount: sz, countStyle: .file)
+        let bitrateTag = totalMbps >= 0.4 ? String(format: "%.1f Mbps", totalMbps) : ""
+
+        let rawDropped = Int(surface.read("frame-drop-count")) ?? 0
+        let dropped = max(0, rawDropped - droppedFramesBaseline)
+        let dropTag = dropped > 0 ? "Drop: \(dropped)" : ""
+        let engineTag: String = {
+            if gpuNextActive { return "gpu-next" }
+            if nativeAppleHDRActive { return "Apple HDR" }
+            if activePQEDR || activeHLGEDR { return String(format: "EDR %.1f×", activeEDRMultiplier) }
+            if lowBatteryCinemaMode { return "Battery Saver" }
+            return ""
         }()
-        let partyTag = watchParty.isActive ? watchParty.statusLabel : nil
-        let telemetry = [
-            partyTag,
-            bitrateTag,
-            sizeTag,
-            dropped > 0 ? "Drop: \(dropped)" : nil,
-            cacheSec > 0 ? "Buf: \(cacheSec)s" : nil
-        ].compactMap { $0 }.joined(separator: " · ")
-        let engine: String = {
-            if gpuNextActive { return "libplacebo Vulkan (gpu-next)" }
-            if nativeAppleHDRActive && !nativeHDR.activeLabel.isEmpty {
-                return nativeHDR.activeLabel
-            }
-            let shaderSuffix = activeShaderSummary.isEmpty ? "" : " · \(activeShaderSummary)"
-            let lutSuffix = activeLUTPath != nil ? " · 3D LUT" : ""
-            if activeHLGEDR { return String(format: "Metal HLG %.1f×", activeEDRMultiplier) + shaderSuffix + lutSuffix }
-            if activePQEDR { return String(format: "Metal EDR %.1f×", activeEDRMultiplier) + shaderSuffix + lutSuffix }
-            return "Metal (\(activeToneMapper))" + shaderSuffix + lutSuffix
-        }()
-        streamSpecs = [engine, resBadge, hdr, codec, fpsStr, cadenceTag, interlaced, profileTag, activeAudio, outSummary, speakerTag, telemetry]
+        let partyTag = watchParty.isActive ? watchParty.statusLabel : ""
+
+        streamSpecs = [videoBadge, codec, fpsStr, audioBadge, bitrateTag, engineTag, partyTag, dropTag]
             .filter { !$0.isEmpty }
             .joined(separator: "  ·  ")
     }
@@ -5742,7 +6337,7 @@ final class Playback: ObservableObject {
             paths.append(shader)
         }
         if !lowBatteryCinemaMode {
-            if let shader = CinemaShaderCatalog.cflChromaShaderPath() { paths.append(shader) }
+            if !isMonochromeFilm, let shader = CinemaShaderCatalog.cflChromaShaderPath() { paths.append(shader) }
             if let shader = CinemaShaderCatalog.ssimDownscalerShaderPath() { paths.append(shader) }
             if wantUpscale, let shader = CinemaShaderCatalog.cinemaUpscalerShaderPath() { paths.append(shader) }
         }
@@ -6055,6 +6650,26 @@ final class Playback: ObservableObject {
         if !refreshSynced { checkRefreshRate() }
         if !segmentsLoaded && duration > 30 { loadSkipSegments() }
         if !intermissionChecked && duration >= 8400 { checkIntermissionIfNeeded() }
+        if !stingerNotified, stingerLabel != nil, duration >= 3600 {
+            let hasCreditsSeg = segments.contains { $0.kind == .credits }
+            if !hasCreditsSeg && (duration - time) <= min(420.0, duration * 0.08) && time > duration * 0.85 {
+                triggerStingerBannerIfAvailable()
+            }
+        }
+        if !monoRepairChecked && duration > 30 { checkBrokenStereoChannelIfNeeded() }
+        if !monochromeChecked, let loadedAt, Date().timeIntervalSince(loadedAt) >= 6.0 {
+            let chroma = surface.currentFrameAverageChroma()
+            if chroma >= 0.0 {
+                monochromeChecked = true
+                if chroma < 0.015 {
+                    isMonochromeFilm = true
+                    applyVideoShaderChain()
+                }
+                surface.setFrameAnalysisEnabled(isHDR && dynamicHDRTimeline.isEmpty)
+            }
+        } else if monochromeChecked {
+            surface.setFrameAnalysisEnabled(isHDR && dynamicHDRTimeline.isEmpty)
+        }
         if Date().timeIntervalSince(lastBatteryCheckAt) >= 30.0 {
             lastBatteryCheckAt = Date()
             let low = BatteryPowerMonitor.isLowBattery()
@@ -6087,17 +6702,13 @@ final class Playback: ObservableObject {
                 spatialAudio.setPaused(paused, at: max(0, time - audioDelay))
             }
             nowPlaying.update(time: time, duration: duration, paused: paused)
-            pipController.update(paused: paused, aspect: videoAspect)
+            pipController.update(paused: paused, aspect: videoAspect, time: time, speed: speed)
             watchParty.broadcastLocalAction(time: time, paused: paused, speed: speed)
             report(paused ? "pause" : "start", percent)
         }
-        let measuredHz = surface.measuredDisplayFPS()
-        if measuredHz >= 23.0 && measuredHz <= 245.0 && abs(measuredHz - lastReportedDisplayFPS) >= 0.08 {
-            lastReportedDisplayFPS = measuredHz
-            surface.send(["set", "display-fps-override", String(format: "%.3f", measuredHz)])
-        }
         if spatialAudioActive {
-            let displayHz = lastReportedDisplayFPS >= 23.0 ? lastReportedDisplayFPS : 60.0
+            let measuredHz = surface.measuredDisplayFPS()
+            let displayHz = (measuredHz >= 23.0 && measuredHz <= 245.0) ? measuredHz : 60.0
             let metalPipelineDelay = gpuNextActive ? 0.0 : (1.5 / displayHz)
             let expectedAudio = max(0, time - audioDelay - metalPipelineDelay)
             spatialAudio.syncToVideoTime(expectedAudio, paused: paused)
@@ -6144,6 +6755,15 @@ final class Playback: ObservableObject {
            time >= cred.start {
             creditsCompletedSent = true
             report("credits", 100)
+            triggerStingerBannerIfAvailable()
+            if defaults.bool(forKey: "autoSkipCredits"), stingerLabel == nil, let next = nextEpisode {
+                showSyncStatus("Credits rolling · Starting next…")
+                Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(2500))
+                    guard let self, !self.finished, !self.paused else { return }
+                    self.playNextEpisode(next)
+                }
+            }
         }
         let rawDrops = Int(surface.read("frame-drop-count")) ?? 0
         if rawDrops > lastRawDroppedFrames {
@@ -6152,6 +6772,7 @@ final class Playback: ObservableObject {
             }
             lastRawDroppedFrames = rawDrops
         }
+        if inPiP { pipController.update(paused: paused, aspect: videoAspect, time: time, speed: speed) }
         if Date().timeIntervalSince(savedAt) >= 3 {
             savedAt = Date()
             nowPlaying.update(time: time, duration: duration, paused: paused)
@@ -6346,12 +6967,38 @@ final class Playback: ObservableObject {
         refreshSynced = true
         let win = surface.window ?? NSApp.mainWindow
         let fullScreen = win?.styleMask.contains(.fullScreen) ?? false
+        surface.setPreferredVideoFPS(fps)
         let exactMultiple = displaySync.match(fps: fps, on: win?.screen, fullScreen: fullScreen)
+        syncStaticDisplayFPSOverride(videoFPS: fps, screen: win?.screen)
         applySmartCadencePacing(exactRefreshMatched: exactMultiple)
     }
 
     /// When a display/projector cannot lock to a 24p multiple (e.g. 60 Hz 1920×1200 Epson 710Ui),
     /// automatically engages judder-free `oversample` frame pacing (zero soap-opera blur) when not bitstreaming.
+    private func syncStaticDisplayFPSOverride(videoFPS: Double, screen: NSScreen?) {
+        let out = DisplaySync.resolveOutput(for: screen)
+        let maxHz = Double(screen?.maximumFramesPerSecond ?? 60)
+        var targetHz = 0.0
+        if maxHz >= 90.0 {
+            if abs(videoFPS - 25.0) < 0.6 || abs(videoFPS - 50.0) < 0.6 {
+                targetHz = maxHz >= 100.0 ? 100.0 : 50.0
+            } else {
+                targetHz = min(maxHz, 120.0)
+            }
+            if gpuNextActive {
+                surface.send(["set", "video-sync", "audio"])
+                return
+            }
+        } else if let mode = CGDisplayCopyDisplayMode(out.displayID) {
+            let hz = mode.refreshRate
+            if hz >= 23.0 && hz <= 245.0 { targetHz = hz }
+        }
+        if targetHz >= 23.0 && abs(targetHz - lastReportedDisplayFPS) >= 0.05 {
+            lastReportedDisplayFPS = targetHz
+            surface.send(["set", "display-fps-override", String(format: "%.3f", targetHz)])
+        }
+    }
+
     private func applySmartCadencePacing(exactRefreshMatched: Bool) {
         let userSmoothing = defaults.bool(forKey: "motionSmoothing")
         let matchEnabled = defaults.object(forKey: "matchRefreshRate") as? Bool ?? true
@@ -6380,7 +7027,9 @@ final class Playback: ObservableObject {
             let fps = Double(surface.read("container-fps")) ?? Double(surface.read("estimated-vf-fps")) ?? 0
             if fps >= 20 {
                 let fullScreen = win?.styleMask.contains(.fullScreen) ?? false
+                surface.setPreferredVideoFPS(fps)
                 let exact = displaySync.match(fps: fps, on: win?.screen, fullScreen: fullScreen)
+                syncStaticDisplayFPSOverride(videoFPS: fps, screen: win?.screen)
                 applySmartCadencePacing(exactRefreshMatched: exact)
             }
         } else {
@@ -6769,6 +7418,67 @@ final class Playback: ObservableObject {
             markTrackSyncCached(captions)
         }
         surface.send(["set", "sub-delay", String(format: "%.2f", subDelay)])
+    }
+
+    private func checkBrokenStereoChannelIfNeeded() {
+        guard !monoRepairChecked, film.url.isFileURL, !bitstream else { return }
+        var sourceChannels = 0
+        var audioFFIdx: Int?
+        for i in 0..<(Int(surface.read("track-list/count")) ?? 0) {
+            let p = "track-list/\(i)/"
+            if surface.read(p + "type") == "audio", surface.read(p + "selected") == "yes" {
+                sourceChannels = Int(surface.read(p + "demux-channel-count")) ?? 0
+                audioFFIdx = Int(surface.read(p + "ff-index"))
+                break
+            }
+        }
+        guard sourceChannels > 0 else { return }
+        monoRepairChecked = true
+        guard sourceChannels == 2 else { return }
+        let path = primaryMediaPath
+        let sampleAt = max(5.0, min(duration * 0.18, duration - 12.0))
+        monoRepairTask?.cancel()
+        monoRepairTask = Task(priority: .utility) { [weak self] in
+            guard let live = await MonoChannelRepairProbe.detectLiveOnlyChannel(mediaPath: path, audioFFIndex: audioFFIdx, at: sampleAt) else { return }
+            await MainActor.run {
+                guard let self, !Task.isCancelled, !self.finished else { return }
+                self.monoRepairChannel = live
+                self.applyAudioFilterChain()
+                self.showSyncStatus("Repaired single-channel audio")
+            }
+        }
+    }
+
+    /// Two-tap "Hear It -> Sync It": snaps the current or nearest subtitle line directly to the current playback time.
+    func snapSubtitleToNow() {
+        guard !captions.isEmpty, captions != "no" else { return }
+        if let subStart = Double(surface.read("sub-start")), subStart.isFinite {
+            let delta = time - subStart
+            if abs(delta) >= 0.05 && abs(delta) <= 45.0 {
+                adjustSubDelay(by: delta)
+                showSyncStatus(String(format: "Snapped subtitle (%+.1f s)", subDelay))
+                return
+            }
+        }
+        let src = activeSubtitleSource()
+        let path = primaryMediaPath
+        let nowSec = time
+        let currentDelay = subDelay
+        Task { [weak self] in
+            let cues = await SubtitleCueIO.loadCues(mediaPath: path, subPath: src.path, subFFIndex: src.ffIndex)
+            await MainActor.run {
+                guard let self, !self.finished, !cues.isEmpty else { return }
+                let nearest = cues.min(by: { abs(($0.start + currentDelay) - nowSec) < abs(($1.start + currentDelay) - nowSec) })
+                guard let nearest else { return }
+                let delta = nowSec - (nearest.start + currentDelay)
+                if abs(delta) <= 45.0 {
+                    self.adjustSubDelay(by: delta)
+                    self.showSyncStatus(String(format: "Snapped subtitle (%+.1f s)", self.subDelay))
+                } else {
+                    self.showSyncStatus("No nearby subtitle line to snap")
+                }
+            }
+        }
     }
 
     func resetSubDelay() {
@@ -7836,6 +8546,7 @@ struct Screening: View {
     @AppStorage("autoplayNextEpisode") private var autoplayNextEpisode = true
     @AppStorage("autoPiPOnBackground") private var autoPiPOnBackground = false
     @AppStorage("subColorPreset") private var subColorPreset = "white"
+    @AppStorage("subFontDesign") private var subFontDesign = "sans"
     @AppStorage("cleanSDHSubs") private var cleanSDHSubs = false
     @AppStorage("size") private var globalSubSize = 28
     @AppStorage("subPlacementMode") private var globalSubPlacementMode = "screen"
@@ -7895,10 +8606,18 @@ struct Screening: View {
     @State private var joinPartyOpen = false
     @State private var joinPartyAddress = ""
     @State private var couchRemoteSheetOpen = false
+    @State private var eqSheetOpen = false
     @FocusState private var dialogueFieldFocused: Bool
     @FocusState private var focused: Bool
 
     private var anyPopoverOpen: Bool { audioOpen || subOpen || ambientOpen || chaptersOpen }
+    private var resolvedSubFontDesign: Font.Design {
+        switch subFontDesign {
+        case "serif": return .serif
+        case "rounded": return .rounded
+        default: return .default
+        }
+    }
     private var isHUDShown: Bool { hudVisible || player.paused || drag != nil }
     private var activeSubPosition: Double { subPlacementMode == "picture" ? player.subPosPicture : player.subPosScreen }
 
@@ -7965,6 +8684,11 @@ struct Screening: View {
     private func endsAtClock(_ remaining: Double) -> String {
         let wallSec = remaining / max(0.25, player.speed)
         return Self.endsAtFormatter.string(from: Date().addingTimeInterval(wallSec))
+    }
+
+    private func chapterTitle(at seconds: Double) -> String? {
+        guard !player.chapterMarks.isEmpty else { return nil }
+        return player.chapterMarks.last(where: { $0.time <= seconds + 0.5 })?.title
     }
 
     private func clock(_ value: Double) -> String {
@@ -8109,16 +8833,39 @@ struct Screening: View {
 
                 if !player.bitstream {
                     Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Sound Profile").font(.caption).foregroundStyle(.secondary)
-                        HStack(spacing: 6) {
-                            ForEach([("normal", "Cinema"), ("dialogue", "Dialogue"), ("night", "Night")], id: \.0) { id, label in
-                                Button(label) { player.setAudioProfile(id) }
-                                    .buttonStyle(.bordered)
-                                    .tint(player.audioProfile == id ? .orange : .secondary)
-                                    .controlSize(.small)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Sound Profile").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                audioOpen = false
+                                eqSheetOpen = true
+                            } label: {
+                                let eqActive = player.eqBands.contains { abs($0) >= 0.1 }
+                                HStack(spacing: 4) {
+                                    Image(systemName: "slider.vertical.3")
+                                    Text("EQ")
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(eqActive ? amber : .secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background((eqActive ? amber.opacity(0.16) : Color.white.opacity(0.07)), in: Capsule())
                             }
+                            .buttonStyle(.plain)
+                            .help("10-Band Manual Graphic Equalizer")
                         }
+                        Picker("Sound Profile", selection: Binding(
+                            get: { player.audioProfile },
+                            set: { player.setAudioProfile($0) }
+                        )) {
+                            Text("Cinema").tag("normal")
+                            Text("Dialogue").tag("dialogue")
+                            Text("Night").tag("night")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
                     }
                 }
 
@@ -8248,10 +8995,7 @@ struct Screening: View {
                     LiquidSlider(
                         value: Binding(
                             get: { Double(subSize) },
-                            set: {
-                                player.subtitleFontSize = Int($0.rounded())
-                                player.saveSubtitleStyle()
-                            }
+                            set: { player.subtitleFontSize = Int($0.rounded()); player.saveSubtitleStyle() }
                         ),
                         range: 22...64,
                         step: 1,
@@ -8259,7 +9003,7 @@ struct Screening: View {
                     )
 
                     HStack {
-                        Text(subPlacementMode == "speaker" ? "Fallback height" : "Height from bottom")
+                        Text(subPlacementMode == "speaker" ? "Fallback height" : "Height")
                             .font(.caption).foregroundStyle(.secondary)
                         Spacer()
                         Text("\(Int(activeSubPosition.rounded()))%")
@@ -8278,19 +9022,22 @@ struct Screening: View {
                         step: 1,
                         stops: [0, 50, 100]
                     )
+
                     HStack {
-                        Text("Tint").font(.caption).foregroundStyle(.secondary)
+                        Toggle("Backdrop", isOn: Binding(
+                            get: { player.subBackdrop },
+                            set: { player.subBackdrop = $0; player.saveSubtitleStyle() }
+                        ))
+                        .font(.caption)
                         Spacer()
-                        HStack(spacing: 8) {
+                        HStack(spacing: 7) {
                             ForEach([("white", Color.white, "Crisp White"),
                                      ("yellow", Color(red: 0.98, green: 0.86, blue: 0.42), "Cinema Yellow"),
                                      ("ivory", Color(red: 0.94, green: 0.92, blue: 0.87), "Soft Ivory")], id: \.0) { id, swatch, name in
-                                Button {
-                                    subColorPreset = id
-                                } label: {
+                                Button { subColorPreset = id } label: {
                                     Circle()
                                         .fill(swatch)
-                                        .frame(width: 16, height: 16)
+                                        .frame(width: 15, height: 15)
                                         .overlay(
                                             Circle().strokeBorder(subColorPreset == id ? amber : .white.opacity(0.28),
                                                                   lineWidth: subColorPreset == id ? 2 : 0.8)
@@ -8301,42 +9048,19 @@ struct Screening: View {
                             }
                         }
                     }
-                    Toggle("Readable dark backdrop", isOn: Binding(
-                        get: { player.subBackdrop },
-                        set: { player.subBackdrop = $0; player.saveSubtitleStyle() }
-                    ))
-                    .font(.caption)
-                    Toggle("Hide SDH [sound cues]", isOn: $cleanSDHSubs)
-                        .font(.caption)
-                    if player.hasCustomSubtitleStyle {
-                        Button("Reset to global defaults") { player.resetSubtitleStyle() }
-                            .font(.caption)
+                    Picker("Font", selection: $subFontDesign) {
+                        Text("Sans").tag("sans")
+                        Text("Serif").tag("serif")
+                        Text("Rounded").tag("rounded")
                     }
-                }
-
-                if subTracks.count > 1 {
-                    Divider()
-                    HStack {
-                        Text("Dual Subtitle (Top)").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Menu {
-                            Button("Off") { player.chooseSecondarySubtitle("no") }
-                            ForEach(subTracks) { track in
-                                Button {
-                                    player.chooseSecondarySubtitle(track.id)
-                                } label: {
-                                    if player.secondaryCaptions == track.id {
-                                        Label(track.title, systemImage: "checkmark")
-                                    } else {
-                                        Text(track.title)
-                                    }
-                                }
-                            }
-                        } label: {
-                            let label = subTracks.first { $0.id == player.secondaryCaptions }?.title ?? "Off"
-                            Text(label).lineLimit(1).frame(maxWidth: 130, alignment: .trailing)
-                        }
-                        .controlSize(.small)
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    if player.hasCustomSubtitleStyle {
+                        Button("Reset style to defaults") { player.resetSubtitleStyle() }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
                     }
                 }
 
@@ -8352,134 +9076,141 @@ struct Screening: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Button("-0.1s") { player.adjustSubDelay(by: -0.1) }
                         Button("Reset") { player.resetSubDelay() }
                         Button("+0.1s") { player.adjustSubDelay(by: 0.1) }
                         Spacer()
+                        Button("Snap") { player.snapSubtitleToNow() }
+                            .help("Tap when speech starts to snap the current subtitle line to now")
+                            .disabled(!player.subsVisible || player.captions == "no")
                         Button {
                             player.syncSubtitles(automatic: false)
                         } label: {
-                            HStack(spacing: 5) {
-                                if player.syncing { MavloLoader(size: 13) }
-                                Text("Auto-Sync")
-                            }
+                            if player.syncing { MavloLoader(size: 13) } else { Text("Auto") }
                         }
+                        .help("Auto-sync subtitles to dialogue")
                         .disabled(player.syncing || !player.film.url.isFileURL || !player.subsVisible || player.captions == "no")
                     }
                     .controlSize(.small)
-                    if abs(player.subDelay) >= 0.05 || abs(player.subSpeed - 1.0) >= 0.0005 {
-                        Button {
-                            subOpen = false
-                            player.saveSyncedSubtitles()
-                        } label: {
-                            Label("Save Synced .srt", systemImage: "square.and.arrow.down")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    Button {
-                        subOpen = false
-                        player.whatDidTheySay()
-                    } label: {
-                        Label("What Did They Say? (-10s)", systemImage: "gobackward.10")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    HStack(spacing: 6) {
-                        Button {
-                            subOpen = false
-                            player.generateAISubtitles()
-                        } label: {
-                            HStack(spacing: 4) {
-                                if player.aiGeneratingSubs { MavloLoader(size: 12) }
-                                Label("Generate (AI)", systemImage: "sparkles")
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(player.aiGeneratingSubs || !player.film.url.isFileURL)
-
-                        Menu {
-                            ForEach([("en", "English"), ("es", "Spanish"), ("fr", "French"), ("de", "German"),
-                                     ("ja", "Japanese"), ("ko", "Korean"), ("zh-Hans", "Chinese"), ("hi", "Hindi")], id: \.0) { code, name in
-                                Button("Replace → \(name)") {
-                                    subOpen = false
-                                    pendingTranslationTarget = code
-                                    pendingTranslationDual = false
-                                    translationConfig = TranslationSession.Configuration(source: nil, target: Locale.Language(identifier: code))
-                                }
-                                Button("Dual Sub → \(name)") {
-                                    subOpen = false
-                                    pendingTranslationTarget = code
-                                    pendingTranslationDual = true
-                                    translationConfig = TranslationSession.Configuration(source: nil, target: Locale.Language(identifier: code))
-                                }
-                            }
-                        } label: {
-                            Label("Translate", systemImage: "translate")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .controlSize(.small)
-                        .disabled(player.aiTranslatingSubs || player.captions == "no" || player.captions.isEmpty)
-                    }
                 }
 
                 Divider()
 
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Online Subtitles").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
+                HStack(spacing: 8) {
+                    Button {
+                        subOpen = false
+                        player.whatDidTheySay()
+                    } label: {
+                        Label("-10s", systemImage: "gobackward.10")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("What Did They Say? (-10s with temporary subtitles)")
+
+                    Menu {
+                        Toggle("Hide SDH [sound cues]", isOn: $cleanSDHSubs)
+                        if subTracks.count > 1 {
+                            Menu("Dual Subtitle (Top)") {
+                                Button("Off") { player.chooseSecondarySubtitle("no") }
+                                ForEach(subTracks) { track in
+                                    Button {
+                                        player.chooseSecondarySubtitle(track.id)
+                                    } label: {
+                                        if player.secondaryCaptions == track.id {
+                                            Label(track.title, systemImage: "checkmark")
+                                        } else {
+                                            Text(track.title)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if abs(player.subDelay) >= 0.05 || abs(player.subSpeed - 1.0) >= 0.0005 {
+                            Button {
+                                subOpen = false
+                                player.saveSyncedSubtitles()
+                            } label: {
+                                Label("Save Synced .srt", systemImage: "square.and.arrow.down")
+                            }
+                        }
+                        Divider()
+                        if player.film.url.isFileURL {
+                            Button {
+                                subOpen = false
+                                player.generateAISubtitles()
+                            } label: {
+                                Label(player.aiGeneratingSubs ? "Generating…" : "Generate Offline (AI)", systemImage: "sparkles")
+                            }
+                            .disabled(player.aiGeneratingSubs)
+                        }
+                        if player.captions != "no" && !player.captions.isEmpty {
+                            Menu("Translate Offline") {
+                                ForEach([("en", "English"), ("es", "Spanish"), ("fr", "French"), ("de", "German"),
+                                         ("ja", "Japanese"), ("ko", "Korean"), ("zh-Hans", "Chinese"), ("hi", "Hindi")], id: \.0) { code, name in
+                                    Button("Replace → \(name)") {
+                                        subOpen = false
+                                        pendingTranslationTarget = code
+                                        pendingTranslationDual = false
+                                        translationConfig = TranslationSession.Configuration(source: nil, target: Locale.Language(identifier: code))
+                                    }
+                                    Button("Dual Sub → \(name)") {
+                                        subOpen = false
+                                        pendingTranslationTarget = code
+                                        pendingTranslationDual = true
+                                        translationConfig = TranslationSession.Configuration(source: nil, target: Locale.Language(identifier: code))
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
                         Button {
                             player.searchOnlineSubtitles()
                         } label: {
-                            HStack(spacing: 5) {
-                                if player.searchingOnlineSubs { MavloLoader(size: 13) }
-                                Text(player.onlineSubtitles.isEmpty ? "Search Online" : "Refresh")
-                            }
+                            Label(player.searchingOnlineSubs ? "Searching OpenSubtitles…" : "Search OpenSubtitles", systemImage: "globe")
                         }
-                        .controlSize(.small)
                         .disabled(player.searchingOnlineSubs)
+                    } label: {
+                        Label("Tools", systemImage: "ellipsis.circle")
+                            .frame(maxWidth: .infinity)
                     }
-                    if !player.onlineSubMessage.isEmpty {
-                        Text(player.onlineSubMessage)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    if !player.onlineSubtitles.isEmpty {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(Array(player.onlineSubtitles.prefix(20).enumerated()), id: \.element.id) { idx, sub in
-                                    Button {
-                                        player.loadOnlineSubtitle(sub)
-                                        subOpen = false
-                                    } label: {
-                                        HStack {
-                                            Text("\(sub.displayLang) #\(idx + 1)").lineLimit(1)
-                                            Spacer()
-                                            Image(systemName: "arrow.down.circle")
-                                                .foregroundStyle(.orange)
-                                        }
-                                        .padding(.vertical, 2)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.trailing, 4)
+                    .controlSize(.small)
+                }
+
+                if !player.onlineSubtitles.isEmpty || !player.onlineSubMessage.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !player.onlineSubMessage.isEmpty {
+                            Text(player.onlineSubMessage).font(.caption2).foregroundStyle(.secondary)
                         }
-                        .frame(height: min(CGFloat(min(player.onlineSubtitles.count, 20)) * 26, 120))
+                        if !player.onlineSubtitles.isEmpty {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(Array(player.onlineSubtitles.prefix(15).enumerated()), id: \.element.id) { idx, sub in
+                                        Button {
+                                            player.loadOnlineSubtitle(sub)
+                                            subOpen = false
+                                        } label: {
+                                            HStack {
+                                                Text("\(sub.displayLang) #\(idx + 1)").lineLimit(1)
+                                                Spacer()
+                                                Image(systemName: "arrow.down.circle").foregroundStyle(.orange)
+                                            }
+                                            .padding(.vertical, 2)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.trailing, 4)
+                            }
+                            .frame(height: min(CGFloat(min(player.onlineSubtitles.count, 15)) * 26, 110))
+                        }
                     }
                 }
             }
             .font(.subheadline)
             .padding(14)
-            .frame(width: 288)
+            .frame(width: 282)
             .tint(.orange)
             .onHover { hovering in
                 popoverHovered = hovering
@@ -9279,7 +10010,8 @@ struct Screening: View {
             rawAss: player.secondarySubtitleRawAss,
             baseSize: max(18, CGFloat(subSize) * 0.84),
             baseColor: subColor.opacity(0.92),
-            defaultItalic: false
+            defaultItalic: false,
+            fontDesign: resolvedSubFontDesign
         )
         return VStack {
             Text(rich)
@@ -9310,7 +10042,8 @@ struct Screening: View {
             rawAss: player.subtitleRawAss,
             baseSize: CGFloat(subSize),
             baseColor: subColor,
-            defaultItalic: cue.italic
+            defaultItalic: cue.italic,
+            fontDesign: resolvedSubFontDesign
         )
         let nsAlign: NSTextAlignment = hAlign == .leading ? .left : (hAlign == .trailing ? .right : .center)
         let subtitleBody = Text(richSub)
@@ -9448,13 +10181,40 @@ struct Screening: View {
                 .padding(.top, 26)
                 Spacer()
             }
+        } else if !player.stingerBannerText.isEmpty && !player.inPiP {
+            VStack {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(amber)
+                    Text("Stay tuned · \(player.stingerBannerText)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Button {
+                        player.dismissStingerBanner()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassEffect(.regular, in: Capsule())
+                .padding(.top, 26)
+                Spacer()
+            }
+            .transition(.move(edge: .top).combined(with: .opacity))
         } else if player.showSpecs && !player.streamSpecs.isEmpty {
             VStack {
                 Text(player.streamSpecs)
                     .font(.caption.weight(.medium).monospacedDigit())
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .foregroundStyle(.white.opacity(0.92))
                     .padding(.horizontal, 14).padding(.vertical, 7)
                     .glassEffect(.regular, in: Capsule())
+                    .frame(maxWidth: 540)
                     .padding(.top, 26)
                 Spacer()
             }
@@ -9478,7 +10238,7 @@ struct Screening: View {
     /// Pure native Apple Liquid Glass HUD wrapped in `GlassEffectContainer` without custom
     /// `.transition(.opacity)` overrides so macOS 26/27's real glass materialize/dissolve plays natively.
     private var hudOverlay: some View {
-        GlassEffectContainer(spacing: 16) {
+        GlassEffectContainer(spacing: 0) {
             if isHUDShown {
                 VStack {
                     HStack(spacing: 10) {
@@ -9522,9 +10282,9 @@ struct Screening: View {
                         AirPlayRouteButton(engine: player.airPlay) {
                             player.prepareAirPlay()
                         }
-                        .frame(width: 24, height: 24)
-                        .padding(8)
-                        .glassEffect(.regular, in: Circle())
+                        .frame(width: 22, height: 22)
+                        .padding(7)
+                        .glassEffect(.regular.interactive(), in: Circle())
                         .help("AirPlay Video & Audio")
                         .onHover { hovering in
                             controlsHovered = hovering
@@ -9557,136 +10317,87 @@ struct Screening: View {
                             controlsHovered = hovering
                             if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
                         }
-                        Menu {
-                            Button {
-                                player.takeScreenshot()
-                            } label: {
-                                Label("Save Screenshot (C)", systemImage: "camera")
-                            }
+                        GlassIconMenuButton(
+                            systemImage: (player.loopA != nil) ? "camera.aperture" : "camera",
+                            tintColor: (player.loopA != nil) ? amber : .white,
+                            helpText: "Capture, Lossless Clip, Remote & Watch Party (C / ⇧S / L)"
+                        ) {
+                            var items = [NativeMenuEntry]()
+                            items.append(.item("Save Screenshot (C)", symbol: "camera") { player.takeScreenshot() })
                             if player.film.url.isFileURL {
-                                Button {
-                                    player.exportClip()
-                                } label: {
-                                    Label(
-                                        (player.loopA != nil && player.loopB != nil)
-                                            ? "Export A→B Loop Clip (⇧S)"
-                                            : "Export Last 15s Clip (⇧S)",
-                                        systemImage: "scissors"
-                                    )
+                                let clipTitle = (player.loopA != nil && player.loopB != nil)
+                                    ? "Export A→B Loop Clip (⇧S)"
+                                    : "Export Last 15s Clip (⇧S)"
+                                items.append(.item(clipTitle, symbol: "scissors") { player.exportClip() })
+                                if player.subsVisible && player.captions != "no" && !player.captions.isEmpty {
+                                    items.append(.item("Export Clip with Subtitles (MP4)", symbol: "captions.bubble") { player.exportClipWithSubtitles() })
                                 }
                             }
-                            Divider()
-                            Button {
-                                player.cycleABLoop()
-                            } label: {
-                                let loopLabel = player.loopA == nil
-                                    ? "Set A→B Loop Start (L)"
-                                    : (player.loopB == nil ? "Set A→B Loop End (L)" : "Clear A→B Loop (L)")
-                                Label(loopLabel, systemImage: "repeat")
-                            }
-                            Button {
-                                player.addBookmark()
-                            } label: {
-                                Label("Bookmark Scene (⌘B)", systemImage: "bookmark")
-                            }
+                            items.append(.separator)
+                            let loopLabel = player.loopA == nil
+                                ? "Set A→B Loop Start (L)"
+                                : (player.loopB == nil ? "Set A→B Loop End (L)" : "Clear A→B Loop (L)")
+                            items.append(.item(loopLabel, symbol: "repeat") { player.cycleABLoop() })
+                            items.append(.item("Bookmark Scene (⌘B)", symbol: "bookmark") { player.addBookmark() })
                             if player.film.url.isFileURL {
-                                Button {
-                                    player.copyOnScreenText()
-                                } label: {
-                                    Label("Copy On-Screen Text (⇧C)", systemImage: "text.viewfinder")
-                                }
+                                items.append(.item("Copy On-Screen Text (⇧C)", symbol: "text.viewfinder") { player.copyOnScreenText() })
                             }
-                            Divider()
-                            Button {
+                            items.append(.separator)
+                            items.append(.item(player.couchRemote.isRunning ? "iPhone Remote (Active)…" : "iPhone Remote (QR)…",
+                                               symbol: "iphone.radiowaves.left.and.right") {
                                 player.startCouchRemote()
                                 couchRemoteSheetOpen = true
-                            } label: {
-                                Label(player.couchRemote.isRunning ? "iPhone Remote (Active)…" : "iPhone Remote (QR)…",
-                                      systemImage: "iphone.radiowaves.left.and.right")
-                            }
+                            })
                             if player.inChromecast {
-                                Button(role: .destructive) {
+                                items.append(.item("Stop Casting (\(player.chromecastDeviceName))", symbol: "tv.slash", destructive: true) {
                                     player.exitChromecast()
-                                } label: {
-                                    Label("Stop Casting (\(player.chromecastDeviceName))", systemImage: "tv.slash")
-                                }
+                                })
                             } else if !player.chromecast.devices.isEmpty {
-                                Menu {
-                                    ForEach(player.chromecast.devices) { dev in
-                                        Button {
-                                            player.startChromecast(to: dev)
-                                        } label: {
-                                            Label(dev.name, systemImage: "tv.and.mediabox")
-                                        }
-                                    }
-                                } label: {
-                                    Label("Cast to Chromecast", systemImage: "tv.and.mediabox")
+                                let castEntries = player.chromecast.devices.map { dev in
+                                    NativeMenuEntry.item(dev.name, symbol: "tv.and.mediabox") { player.startChromecast(to: dev) }
                                 }
+                                items.append(.submenu("Cast to Chromecast", symbol: "tv.and.mediabox", entries: castEntries))
                             }
-                            Menu {
-                                if player.watchParty.isActive {
-                                    if !player.watchParty.hostAddress.isEmpty {
-                                        Button {
-                                            NSPasteboard.general.clearContents()
-                                            NSPasteboard.general.setString(player.watchParty.hostAddress, forType: .string)
-                                        } label: {
-                                            Label("Copy Address (\(player.watchParty.hostAddress))", systemImage: "doc.on.doc")
-                                        }
-                                    }
-                                    Button(role: .destructive) {
-                                        player.watchParty.leave()
-                                    } label: {
-                                        Label("Leave Watch Party", systemImage: "xmark.circle")
-                                    }
-                                } else {
-                                    Button {
-                                        player.startWatchPartyHost()
-                                    } label: {
-                                        Label("Host Watch Party", systemImage: "antenna.radiowaves.left.and.right")
-                                    }
-                                    if !player.watchParty.discoveredRooms.isEmpty {
-                                        Divider()
-                                        ForEach(player.watchParty.discoveredRooms) { room in
-                                            Button {
-                                                player.watchParty.join(endpoint: room.endpoint, label: room.name)
-                                            } label: {
-                                                Label("Join \(room.name)", systemImage: "person.2.wave.2")
-                                            }
-                                        }
-                                    }
-                                    Divider()
-                                    Button {
-                                        joinPartyAddress = ""
-                                        joinPartyOpen = true
-                                    } label: {
-                                        Label("Join by IP:Port…", systemImage: "network")
+                            var partyEntries = [NativeMenuEntry]()
+                            if player.watchParty.isActive {
+                                if !player.watchParty.hostAddress.isEmpty {
+                                    partyEntries.append(.item("Copy Address (\(player.watchParty.hostAddress))", symbol: "doc.on.doc") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(player.watchParty.hostAddress, forType: .string)
+                                    })
+                                }
+                                partyEntries.append(.item("Leave Watch Party", symbol: "xmark.circle", destructive: true) {
+                                    player.watchParty.leave()
+                                })
+                            } else {
+                                partyEntries.append(.item("Host Watch Party", symbol: "antenna.radiowaves.left.and.right") {
+                                    player.startWatchPartyHost()
+                                })
+                                if !player.watchParty.discoveredRooms.isEmpty {
+                                    partyEntries.append(.separator)
+                                    for room in player.watchParty.discoveredRooms {
+                                        partyEntries.append(.item("Join \(room.name)", symbol: "person.2.wave.2") {
+                                            player.watchParty.join(endpoint: room.endpoint, label: room.name)
+                                        })
                                     }
                                 }
-                            } label: {
-                                Label(player.watchParty.isActive ? player.watchParty.statusLabel : "Watch Party",
-                                      systemImage: "person.2")
+                                partyEntries.append(.separator)
+                                partyEntries.append(.item("Join by IP:Port…", symbol: "network") {
+                                    joinPartyAddress = ""
+                                    joinPartyOpen = true
+                                })
                             }
+                            items.append(.submenu(player.watchParty.isActive ? player.watchParty.statusLabel : "Watch Party",
+                                                  symbol: "person.2",
+                                                  entries: partyEntries))
                             if player.hasDiscMenu {
-                                Divider()
-                                Button {
+                                items.append(.separator)
+                                items.append(.item(player.discMenuActive ? "Exit Disc Menu (⇧D)" : "Disc Menu (⇧D)", symbol: "opticaldisc") {
                                     player.toggleDiscMenu()
-                                } label: {
-                                    Label(player.discMenuActive ? "Exit Disc Menu (⇧D)" : "Disc Menu (⇧D)", systemImage: "opticaldisc")
-                                }
+                                })
                             }
-                        } label: {
-                            Image(systemName: (player.loopA != nil) ? "camera.aperture" : "camera")
-                                .foregroundStyle((player.loopA != nil) ? amber : .white)
-                                .frame(width: 24, height: 24)
-                                .padding(8)
-                                .glassEffect(.regular.interactive(), in: Circle())
-                                .contentShape(Circle())
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .help("Capture, Lossless Clip & Loop (C / ⇧S / L)")
-                        .onHover { hovering in
+                            return items
+                        } onHoverChange: { hovering in
                             controlsHovered = hovering
                             if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
                         }
@@ -9723,7 +10434,7 @@ struct Screening: View {
 
                 MovieSurface(surface: player.surface, inPiP: player.inPiP)
                     .ignoresSafeArea()
-                    .opacity(player.ready && !player.inPiP && !player.inAirPlayVideo && !player.inChromecast ? 1 : 0)
+                    .opacity(player.ready && !player.inAirPlayVideo && !player.inChromecast ? 1 : 0)
                     .animation(.easeOut(duration: 0.22), value: player.ready)
                 if player.nativeAppleHDRActive && !player.inPiP && !player.inAirPlayVideo && !player.inChromecast {
                     NativeHDRSurface(
@@ -9778,6 +10489,7 @@ struct Screening: View {
                 }
 
                 if player.inPiP {
+                    Color.black.ignoresSafeArea()
                     pipOverlay
                 } else if player.inAirPlayVideo {
                     airPlayOverlay
@@ -9838,33 +10550,123 @@ struct Screening: View {
         } message: {
             Text("Open the same video on both Macs and enter the host's local or Tailscale IP:Port.")
         }
+        .sheet(isPresented: $eqSheetOpen) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("10-Band Equalizer", systemImage: "slider.vertical.3")
+                            .font(.title3.bold())
+                            .foregroundStyle(amber)
+                        Text(player.currentAudioDeviceName.isEmpty ? "Saved per output device" : "Saved for \(player.currentAudioDeviceName)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Menu("Presets") {
+                        ForEach(GraphicEQStore.presets, id: \.name) { preset in
+                            Button(preset.name) {
+                                player.applyEQPreset(preset.bands, name: preset.name)
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    Button("Done") { eqSheetOpen = false }
+                        .keyboardShortcut(.cancelAction)
+                }
+
+                VStack(spacing: 7) {
+                    ForEach(0..<10, id: \.self) { idx in
+                        HStack(spacing: 10) {
+                            Text(GraphicEQStore.labels[idx])
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, alignment: .trailing)
+                            LiquidSlider(
+                                value: Binding(
+                                    get: { player.eqBands[idx] },
+                                    set: { player.setEQBand(idx, gain: $0) }
+                                ),
+                                range: -12...12,
+                                step: 0.5,
+                                stops: [0],
+                                trackHeight: 4
+                            )
+                            Text(String(format: "%+.1f", player.eqBands[idx]))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(abs(player.eqBands[idx]) >= 0.1 ? amber : .secondary)
+                                .frame(width: 38, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+            .padding(20)
+            .frame(width: 440)
+            .preferredColorScheme(.dark)
+            .tint(.orange)
+        }
         .sheet(isPresented: $couchRemoteSheetOpen) {
             CouchRemoteSheet(remote: player.couchRemote) {
                 couchRemoteSheetOpen = false
             }
         }
         .sheet(isPresented: $player.showRecapSheet) {
-            VStack(alignment: .leading, spacing: 14) {
+            let bulletLines: [String] = player.aiRecapText
+                .split(whereSeparator: \.isNewline)
+                .map { raw in
+                    var line = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                    line = line.replacingOccurrences(of: #"^(?:[-*•]+|\d+[.)])\s+"#, with: "", options: .regularExpression)
+                    return line
+                }
+                .filter { !$0.isEmpty }
+            VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Label("Catch Me Up (Spoiler-Free)", systemImage: "sparkles")
+                    Label("Catch Me Up", systemImage: "sparkles")
                         .font(.title3.bold())
                         .foregroundStyle(amber)
+                    Text("Spoiler-Free")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.08), in: Capsule())
                     Spacer()
                     Button("Done") { player.showRecapSheet = false }
                         .keyboardShortcut(.cancelAction)
                 }
                 ScrollView {
-                    Text(player.aiRecapText)
-                        .font(.body)
-                        .lineSpacing(4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: 12) {
+                        if bulletLines.count <= 1 {
+                            Text((try? AttributedString(markdown: bulletLines.first ?? player.aiRecapText)) ?? AttributedString(player.aiRecapText))
+                                .font(.body)
+                                .lineSpacing(4)
+                                .foregroundStyle(.white.opacity(0.92))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        } else {
+                            ForEach(Array(bulletLines.enumerated()), id: \.offset) { _, item in
+                                HStack(alignment: .top, spacing: 10) {
+                                    Circle()
+                                        .fill(amber)
+                                        .frame(width: 6, height: 6)
+                                        .padding(.top, 7)
+                                    Text((try? AttributedString(markdown: item)) ?? AttributedString(item))
+                                        .font(.body)
+                                        .lineSpacing(3.5)
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
                 }
             }
-            .padding(20)
-            .frame(width: 460, height: 280)
+            .padding(22)
+            .frame(width: 480, height: 290)
             .preferredColorScheme(.dark)
             .tint(.orange)
+            .onAppear { dialogueSearchOpen = false }
         }
         .focusable().focusEffectDisabled().focused($focused)
         .onContinuousHover { phase in
@@ -9961,6 +10763,13 @@ struct Screening: View {
             evaluateAutoPiP()
         }
         .onKeyPress { key in
+            if dialogueSearchOpen || dialogueFieldFocused || joinPartyOpen {
+                if key.key == .escape {
+                    dialogueSearchOpen = false
+                    return .handled
+                }
+                return .ignored
+            }
             showHUD()
             switch key.key {
             case .space: return .handled // Handled by keyMonitor for Tap = Play/Pause & Hold = 2× Speed
@@ -10056,7 +10865,8 @@ struct Screening: View {
                     let isRepeat = event.isARepeat
                     let winNum = event.windowNumber
                     let consumed = MainActor.assumeIsolated { () -> Bool in
-                        guard let targetWin = player.surface.window,
+                        guard !dialogueSearchOpen, !dialogueFieldFocused, !joinPartyOpen,
+                              let targetWin = player.mainWindow,
                               winNum == targetWin.windowNumber,
                               !(targetWin.firstResponder is NSTextView) else { return false }
                         if isDown {

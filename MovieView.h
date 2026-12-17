@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <CoreVideo/CoreVideo.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -95,6 +96,27 @@ enableBitstream:(BOOL)enableBitstream
 
 /// Applies a localized bottom 0..14% shadow-toe lift (0.0 off .. 0.06 max) for bright-room SDR projectors.
 - (void)setShadowToeLift:(double)lift;
+
+/// Returns smoothed active-frame chroma saturation (0.0 monochrome .. 1.0 vivid), or -1 if unavailable.
+- (double)currentFrameAverageChroma;
+
+/// Enables or disables 3Hz lightweight frame luminance/chroma sampling (only needed for HDR anti-glare or B&W check).
+- (void)setFrameAnalysisEnabled:(BOOL)enabled;
+
+/// Avoids IOSurface/FBO reallocation on every pixel during live PiP corner dragging for 120fps smooth resize.
+- (void)setLiveResizing:(BOOL)resizing;
+
+/// Pins macOS ProMotion CADisplayLink to an exact integer multiple of the movie's FPS (e.g. 24p -> 120Hz).
+- (void)setPreferredVideoFPS:(double)fps;
+
+/// Renders one fresh frame at the current view bounds and invokes completion on the main queue.
+- (void)renderNextFrameWithCompletion:(void (^)(void))completion;
+
+/// Streams cropped zero-copy GPU CVPixelBuffer frames for Apple's native AVPictureInPictureController.
+- (void)setPiPFrameHandler:(nullable void (^)(CVPixelBufferRef pixelBuffer))handler;
+
+/// Updates crisp CoreText subtitles composited onto native PiP frames (empty string clears).
+- (void)setPiPSubtitleText:(NSString *)text italic:(BOOL)italic backdrop:(BOOL)backdrop fontDesign:(NSString *)fontDesign;
 
 /// Tears down the Metal/IOSurface bridge, render context, and mpv handle cleanly.
 - (void)shutdown;

@@ -28,6 +28,8 @@ struct Film: Identifiable, Hashable, Sendable {
     let addedDate: Date
     let remoteTMDBID: Int?
     let remoteDuration: Double?
+    let remoteServerID: UUID?
+    let remoteItemID: String?
     let sourceName: String?
     let bdmvRoot: URL?
     let dvdRoot: URL?
@@ -81,6 +83,8 @@ struct Film: Identifiable, Hashable, Sendable {
         addedDate = vals?.addedToDirectoryDate ?? vals?.creationDate ?? vals?.contentModificationDate ?? .distantPast
         remoteTMDBID = nil
         remoteDuration = nil
+        remoteServerID = nil
+        remoteItemID = nil
         sourceName = nil
         bdmvRoot = nil
         dvdRoot = nil
@@ -104,6 +108,8 @@ struct Film: Identifiable, Hashable, Sendable {
         addedDate = vals?.addedToDirectoryDate ?? vals?.creationDate ?? vals?.contentModificationDate ?? .distantPast
         remoteTMDBID = nil
         remoteDuration = titles.first?.duration
+        remoteServerID = nil
+        remoteItemID = nil
         sourceName = "Blu-ray"
         bdmvRoot = bluRayRoot
         dvdRoot = nil
@@ -125,6 +131,8 @@ struct Film: Identifiable, Hashable, Sendable {
         addedDate = vals?.addedToDirectoryDate ?? vals?.creationDate ?? vals?.contentModificationDate ?? .distantPast
         remoteTMDBID = nil
         remoteDuration = nil
+        remoteServerID = nil
+        remoteItemID = nil
         sourceName = "DVD"
         bdmvRoot = nil
         self.dvdRoot = dvdRoot
@@ -133,7 +141,8 @@ struct Film: Identifiable, Hashable, Sendable {
     }
 
     init(remoteURL: URL, title: String, year: String = "", season: Int? = nil, episode: Int? = nil,
-         addedDate: Date = .distantPast, tmdbID: Int? = nil, duration: Double? = nil, sourceName: String? = nil) {
+         addedDate: Date = .distantPast, tmdbID: Int? = nil, duration: Double? = nil,
+         serverID: UUID? = nil, itemID: String? = nil, sourceName: String? = nil) {
         self.url = remoteURL
         if season == nil && episode == nil && year.isEmpty {
             let parsed = Self.parseFilename(title.isEmpty ? remoteURL.deletingPathExtension().lastPathComponent : title)
@@ -150,6 +159,8 @@ struct Film: Identifiable, Hashable, Sendable {
         self.addedDate = addedDate
         self.remoteTMDBID = tmdbID
         self.remoteDuration = duration
+        self.remoteServerID = serverID
+        self.remoteItemID = itemID
         self.sourceName = sourceName
         self.bdmvRoot = nil
         self.dvdRoot = nil
@@ -374,6 +385,8 @@ actor MediaServerClient {
                 episode: isEpisode ? item.IndexNumber : nil,
                 tmdbID: tmdb,
                 duration: duration,
+                serverID: server.id,
+                itemID: item.Id,
                 sourceName: source
             ))
         }
@@ -395,6 +408,7 @@ actor MediaServerClient {
                         struct Part: Decodable { let key: String? }
                         let Part: [Part]?
                     }
+                    let ratingKey: String?
                     let title: String?
                     let grandparentTitle: String?
                     let parentIndex: Int?
@@ -444,6 +458,8 @@ actor MediaServerClient {
                     episode: isEpisode ? item.index : nil,
                     tmdbID: nil,
                     duration: item.duration.map { Double($0) / 1000.0 },
+                    serverID: server.id,
+                    itemID: item.ratingKey,
                     sourceName: source
                 ))
             }
@@ -546,6 +562,9 @@ struct Match: Codable {
     var collection_id: Int?
     var collection_name: String?
     var collection_checked: Bool?
+    var has_mid_credits: Bool?
+    var has_post_credits: Bool?
+    var stingers_checked: Bool?
 
     var genreNames: [String] {
         if let genres, !genres.isEmpty {
@@ -675,8 +694,26 @@ actor Artwork {
         return (path, true)
     }
 
-    /// Fetches genres, director/creator, top cast, official YouTube trailer, and TMDB franchise collection in a single request.
-    private func fetchDetails(id: Int, movie: Bool, token: String) async -> (overview: String?, genres: [String]?, director: String?, cast: [String]?, trailer: String?, collectionID: Int?, collectionName: String?, checked: Bool) {
+    private struct TMDBDetailsPayload {
+        let overview: String?
+        let genres: [String]?
+        let director: String?
+        let cast: [String]?
+        let trailer: String?
+        let collectionID: Int?
+        let collectionName: String?
+        let hasMidCredits: Bool
+        let hasPostCredits: Bool
+        let checked: Bool
+
+        static let empty = TMDBDetailsPayload(
+            overview: nil, genres: nil, director: nil, cast: nil, trailer: nil,
+            collectionID: nil, collectionName: nil, hasMidCredits: false, hasPostCredits: false, checked: false
+        )
+    }
+
+    /// Fetches genres, director/creator, top cast, trailer, collection, and mid/post-credits keywords in one request.
+    private func fetchDetails(id: Int, movie: Bool, token: String) async -> TMDBDetailsPayload {
         struct Details: Decodable {
             struct Genre: Decodable { let name: String }
             struct Creator: Decodable { let name: String }
@@ -690,22 +727,28 @@ actor Artwork {
                 struct Item: Decodable { let key: String; let site: String?; let type: String?; let official: Bool? }
                 let results: [Item]?
             }
+            struct KeywordWrap: Decodable {
+                struct Tag: Decodable { let id: Int; let name: String }
+                let keywords: [Tag]?
+                let results: [Tag]?
+            }
             let overview: String?
             let genres: [Genre]?
             let created_by: [Creator]?
             let belongs_to_collection: Collection?
             let credits: Credits?
             let videos: Videos?
+            let keywords: KeywordWrap?
         }
         guard !token.isEmpty,
-              let url = URL(string: "https://api.themoviedb.org/3/\(movie ? "movie" : "tv")/\(id)?append_to_response=credits,videos")
-        else { return (nil, nil, nil, nil, nil, nil, nil, false) }
+              let url = URL(string: "https://api.themoviedb.org/3/\(movie ? "movie" : "tv")/\(id)?append_to_response=credits,videos,keywords")
+        else { return .empty }
         var request = URLRequest(url: url)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let details = try? JSONDecoder().decode(Details.self, from: data)
-        else { return (nil, nil, nil, nil, nil, nil, nil, false) }
+        else { return .empty }
 
         let names = (details.genres ?? []).map { $0.name == "Science Fiction" ? "Sci-Fi" : $0.name }
         let director: String? = movie
@@ -717,7 +760,23 @@ actor Artwork {
             ?? ytVideos.first(where: { $0.type == "Trailer" })?.key
             ?? ytVideos.first?.key
         let ov = (details.overview ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (ov.isEmpty ? nil : ov, names, director, cast.isEmpty ? nil : Array(cast), trailer, details.belongs_to_collection?.id, details.belongs_to_collection?.name, true)
+
+        let tags = (details.keywords?.keywords ?? []) + (details.keywords?.results ?? [])
+        let hasMid = tags.contains { $0.id == 179431 || $0.name.lowercased() == "duringcreditsstinger" }
+        let hasPost = tags.contains { $0.id == 179430 || $0.name.lowercased() == "aftercreditsstinger" }
+
+        return TMDBDetailsPayload(
+            overview: ov.isEmpty ? nil : ov,
+            genres: names,
+            director: director,
+            cast: cast.isEmpty ? nil : Array(cast),
+            trailer: trailer,
+            collectionID: details.belongs_to_collection?.id,
+            collectionName: details.belongs_to_collection?.name,
+            hasMidCredits: hasMid,
+            hasPostCredits: hasPost,
+            checked: true
+        )
     }
 
     private func overlayLocalSidecar(_ base: Match?, film: Film) -> Match? {
@@ -747,10 +806,9 @@ actor Artwork {
                     changed = true
                 }
             }
-            if ((hit.genreNames.isEmpty && hit.details_checked != true) || hit.credits_checked != true || (movie && hit.collection_checked != true)), !token.isEmpty {
+            if ((hit.genreNames.isEmpty && hit.details_checked != true) || hit.credits_checked != true || (movie && (hit.collection_checked != true || hit.stingers_checked != true))), !token.isEmpty {
                 let details = await fetchDetails(id: hit.id, movie: movie, token: token)
                 if details.checked {
-                    if (hit.overview ?? "").isEmpty, let ov = details.overview { hit.overview = ov }
                     if (hit.overview ?? "").isEmpty, let ov = details.overview { hit.overview = ov }
             if hit.genreNames.isEmpty { hit.genres = details.genres }
                     hit.director = details.director
@@ -761,6 +819,9 @@ actor Artwork {
                     hit.details_checked = true
                     hit.credits_checked = true
                     hit.collection_checked = true
+                    hit.has_mid_credits = details.hasMidCredits
+                    hit.has_post_credits = details.hasPostCredits
+                    hit.stingers_checked = true
                     changed = true
                 }
             }
@@ -811,6 +872,9 @@ actor Artwork {
             hit.details_checked = true
             hit.credits_checked = true
             hit.collection_checked = true
+            hit.has_mid_credits = details.hasMidCredits
+            hit.has_post_credits = details.hasPostCredits
+            hit.stingers_checked = true
         }
         try JSONEncoder().encode(hit).write(to: file, options: .atomic)
         return overlayLocalSidecar(hit, film: film)

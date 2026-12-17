@@ -1067,6 +1067,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
     }
 
     func seek(to seconds: Double) {
+        invalidateProducer()
         queue.async {
             guard self.running else { return }
             let target = max(0, seconds)
