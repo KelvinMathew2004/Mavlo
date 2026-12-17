@@ -3,7 +3,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /**
- * Native Metal-backed video surface for Defuse.
+ * Native Metal-backed video surface for Mavlo.
  * Bridges libmpv's 16-bit half-float output via a zero-copy IOSurface into a
  * triple-buffered CAMetalLayer with real CAEDRMetadata (HDR10 / HDR10+ / DV RPU / HLG)
  * and GPU-accelerated Gaussian ambient glow.
@@ -41,6 +41,15 @@ enableBitstream:(BOOL)enableBitstream
                             isHLG:(BOOL)isHLG
     NS_SWIFT_NAME(setHDRMetadata(minLuma:maxLuma:isHLG:));
 
+/// Passes full SMPTE ST 2086 mastering display primaries/luminance (24 bytes) and CTA 861.3
+/// MaxCLL/MaxFALL (4 bytes) directly into Apple's CAEDRMetadata Display Engine.
+- (void)setHDRMasteringDisplayInfo:(nullable NSData *)displayInfo
+                  contentLightInfo:(nullable NSData *)contentInfo
+                           minLuma:(double)minLuma
+                           maxLuma:(double)maxLuma
+                             isHLG:(BOOL)isHLG
+    NS_SWIFT_NAME(setHDRMastering(displayInfo:contentInfo:minLuma:maxLuma:isHLG:));
+
 /// Updates live scene-adaptive HDR10+ / Dolby Vision RPU luminance metadata & subtle Metal tone shaping.
 - (void)setDynamicHDRMetadataWithMinLuma:(double)minLuma
                                  maxLuma:(double)maxLuma
@@ -49,10 +58,16 @@ enableBitstream:(BOOL)enableBitstream
                                    isHLG:(BOOL)isHLG
     NS_SWIFT_NAME(setDynamicHDRMetadata(minLuma:maxLuma:scenePeak:dynamicGain:isHLG:));
 
-/// Enables or disables lightweight downscaled frame capture for on-device Vision speaker tracking.
+/// Enables or disables native Apple Silicon MetalFX (MTLFXSpatialScaler) hardware upscaling.
+- (void)setMetalFXEnabled:(BOOL)enabled
+              sourceWidth:(int)sourceWidth
+             sourceHeight:(int)sourceHeight
+    NS_SWIFT_NAME(setMetalFX(enabled:sourceWidth:sourceHeight:));
+
+/// Enables or disables lightweight downscaled 25 Hz frame capture for CoreML / Vision speaker tracking.
 - (void)setSpeakerTrackingEnabled:(BOOL)enabled;
 
-/// Returns the latest downscaled active-picture BGRA8 video frame for Vision face/lip analysis.
+/// Returns the latest downscaled active-picture BGRA8 video frame for CoreML / Vision face & lip analysis.
 - (nullable CGImageRef)copyCurrentVideoSnapshot CF_RETURNS_RETAINED;
 
 /// Dispatches an asynchronous mpv command array (e.g. @[@"cycle", @"pause"]).

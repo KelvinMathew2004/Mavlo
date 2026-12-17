@@ -23,8 +23,32 @@ static void *lookupGLProc(void *ctx, const char *name) {
     return dlsym(RTLD_DEFAULT, name);
 }
 
+// Runtime protocols for Apple Silicon MetalFX (loaded dynamically via dlopen so no extra linker flags are needed).
+@protocol DefuseMTLFXSpatialScalerDescriptor <NSObject>
+@property (nonatomic) NSUInteger inputWidth;
+@property (nonatomic) NSUInteger inputHeight;
+@property (nonatomic) NSUInteger outputWidth;
+@property (nonatomic) NSUInteger outputHeight;
+@property (nonatomic) MTLPixelFormat colorTextureFormat;
+@property (nonatomic) MTLPixelFormat outputTextureFormat;
+@property (nonatomic) NSInteger colorProcessingMode;
+- (nullable id)newSpatialScalerWithDevice:(id<MTLDevice>)device;
+@end
+
+@protocol DefuseMTLFXSpatialScaler <NSObject>
+@property (nonatomic, retain, nullable) id<MTLTexture> colorTexture;
+@property (nonatomic, retain, nullable) id<MTLTexture> outputTexture;
+@property (nonatomic) NSUInteger inputContentWidth;
+@property (nonatomic) NSUInteger inputContentHeight;
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+@end
+
 @interface MovieView ()
 - (void)scheduleRender;
+- (void)updateLayerColorSpaceAndMetadata;
+- (void)destroyIOSurfaceBridge;
+- (BOOL)ensureIOSurfaceWidth:(int)w height:(int)h;
+- (BOOL)ensureSnapshotTexture;
 @end
 
 static void mpvRedrawCallback(void *ctx) {
@@ -32,7 +56,7 @@ static void mpvRedrawCallback(void *ctx) {
     [view scheduleRender];
 }
 
-// Uniform payload shared by the Metal passthrough, extract, blur, and composite shaders.
+// Uniform payload shared by the Metal passthrough, extract, blur, snapshot, and composite shaders.
 typedef struct {
     float rect[4];       // active movie rect in normalized [0..1] UV space (x, y, w, h)
     float step[2];       // separable Gaussian blur texel step
@@ -193,6 +217,18 @@ static NSString *const kMetalShadersSource =
     id<MTLTexture> blurB2;
     id<MTLTexture> snapshotTex;
 
+    BOOL metalFXAvailable;
+    BOOL metalFXEnabled;
+    int videoSourceWidth;
+    int videoSourceHeight;
+    id<DefuseMTLFXSpatialScaler> spatialScaler;
+    id<MTLTexture> metalFXOutTex;
+    int metalFXInW;
+    int metalFXInH;
+    int metalFXOutW;
+    int metalFXOutH;
+    BOOL metalFXIsHDR;
+
     BOOL ambientEnabled;
     float ambientBrightness;
     float ambientSpread;
@@ -204,6 +240,8 @@ static NSString *const kMetalShadersSource =
     double hdrMinLuma;
     double hdrMaxLuma;
     BOOL hdrIsHLG;
+    NSData *hdrDisplayInfo;
+    NSData *hdrContentInfo;
 
     dispatch_queue_t renderQueue;
     atomic_bool renderPending;
@@ -241,7 +279,7 @@ static NSString *const kMetalShadersSource =
     hdrMinLuma = 0.005;
     hdrMaxLuma = 1000.0;
 
-    renderQueue = dispatch_queue_create("com.defuse.metal.render", DISPATCH_QUEUE_SERIAL);
+    renderQueue = dispatch_queue_create("com.mavlo.metal.render", DISPATCH_QUEUE_SERIAL);
     atomic_init(&renderPending, false);
     atomic_init(&shuttingDown, false);
     atomic_init(&speakerTrackingEnabled, false);
@@ -322,7 +360,7 @@ static NSString *const kMetalShadersSource =
     [CATransaction commit];
 }
 
-#pragma mark - Metal Pipeline Setup
+#pragma mark - Metal Pipeline & MetalFX Setup
 
 - (id<MTLTexture>)makeBlurTextureWidth:(NSUInteger)w height:(NSUInteger)h {
     if (!metalDevice) return nil;
@@ -373,9 +411,83 @@ static NSString *const kMetalShadersSource =
     blurA2 = [self makeBlurTextureWidth:192 height:108];
     blurB1 = [self makeBlurTextureWidth:64 height:36];
     blurB2 = [self makeBlurTextureWidth:64 height:36];
+
+    void *mfxHandle = dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY);
+    if (mfxHandle && NSClassFromString(@"MTLFXSpatialScalerDescriptor") != Nil) {
+        metalFXAvailable = YES;
+    }
 }
 
-#pragma mark - Color Space & Dynamic EDR Metadata
+- (void)setMetalFXEnabled:(BOOL)enabled sourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight {
+    dispatch_async(renderQueue, ^{
+        self->metalFXEnabled = enabled;
+        self->videoSourceWidth = sourceWidth;
+        self->videoSourceHeight = sourceHeight;
+        if (!enabled) {
+            self->spatialScaler = nil;
+            self->metalFXOutTex = nil;
+            self->metalFXInW = 0;
+            self->metalFXInH = 0;
+            self->metalFXOutW = 0;
+            self->metalFXOutH = 0;
+        }
+    });
+    [self scheduleRender];
+}
+
+- (BOOL)ensureMetalFXInputW:(int)inW inputH:(int)inH outputW:(int)outW outputH:(int)outH isHDR:(BOOL)isHDR {
+    if (!metalFXAvailable || !metalDevice) return NO;
+    if (spatialScaler && metalFXOutTex &&
+        metalFXInW == inW && metalFXInH == inH &&
+        metalFXOutW == outW && metalFXOutH == outH &&
+        metalFXIsHDR == isHDR) {
+        return YES;
+    }
+
+    Class descCls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+    if (!descCls) return NO;
+
+    id<DefuseMTLFXSpatialScalerDescriptor> desc = [[descCls alloc] init];
+    desc.inputWidth = (NSUInteger)inW;
+    desc.inputHeight = (NSUInteger)inH;
+    desc.outputWidth = (NSUInteger)outW;
+    desc.outputHeight = (NSUInteger)outH;
+    desc.colorTextureFormat = MTLPixelFormatRGBA16Float;
+    desc.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    // 2 = MTLFXSpatialScalerColorProcessingModeHDR, 0 = MTLFXSpatialScalerColorProcessingModePerceptual
+    desc.colorProcessingMode = isHDR ? 2 : 0;
+
+    id scalerObj = [desc newSpatialScalerWithDevice:metalDevice];
+    if (!scalerObj) {
+        spatialScaler = nil;
+        metalFXOutTex = nil;
+        return NO;
+    }
+
+    MTLTextureDescriptor *outDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                       width:(NSUInteger)outW
+                                                                                      height:(NSUInteger)outH
+                                                                                   mipmapped:NO];
+    outDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    outDesc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> outTex = [metalDevice newTextureWithDescriptor:outDesc];
+    if (!outTex) {
+        spatialScaler = nil;
+        metalFXOutTex = nil;
+        return NO;
+    }
+
+    spatialScaler = (id<DefuseMTLFXSpatialScaler>)scalerObj;
+    metalFXOutTex = outTex;
+    metalFXInW = inW;
+    metalFXInH = inH;
+    metalFXOutW = outW;
+    metalFXOutH = outH;
+    metalFXIsHDR = isHDR;
+    return YES;
+}
+
+#pragma mark - Color Space, EDR Metadata & Ambient Configuration
 
 - (void)updateLayerColorSpaceAndMetadata {
     CAMetalLayer *layer = [self metalLayer];
@@ -400,11 +512,19 @@ static NSString *const kMetalShadersSource =
         if (edrEnabled && hdrIsHLG) {
             layer.EDRMetadata = [CAEDRMetadata HLGMetadata];
         } else if (edrEnabled && colorSpacePQ) {
-            float minL = (float)fmax(0.0, fmin(10.0, hdrMinLuma));
-            float maxL = (float)fmax(100.0, fmin(10000.0, hdrMaxLuma));
-            layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:minL
-                                                                maxLuminance:maxL
-                                                          opticalOutputScale:10000.0f];
+            // For normalized ITUR_2100_PQ, 1.0 represents 10,000 nits.
+            if (hdrDisplayInfo && hdrDisplayInfo.length == 24) {
+                NSData *content = (hdrContentInfo && hdrContentInfo.length == 4) ? hdrContentInfo : nil;
+                layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:hdrDisplayInfo
+                                                                    contentInfo:content
+                                                             opticalOutputScale:10000.0f];
+            } else {
+                float minL = (float)fmax(0.0, fmin(10.0, hdrMinLuma));
+                float maxL = (float)fmax(100.0, fmin(10000.0, hdrMaxLuma));
+                layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:minL
+                                                                    maxLuminance:maxL
+                                                              opticalOutputScale:10000.0f];
+            }
         } else {
             layer.EDRMetadata = nil;
         }
@@ -412,41 +532,60 @@ static NSString *const kMetalShadersSource =
 }
 
 - (void)setAmbientEnabled:(BOOL)enabled brightness:(double)brightness spread:(double)spread {
-    float clampedB = (float)fmax(0.0, fmin(2.0, brightness));
-    float clampedS = (float)fmax(0.15, fmin(2.0, spread));
+    float b = (float)fmax(0.0, fmin(2.0, brightness));
+    float s = (float)fmax(0.15, fmin(2.0, spread));
     dispatch_async(renderQueue, ^{
         self->ambientEnabled = enabled;
-        self->ambientBrightness = clampedB;
-        self->ambientSpread = clampedS;
+        self->ambientBrightness = b;
+        self->ambientSpread = s;
     });
     [self scheduleRender];
 }
 
 - (void)setEDREnabled:(BOOL)enabled {
-    if (edrEnabled == enabled) return;
-    edrEnabled = enabled;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->edrEnabled == enabled) return;
+        self->edrEnabled = enabled;
         [self updateLayerColorSpaceAndMetadata];
         [self scheduleRender];
     });
 }
 
 - (void)setColorSpacePQ:(BOOL)pq wideGamut:(BOOL)wide {
-    if (colorSpacePQ == pq && wideGamut == wide) return;
-    colorSpacePQ = pq;
-    wideGamut = wide;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->colorSpacePQ == pq && self->wideGamut == wide) return;
+        self->colorSpacePQ = pq;
+        self->wideGamut = wide;
         [self updateLayerColorSpaceAndMetadata];
         [self scheduleRender];
     });
 }
 
 - (void)setHDRMetadataWithMinLuma:(double)minLuma maxLuma:(double)maxLuma isHLG:(BOOL)isHLG {
-    hdrMinLuma = minLuma;
-    hdrMaxLuma = maxLuma;
-    hdrIsHLG = isHLG;
     dispatch_async(dispatch_get_main_queue(), ^{
+        self->hdrMinLuma = minLuma;
+        self->hdrMaxLuma = maxLuma;
+        self->hdrIsHLG = isHLG;
         [self updateLayerColorSpaceAndMetadata];
+        [self scheduleRender];
+    });
+}
+
+- (void)setHDRMasteringDisplayInfo:(nullable NSData *)displayInfo
+                  contentLightInfo:(nullable NSData *)contentInfo
+                           minLuma:(double)minLuma
+                           maxLuma:(double)maxLuma
+                             isHLG:(BOOL)isHLG {
+    NSData *dispCopy = [displayInfo copy];
+    NSData *contCopy = [contentInfo copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->hdrDisplayInfo = dispCopy;
+        self->hdrContentInfo = contCopy;
+        self->hdrMinLuma = minLuma;
+        self->hdrMaxLuma = maxLuma;
+        self->hdrIsHLG = isHLG;
+        [self updateLayerColorSpaceAndMetadata];
+        [self scheduleRender];
     });
 }
 
@@ -455,31 +594,26 @@ static NSString *const kMetalShadersSource =
                                scenePeak:(double)scenePeak
                              dynamicGain:(double)dynamicGain
                                    isHLG:(BOOL)isHLG {
+    float clampedGain = (float)fmax(0.85, fmin(1.15, dynamicGain));
     double effectivePeak = (scenePeak >= 100.0 && scenePeak <= 10000.0) ? scenePeak : maxLuma;
-    float clampedGain = (float)fmax(0.92, fmin(1.10, dynamicGain));
-    hdrMinLuma = minLuma;
-    hdrMaxLuma = effectivePeak;
-    hdrIsHLG = isHLG;
     dispatch_async(renderQueue, ^{
         self->dynamicSceneGain = clampedGain;
     });
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self updateLayerColorSpaceAndMetadata];
+        BOOL changed = (fabs(self->hdrMinLuma - minLuma) > 0.0005 ||
+                        fabs(self->hdrMaxLuma - effectivePeak) > 15.0 ||
+                        self->hdrIsHLG != isHLG);
+        if (changed) {
+            self->hdrMinLuma = minLuma;
+            self->hdrMaxLuma = effectivePeak;
+            self->hdrIsHLG = isHLG;
+            [self updateLayerColorSpaceAndMetadata];
+        }
+        [self scheduleRender];
     });
 }
 
-- (BOOL)ensureSnapshotTexture {
-    if (snapshotTex) return YES;
-    if (!metalDevice) return NO;
-    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                    width:480
-                                                                                   height:270
-                                                                                mipmapped:NO];
-    desc.usage = MTLTextureUsageRenderTarget;
-    desc.storageMode = MTLStorageModeShared;
-    snapshotTex = [metalDevice newTextureWithDescriptor:desc];
-    return snapshotTex != nil;
-}
+#pragma mark - Speaker Tracking Snapshots
 
 - (void)setSpeakerTrackingEnabled:(BOOL)enabled {
     atomic_store(&speakerTrackingEnabled, enabled);
@@ -489,32 +623,53 @@ static NSString *const kMetalShadersSource =
         latestSnapshotWidth = 0;
         latestSnapshotHeight = 0;
         os_unfair_lock_unlock(&snapshotLock);
+    } else {
+        [self scheduleRender];
     }
 }
 
+- (BOOL)ensureSnapshotTexture {
+    if (!metalDevice) return NO;
+    if (snapshotTex) return YES;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                    width:480
+                                                                                   height:270
+                                                                                mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModeShared;
+    snapshotTex = [metalDevice newTextureWithDescriptor:desc];
+    return snapshotTex != nil;
+}
+
 - (nullable CGImageRef)copyCurrentVideoSnapshot {
-    if (atomic_load(&shuttingDown) || !atomic_load(&speakerTrackingEnabled)) return NULL;
     NSData *data = nil;
-    int w = 0, h = 0;
+    int w = 0;
+    int h = 0;
     os_unfair_lock_lock(&snapshotLock);
     data = latestSnapshotData;
     w = latestSnapshotWidth;
     h = latestSnapshotHeight;
     os_unfair_lock_unlock(&snapshotLock);
+
     if (!data || w <= 0 || h <= 0) return NULL;
+    size_t bpr = (size_t)w * 4;
+    if (data.length < bpr * (size_t)h) return NULL;
 
     CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
     if (!provider) return NULL;
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGBitmapInfo info = (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
-    CGImageRef img = CGImageCreate((size_t)w, (size_t)h, 8, 32, (size_t)w * 4,
-                                   cs, info, provider, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) {
+        CGDataProviderRelease(provider);
+        return NULL;
+    }
+    CGBitmapInfo bitmapInfo = kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst;
+    CGImageRef image = CGImageCreate((size_t)w, (size_t)h, 8, 32, bpr, cs, bitmapInfo, provider, NULL, false, kCGRenderingIntentDefault);
     CGColorSpaceRelease(cs);
     CGDataProviderRelease(provider);
-    return img;
+    return image;
 }
 
-#pragma mark - Zero-Copy 16-Bit IOSurface Bridge
+#pragma mark - IOSurface Bridge
 
 - (void)destroyIOSurfaceBridge {
     if (cglContext) {
@@ -617,10 +772,16 @@ enableBitstream:(BOOL)enableBitstream {
         int result = mpv_set_option_string(player, key.UTF8String, options[key].UTF8String);
         if (result < 0) NSLog(@"Option %@: %s", key, mpv_error_string(result));
     }
-    if (mpv_initialize(player) < 0) return NO;
+    if (mpv_initialize(player) < 0) {
+        mpv_terminate_destroy(player);
+        player = NULL;
+        return NO;
+    }
 
-    // Generalized CoreAudio & Nov/Dec 2026 Apple Silicon Dolby Atmos HDMI bitstream routing.
-    if (enableBitstream) {
+    // Generalized CoreAudio, Apple Silicon Dolby Atmos HDMI bitstream (TrueHD MAT 2.0 768kHz / DD+ Atmos 192kHz),
+    // and conflict-free USB/Thunderbolt DAC coreaudio_exclusive Integer Hog routing.
+    BOOL wantExclusive = enableBitstream || [options[@"audio-exclusive"] isEqualToString:@"yes"];
+    if (wantExclusive) {
         int count = [self read:@"audio-device-list/count"].intValue;
         NSString *exclusiveDevice = nil;
         for (int i = 0; i < count; ++i) {
@@ -638,7 +799,15 @@ enableBitstream:(BOOL)enableBitstream {
             mpv_set_property_string(player, "audio-device", exclusiveDevice.UTF8String);
         }
         mpv_set_property_string(player, "audio-exclusive", "yes");
-        mpv_set_property_string(player, "audio-spdif", "ac3,dts,eac3,truehd,dts-hd");
+        if (enableBitstream) {
+            NSString *spdif = options[@"audio-spdif"];
+            if (spdif.length == 0) spdif = @"ac3,eac3,truehd";
+            mpv_set_property_string(player, "audio-spdif", spdif.UTF8String);
+        } else {
+            // Pure bit-perfect Integer PCM for USB/Thunderbolt DACs.
+            mpv_set_property_string(player, "audio-spdif", "");
+            mpv_set_property_string(player, "audio-format", "no");
+        }
     } else if (audioDevice.length > 0) {
         int count = [self read:@"audio-device-list/count"].intValue;
         for (int i = 0; i < count; ++i) {
@@ -815,19 +984,42 @@ enableBitstream:(BOOL)enableBitstream
         return;
     }
 
-    if (![self ensureIOSurfaceWidth:width height:height]) return;
+    // Determine whether hardware Apple Silicon MetalFX (MTLFXSpatialScaler) should upscale this frame.
+    int renderW = width;
+    int renderH = height;
+    BOOL isHDRFrame = (edrEnabled && (colorSpacePQ || hdrIsHLG));
+    BOOL useMetalFX = NO;
+    if (metalFXEnabled && metalFXAvailable && videoSourceWidth >= 320 && videoSourceHeight >= 180) {
+        double scaleX = (double)width / (double)videoSourceWidth;
+        double scaleY = (double)height / (double)videoSourceHeight;
+        double scale = fmin(scaleX, scaleY);
+        if (scale >= 1.15 && scale <= 4.0) {
+            int candW = ((int)round((double)width / scale)) & ~1;
+            int candH = ((int)round((double)height / scale)) & ~1;
+            if (candW >= 320 && candH >= 180 && candW < width && candH < height &&
+                [self ensureMetalFXInputW:candW inputH:candH outputW:width outputH:height isHDR:isHDRFrame]) {
+                renderW = candW;
+                renderH = candH;
+                useMetalFX = YES;
+            }
+        }
+    }
+
+    if (![self ensureIOSurfaceWidth:renderW height:renderH]) return;
 
     CGLSetCurrentContext(cglContext);
     mpv_render_context_update(renderer);
     int flip = 0;
-    mpv_opengl_fbo target = {.fbo = (int)ioFBO, .w = width, .h = height, .internal_format = GL_RGBA16F};
+    mpv_opengl_fbo target = {.fbo = (int)ioFBO, .w = renderW, .h = renderH, .internal_format = GL_RGBA16F};
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_OPENGL_FBO, &target},
         {MPV_RENDER_PARAM_FLIP_Y, &flip},
         {0}
     };
     mpv_render_context_render(renderer, params);
-    glFinish();
+    // Non-blocking submit: macOS IOSurface synchronizes GPU-side with Metal automatically,
+    // avoiding CPU pipeline stalls on 4K 60fps HDR streams.
+    glFlush();
     CGLSetCurrentContext(NULL);
 
     CAMetalLayer *layer = [self metalLayer];
@@ -837,6 +1029,16 @@ enableBitstream:(BOOL)enableBitstream
 
         id<MTLCommandBuffer> cmdBuf = [commandQueue commandBuffer];
         if (!cmdBuf) return;
+
+        id<MTLTexture> sourceTex = ioMetalTex;
+        if (useMetalFX && spatialScaler && metalFXOutTex) {
+            spatialScaler.colorTexture = ioMetalTex;
+            spatialScaler.outputTexture = metalFXOutTex;
+            spatialScaler.inputContentWidth = (NSUInteger)renderW;
+            spatialScaler.inputContentHeight = (NSUInteger)renderH;
+            [spatialScaler encodeToCommandBuffer:cmdBuf];
+            sourceTex = metalFXOutTex;
+        }
 
         float activeRect[4] = {0.0f, 0.0f, 1.0f, 1.0f};
         [self computeActiveVideoRectForWidth:width height:height outRect:activeRect];
@@ -859,25 +1061,25 @@ enableBitstream:(BOOL)enableBitstream
         u.screenSize[1] = (float)height;
         u.brightness = ambientBrightness;
         u.spread = ambientSpread;
-        u.isHDR = (edrEnabled && (colorSpacePQ || hdrIsHLG)) ? 1.0f : 0.0f;
+        u.isHDR = isHDRFrame ? 1.0f : 0.0f;
         u.dynamicGain = dynamicSceneGain;
 
         if (!useAmbient) {
             [self encodePassWithCommandBuffer:cmdBuf
                                        target:drawable.texture
                                      pipeline:pipePassthrough
-                                         tex0:ioMetalTex
+                                         tex0:sourceTex
                                          tex1:nil
                                          tex2:nil
                                      uniforms:&u];
         } else {
-            [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeExtract tex0:ioMetalTex tex1:nil tex2:nil uniforms:&u];
+            [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeExtract tex0:sourceTex tex1:nil tex2:nil uniforms:&u];
 
             for (int i = 0; i < 2; ++i) {
                 u.step[0] = 1.0f / (float)blurA1.width; u.step[1] = 0.0f;
                 [self encodePassWithCommandBuffer:cmdBuf target:blurA2 pipeline:pipeBlur tex0:blurA1 tex1:nil tex2:nil uniforms:&u];
                 u.step[0] = 0.0f; u.step[1] = 1.0f / (float)blurA1.height;
-                [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeBlur tex0:blurB1 ? blurA2 : blurA2 tex1:nil tex2:nil uniforms:&u];
+                [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeBlur tex0:blurA2 tex1:nil tex2:nil uniforms:&u];
             }
 
             for (int i = 0; i < 3; ++i) {
@@ -891,22 +1093,24 @@ enableBitstream:(BOOL)enableBitstream
             [self encodePassWithCommandBuffer:cmdBuf
                                        target:drawable.texture
                                      pipeline:pipeCompose
-                                         tex0:ioMetalTex
+                                         tex0:sourceTex
                                          tex1:blurA1
                                          tex2:blurB1
                                      uniforms:&u];
         }
 
+        // Capture downscaled active-picture BGRA8 snapshots at ~25 Hz (0.038 s) so CoreML LR-ASD
+        // and Vision AV-Synchrony receive native 25 fps temporal mouth sequences.
         double now = CACurrentMediaTime();
         if (atomic_load(&speakerTrackingEnabled) &&
             pipeSnapshot &&
             !atomic_load(&snapshotInFlight) &&
-            (now - lastSnapshotTime >= 0.125) &&
+            (now - lastSnapshotTime >= 0.038) &&
             [self ensureSnapshotTexture]) {
             [self encodePassWithCommandBuffer:cmdBuf
                                        target:snapshotTex
                                      pipeline:pipeSnapshot
-                                         tex0:ioMetalTex
+                                         tex0:sourceTex
                                          tex1:nil
                                          tex2:nil
                                      uniforms:&u];
@@ -995,6 +1199,8 @@ enableBitstream:(BOOL)enableBitstream
                 CGLSetCurrentContext(NULL);
             }
             self->snapshotTex = nil;
+            self->spatialScaler = nil;
+            self->metalFXOutTex = nil;
             [self destroyIOSurfaceBridge];
             if (self->cglContext) {
                 CGLDestroyContext(self->cglContext);

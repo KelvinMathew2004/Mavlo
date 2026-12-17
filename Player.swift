@@ -2,7 +2,7 @@ import CoreSpotlight
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Indexes Defuse's library in macOS Spotlight (⌘Space) and removes entries when titles are deleted.
+/// Indexes Mavlo's library in macOS Spotlight (⌘Space) and removes entries when titles are deleted.
 private enum SpotlightIndexer {
     static func index(films: [Film], info: [String: Match]) {
         guard CSSearchableIndex.isIndexingAvailable() else { return }
@@ -25,7 +25,7 @@ private enum SpotlightIndexer {
             if let thumb = try? Data(contentsOf: film.frame) {
                 attrs.thumbnailData = thumb
             }
-            let item = CSSearchableItem(uniqueIdentifier: film.id, domainIdentifier: "com.defuse.library", attributeSet: attrs)
+            let item = CSSearchableItem(uniqueIdentifier: film.id, domainIdentifier: "com.mavlo.library", attributeSet: attrs)
             items.append(item)
         }
         CSSearchableIndex.default().indexSearchableItems(items)
@@ -39,13 +39,56 @@ private enum SpotlightIndexer {
 
 /// Automatically inspects connected displays (including mirrored HDMI projectors/TVs) and
 /// CoreAudio/Audio MIDI devices so playback adapts to the active hardware without manual steps.
+enum DisplayClass: String, Sendable {
+    case projector = "Projector"
+    case hdrTV = "HDR TV"
+    case xdrBuiltIn = "XDR"
+    case sdrExternal = "External"
+    case builtInSDR = "Built-In"
+
+    @MainActor
+    static func detect(displayID: CGDirectDisplayID,
+                       screen: NSScreen?,
+                       pixelWidth: Int,
+                       pixelHeight: Int,
+                       potentialEDR: Double) -> DisplayClass {
+        let isExternal = CGDisplayIsBuiltin(displayID) == 0
+        if !isExternal {
+            return potentialEDR >= 1.5 ? .xdrBuiltIn : .builtInSDR
+        }
+        let name = (screen?.localizedName ?? "").lowercased()
+        let projectorTokens = [
+            "epson", "710ui", "eb-", "eh-", "ls12000", "ls11000", "benq", "optoma", "jvc",
+            "xgimi", "valerion", "formovie", "awol", "hisense laser", "projector", "vpl-",
+            "viewsonic", "anker", "nebula", "jmgo", "dangbei", "wuxga"
+        ]
+        if projectorTokens.contains(where: { name.contains($0) }) {
+            return .projector
+        }
+        // Physical diagonal size in mm from EDID (> 1400mm on SDR external strongly indicates a projection screen),
+        // and 1920x1200 (WUXGA) via HDMI (even when routed through a soundbar like an Onn 5.1.2) is a classic UST projector timing.
+        let mm = CGDisplayScreenSize(displayID)
+        let diagMM = hypot(mm.width, mm.height)
+        if potentialEDR < 1.4 && (diagMM >= 1400 || (pixelWidth == 1920 && pixelHeight == 1200)) {
+            return .projector
+        }
+        if potentialEDR >= 1.4 {
+            return .hdrTV
+        }
+        return .sdrExternal
+    }
+}
+
 enum AutomaticDeviceEnvironment {
     struct DisplaySnapshot: Sendable {
         let displayID: CGDirectDisplayID
+        let displayName: String
+        let displayClass: DisplayClass
         let isExternal: Bool
         let isMirroredToExternal: Bool
         let pixelWidth: Int
         let pixelHeight: Int
+        let refreshRate: Double
         let supportsP3: Bool
         let currentEDR: Double
         let potentialEDR: Double
@@ -87,16 +130,27 @@ enum AutomaticDeviceEnvironment {
         let activeMode = CGDisplayCopyDisplayMode(targetID)
         let pixelWidth = activeMode?.pixelWidth ?? Int(CGDisplayPixelsWide(targetID))
         let pixelHeight = activeMode?.pixelHeight ?? Int(CGDisplayPixelsHigh(targetID))
+        let refreshRate = activeMode?.refreshRate ?? 60.0
         let supportsP3 = matchedScreen?.colorSpace?.cgColorSpace?.isWideGamutRGB ?? false
         let currentEDR = Double(matchedScreen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
         let potentialEDR = Double(matchedScreen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let dClass = DisplayClass.detect(
+            displayID: targetID,
+            screen: matchedScreen,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            potentialEDR: potentialEDR
+        )
 
         return DisplaySnapshot(
             displayID: targetID,
+            displayName: matchedScreen?.localizedName ?? dClass.rawValue,
+            displayClass: dClass,
             isExternal: CGDisplayIsBuiltin(targetID) == 0,
             isMirroredToExternal: mirroredToExternal,
             pixelWidth: pixelWidth,
             pixelHeight: pixelHeight,
+            refreshRate: refreshRate,
             supportsP3: supportsP3,
             currentEDR: currentEDR,
             potentialEDR: potentialEDR
@@ -111,12 +165,12 @@ enum AutomaticDeviceEnvironment {
             preferredDeviceName: defaults.string(forKey: "preferredAudioDevice") ?? "auto"
         )
         let dispLabel = disp.isExternal
-            ? "HDMI \(disp.pixelWidth)×\(disp.pixelHeight)\(disp.isMirroredToExternal ? " (Mirrored)" : "")"
-            : "Built-In \(disp.pixelWidth)×\(disp.pixelHeight)"
+            ? "Video: \(disp.displayName) (\(disp.displayClass.rawValue) \(disp.pixelWidth)×\(disp.pixelHeight)\(disp.isMirroredToExternal ? " Mirrored" : ""))"
+            : "Video: \(disp.displayClass.rawValue) \(disp.pixelWidth)×\(disp.pixelHeight)"
         let audioLabel = route.device.map { dev in
-            route.bitstream ? "\(dev.name) · \(dev.bitstreamSummary)" : "\(dev.name) · \(dev.midiSummary)"
-        } ?? "Automatic Audio"
-        return "\(dispLabel) · \(audioLabel)"
+            route.bitstream ? "Audio: \(dev.name) · \(dev.bitstreamSummary)" : "Audio: \(dev.name) · \(dev.midiSummary)"
+        } ?? "Audio: Automatic"
+        return "\(dispLabel)  ·  \(audioLabel)"
     }
 }
 
@@ -146,6 +200,7 @@ final class Library: ObservableObject {
     private var scanner: Task<Void, Never>?
     private var barPreloader: Task<Void, Never>?
     private var lastScan = Date.distantPast
+    private var traktSnapshot: TraktHistorySync.Snapshot?
 
     func refreshHardwareSummary(for window: NSWindow? = nil) {
         let win = window ?? NSApp.mainWindow
@@ -217,11 +272,34 @@ final class Library: ObservableObject {
         if addedFolder { scan() }
     }
 
+    /// Opens a file/folder picker where both folders and video files can be added cleanly.
     func browse() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
+        panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
+        panel.prompt = "Add"
+        panel.message = "Choose folders or video files to add to your Mavlo library."
+        var allowed: [UTType] = [.folder, .movie, .video, .audiovisualContent]
+        allowed.append(contentsOf: extensions.compactMap { UTType(filenameExtension: $0) })
+        panel.allowedContentTypes = allowed
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            if !roots.contains(url.path) { roots.append(url.path) }
+            remember(url)
+        }
+        scan()
+    }
+
+    /// Dedicated folder-only picker used by Settings → Library → "Add Folder…" so macOS
+    /// always allows choosing any folder (including Blu-ray BDMV folders) without greying it out.
+    func browseFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add Folder"
+        panel.message = "Choose one or more folders containing your movies, TV shows, or Blu-ray discs."
         guard panel.runModal() == .OK else { return }
         for url in panel.urls {
             if !roots.contains(url.path) { roots.append(url.path) }
@@ -302,6 +380,92 @@ final class Library: ObservableObject {
         }
     }
 
+    /// Manually or automatically pulls watch progress, watched checkmarks, and ratings from Trakt.
+    func syncTraktNow() {
+        let currentFilms = films
+        Task {
+            await syncFromTrakt(library: currentFilms)
+        }
+    }
+
+    private func lookupTraktEntry(for film: Film, in snap: TraktHistorySync.Snapshot) -> TraktHistorySync.Entry? {
+        let match = info[film.id]
+        if let season = film.season, let episode = film.episode {
+            if let tmdbID = match?.id ?? film.remoteTMDBID,
+               let hit = snap.byEpisodeKey["\(tmdbID):S\(season)E\(episode)"] {
+                return hit
+            }
+            for candidateTitle in [match?.name, match?.title, film.title].compactMap({ $0 }) where !candidateTitle.isEmpty {
+                let norm = TraktHistorySync.Snapshot.normalizeTitle(candidateTitle)
+                if let hit = snap.byEpisodeTitleKey["\(norm):S\(season)E\(episode)"] {
+                    return hit
+                }
+            }
+            return nil
+        } else {
+            if let tmdbID = match?.id ?? film.remoteTMDBID,
+               let hit = snap.byMovieTMDB[tmdbID] {
+                return hit
+            }
+            for candidateTitle in [match?.title, match?.name, film.title].compactMap({ $0 }) where !candidateTitle.isEmpty {
+                let norm = TraktHistorySync.Snapshot.normalizeTitle(candidateTitle)
+                let yearStr = String((match?.release_date ?? film.year).prefix(4))
+                if !yearStr.isEmpty, let hit = snap.byMovieTitle["\(norm)|\(yearStr)"] {
+                    return hit
+                }
+                if let hit = snap.byMovieTitle[norm] {
+                    return hit
+                }
+            }
+            return nil
+        }
+    }
+
+    private func applyTraktSnapshot(_ snap: TraktHistorySync.Snapshot, to film: Film) {
+        guard let entry = lookupTraktEntry(for: film, in: snap) else { return }
+        let localTS = defaults.double(forKey: "lastWatched." + film.key)
+        let localProg = progress[film.id] ?? defaults.double(forKey: "resume." + film.key)
+        let shouldAdoptProgress = localTS <= 0 || entry.updatedAt > localTS + 5.0 || (localProg <= 0.5 && (entry.progress != nil || entry.watched))
+
+        if shouldAdoptProgress {
+            if let p = entry.progress, p > 0.5 && p < 95.0 {
+                progress[film.id] = p
+                defaults.set(p, forKey: "resume." + film.key)
+                if entry.updatedAt > 0 {
+                    defaults.set(max(localTS, entry.updatedAt), forKey: "lastWatched." + film.key)
+                }
+            } else if entry.watched {
+                progress[film.id] = 100.0
+                defaults.set(100.0, forKey: "resume." + film.key)
+                defaults.set(true, forKey: "watched." + film.key)
+                if entry.updatedAt > 0 {
+                    defaults.set(max(localTS, entry.updatedAt), forKey: "lastWatched." + film.key)
+                }
+            }
+        }
+
+        if let r = entry.rating, r > 0 {
+            let localRating = defaults.integer(forKey: "rating." + film.key)
+            if localRating == 0 || entry.updatedAt > localTS + 5.0 {
+                defaults.set(r, forKey: "rating." + film.key)
+                if selected == film { rating = r }
+            }
+        }
+    }
+
+    private func syncFromTrakt(library: [Film]) async {
+        guard trakt.connected, !library.isEmpty else { return }
+        let clientID = defaults.string(forKey: "client") ?? ""
+        let rawOAuth = Vault.read("oauth")
+        guard !clientID.isEmpty, !rawOAuth.isEmpty else { return }
+        guard let snap = await TraktHistorySync.shared.fetch(clientID: clientID, rawOAuth: rawOAuth),
+              !Task.isCancelled else { return }
+        traktSnapshot = snap
+        for film in library {
+            applyTraktSnapshot(snap, to: film)
+        }
+    }
+
     func scan() {
         lastScan = Date()
         refreshHardwareSummary()
@@ -358,16 +522,17 @@ final class Library: ObservableObject {
             if let activeSelection = selected {
                 await metadata(activeSelection)
             }
+            await syncFromCloud(library: library)
+            await syncFromTrakt(library: library)
             initialScanDone = true
             cleanupRemovedMedia(keeping: library, scannedPaths: paths)
-            await syncFromCloud(library: library)
             SpotlightIndexer.index(films: library, info: info)
             precomputeLetterbox()
         }
     }
 
     /// Wipes all cached artwork, metadata, letterbox crops, scrubbing thumbnails, downloaded subtitles,
-    /// per-movie audio/subtitle delays, and UserDefaults records for any movie or episode removed from the library.
+    /// per-movie audio/subtitle delays & styles, and UserDefaults records for any removed title.
     func purgeData(for filmKeys: [String], filmIDs: [String] = []) {
         guard !filmKeys.isEmpty else { return }
         let keySet = Set(filmKeys)
@@ -375,7 +540,8 @@ final class Library: ObservableObject {
 
         for key in keySet {
             for prefix in ["resume.", "duration.", "rating.", "watched.", "lastWatched.", "cloudUpdated.",
-                           "audio.", "sub.", "subdelay.", "subdelaymap.", "subsynced.", "audiodelay."] {
+                           "audio.", "sub.", "subdelay.", "subdelaymap.", "subsynced.", "audiodelay.",
+                           "subMode.", "subSize.", "subPosScreen.", "subPosPicture.", "subBackdrop."] {
                 defaults.removeObject(forKey: prefix + key)
             }
             try? fm.removeItem(at: cache.appendingPathComponent(key + ".jpg"))
@@ -448,7 +614,7 @@ final class Library: ObservableObject {
         }
     }
 
-    /// Moves one or more local movies/episodes/BDMV folders to macOS Trash and wipes all associated Defuse data.
+    /// Moves one or more local movies/episodes/BDMV folders to macOS Trash and wipes all associated Mavlo data.
     func deleteFilms(_ targets: [Film]) {
         guard !targets.isEmpty else { return }
         let fm = FileManager.default
@@ -564,6 +730,9 @@ final class Library: ObservableObject {
         do {
             let hit = try await Artwork.shared.match(film, token: token)
             info[film.id] = hit
+            if let snap = traktSnapshot {
+                applyTraktSnapshot(snap, to: film)
+            }
             if hit != nil { SpotlightIndexer.index(films: [film], info: info) }
         } catch {
             if !Task.isCancelled { message = "TMDB lookup failed. Check your read token and network." }
@@ -631,7 +800,7 @@ final class Library: ObservableObject {
             }
         ) { [weak self] event, value in
             guard let self else { return }
-            if event == "error" { message = "Playback failed. See playback.log in ~/Library/Caches/Defuse." }
+            if event == "error" { message = "Playback failed. See playback.log in ~/Library/Caches/Mavlo." }
             if event != "error" && event != "cancel" {
                 progress[film.id] = value
                 defaults.set(value, forKey: "resume." + film.key)

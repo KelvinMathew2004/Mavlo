@@ -11,7 +11,7 @@ fi
 if ! git -C "$source_dir" apply --reverse --check "$PWD/hdmi.patch" 2>/dev/null; then
     git -C "$source_dir" apply "$PWD/hdmi.patch"
 fi
-export CLANG_MODULE_CACHE_PATH="$TMPDIR/DefuseModules"
+export CLANG_MODULE_CACHE_PATH="$TMPDIR/MavloModules"
 if [ ! -f "$source_dir/build/build.ninja" ]; then
     meson setup "$source_dir/build" "$source_dir" -Dlibmpv=true -Dlua=luajit -Dtests=false
 fi
@@ -20,32 +20,32 @@ if [ ! -e "$source_dir/build/libmpv.2.dylib" ]; then
 fi
 ninja -C "$source_dir/build" -j6 libmpv.2.dylib
 stage=$(mktemp -d)
-app="$stage/Defuse.app/Contents"
+app="$stage/Mavlo.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"
 mkdir -p "$app/Frameworks"
 cp "$source_dir/build/libmpv.2.dylib" "$app/Frameworks/"
 codesign --force --sign "$identity" "$app/Frameworks/libmpv.2.dylib"
-xcrun actool Defuse.icon Ratings.xcassets --compile "$app/Resources" --app-icon Defuse --platform macosx --minimum-deployment-target 27.0 --target-device mac --output-partial-info-plist "$stage/icon.plist"
+xcrun actool Mavlo.icon Ratings.xcassets --compile "$app/Resources" --app-icon Mavlo --platform macosx --minimum-deployment-target 27.0 --target-device mac --output-partial-info-plist "$stage/icon.plist"
 clang -fobjc-arc -DGL_SILENCE_DEPRECATION -I"$source_dir/include" -c MovieView.m -o "$stage/MovieView.o"
 swiftc -swift-version 5 -enable-bare-slash-regex -module-cache-path "$CLANG_MODULE_CACHE_PATH" -parse-as-library *.swift \
     -import-objc-header MovieView.h "$stage/MovieView.o" -framework OpenGL -L"$source_dir/build" -lmpv \
-    -Xlinker -rpath -Xlinker @executable_path/../Frameworks -o "$app/MacOS/Defuse"
+    -Xlinker -rpath -Xlinker @executable_path/../Frameworks -o "$app/MacOS/Mavlo"
 cp -R ambient "$app/Resources/"
 cat > "$app/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>local.Defuse</string>
-<key>CFBundleExecutable</key><string>Defuse</string>
-<key>CFBundleName</key><string>Defuse</string>
+<key>CFBundleIdentifier</key><string>local.Mavlo</string>
+<key>CFBundleExecutable</key><string>Mavlo</string>
+<key>CFBundleName</key><string>Mavlo</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>NSDownloadsFolderUsageDescription</key><string>Defuse reads your movie library and subtitle files in Downloads.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>Mavlo reads your movie library and subtitle files in Downloads.</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
 /usr/libexec/PlistBuddy -c "Merge $stage/icon.plist" "$app/Info.plist"
-codesign --force --sign "$identity" "$stage/Defuse.app"
-if [ -d Defuse.app ]; then
-    mv Defuse.app "$stage/previous.app"
+codesign --force --sign "$identity" "$stage/Mavlo.app"
+if [ -d Mavlo.app ]; then
+    mv Mavlo.app "$stage/previous.app"
 fi
-ditto "$stage/Defuse.app" Defuse.app
+ditto "$stage/Mavlo.app" Mavlo.app

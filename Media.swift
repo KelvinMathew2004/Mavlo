@@ -2,9 +2,18 @@ import SwiftUI
 import CryptoKit
 
 let defaults = UserDefaults.standard
-let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Defuse")
-// Broad Infuse-class container coverage natively decoded by libmpv / FFmpeg (H.264, HEVC, AV1, VP9, VC-1, MPEG-2, etc.).
-let extensions = Set("mkv mp4 m4v mov avi ts mts m2ts webm mpg mpeg mpe m2v mp2 wmv asf flv f4v vob ogv ogm mxf 3gp divx rmvb wtv iso img strm".split(separator: " ").map(String.init))
+let cache: URL = {
+    let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+    let mavloDir = base.appendingPathComponent("Mavlo")
+    let legacyDir = base.appendingPathComponent("Defuse")
+    if !FileManager.default.fileExists(atPath: mavloDir.path),
+       FileManager.default.fileExists(atPath: legacyDir.path) {
+        try? FileManager.default.moveItem(at: legacyDir, to: mavloDir)
+    }
+    return mavloDir
+}()
+// Broad Infuse-class container + audiophile DSD/SACD coverage natively decoded by libmpv / FFmpeg.
+let extensions = Set("mkv mp4 m4v mov avi ts mts m2ts webm mpg mpeg mpe m2v mp2 wmv asf flv f4v vob ogv ogm mxf 3gp divx rmvb wtv iso img strm dsf dff".split(separator: " ").map(String.init))
 
 struct Film: Identifiable, Hashable, Sendable {
     let url: URL
@@ -21,6 +30,7 @@ struct Film: Identifiable, Hashable, Sendable {
     let sourceName: String?
     let bdmvRoot: URL?
     let bluRayTitles: [BluRayTitle]
+    let extras: [URL]
 
     var label: String {
         if let season, let episode { return "S\(season) E\(episode)" }
@@ -28,6 +38,22 @@ struct Film: Identifiable, Hashable, Sendable {
     }
     var key: String { SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined() }
     var frame: URL { cache.appendingPathComponent(key + ".jpg") }
+
+    private static let extraFolderNames: Set<String> = [
+        "extras", "featurettes", "behind the scenes", "deleted scenes",
+        "bonus", "bonus features", "special features", "interviews", "scenes", "shorts", "trailers"
+    ]
+
+    private static let extraSuffixTokens = [
+        "-featurette", "-behindthescenes", "-deleted", "-interview", "-scene", "-short", "-trailer", "-extra"
+    ]
+
+    static func isExtraFile(_ url: URL) -> Bool {
+        let parent = url.deletingLastPathComponent().lastPathComponent.lowercased()
+        if extraFolderNames.contains(parent) { return true }
+        let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+        return extraSuffixTokens.contains { stem.hasSuffix($0) }
+    }
 
     private static func parseFilename(_ rawName: String) -> (title: String, year: String, season: Int?, episode: Int?) {
         let raw = rawName.replacingOccurrences(of: "[._]+", with: " ", options: .regularExpression)
@@ -42,7 +68,7 @@ struct Film: Identifiable, Hashable, Sendable {
         return (clean.isEmpty ? raw : clean, year, season, episode)
     }
 
-    init(_ file: URL) {
+    init(_ file: URL, extras: [URL] = []) {
         url = file
         let parsed = Self.parseFilename(file.deletingPathExtension().lastPathComponent)
         title = parsed.title
@@ -56,10 +82,11 @@ struct Film: Identifiable, Hashable, Sendable {
         sourceName = nil
         bdmvRoot = nil
         bluRayTitles = []
+        self.extras = extras
     }
 
     /// Creates a single clean movie entry for a parsed Blu-ray `BDMV` disc folder.
-    init(bluRayRoot: URL, titles: [BluRayTitle]) {
+    init(bluRayRoot: URL, titles: [BluRayTitle], extras: [URL] = []) {
         let primaryStream = titles.first?.streamPaths.first.map { URL(fileURLWithPath: $0) } ?? bluRayRoot
         url = primaryStream
         let folderName = bluRayRoot.lastPathComponent.uppercased() == "BDMV"
@@ -77,6 +104,7 @@ struct Film: Identifiable, Hashable, Sendable {
         sourceName = "Blu-ray"
         bdmvRoot = bluRayRoot
         bluRayTitles = titles
+        self.extras = extras
     }
 
     init(remoteURL: URL, title: String, year: String = "", season: Int? = nil, episode: Int? = nil,
@@ -100,10 +128,12 @@ struct Film: Identifiable, Hashable, Sendable {
         self.sourceName = sourceName
         self.bdmvRoot = nil
         self.bluRayTitles = []
+        self.extras = []
     }
 
     static func scan(_ paths: [String]) -> [Film] {
         var regularFiles = Set<URL>()
+        var extraFiles = [URL]()
         var discs = [Film]()
         var seenDiscRoots = Set<String>()
 
@@ -116,7 +146,6 @@ struct Film: Identifiable, Hashable, Sendable {
                 continue
             }
 
-            // Check if the added folder itself is a Blu-ray BDMV disc.
             if BluRayParser.bdmvDirectory(in: root) != nil {
                 let titles = BluRayParser.parseDisc(at: root)
                 if !titles.isEmpty && seenDiscRoots.insert(root.path).inserted {
@@ -146,18 +175,40 @@ struct Film: Identifiable, Hashable, Sendable {
                     }
                 } else if vals?.isRegularFile == true,
                           extensions.contains(url.pathExtension.lowercased()) {
-                    // Never list raw stream chunks belonging to an already-parsed BDMV disc.
                     if !url.path.contains("/BDMV/STREAM/") {
-                        regularFiles.insert(url)
+                        if isExtraFile(url) {
+                            extraFiles.append(url)
+                        } else {
+                            regularFiles.insert(url)
+                        }
                     }
                 }
             }
         }
 
+        // Attach Extras/Featurettes to their sibling/parent movie folder so the main grid stays uncluttered.
+        var extrasByParentDir = [String: [URL]]()
+        for ex in extraFiles.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+            let parent = ex.deletingLastPathComponent()
+            let ownerDir = extraFolderNames.contains(parent.lastPathComponent.lowercased())
+                ? parent.deletingLastPathComponent().path
+                : parent.path
+            extrasByParentDir[ownerDir, default: []].append(ex)
+        }
+
         let fileFilms = regularFiles
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-            .map(Film.init)
-        return (discs + fileFilms).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            .map { file -> Film in
+                let dir = file.deletingLastPathComponent().path
+                let matchedExtras = extrasByParentDir[dir] ?? []
+                return Film(file, extras: matchedExtras)
+            }
+        let discFilms = discs.map { disc -> Film in
+            let dir = disc.bdmvRoot?.path ?? disc.url.deletingLastPathComponent().path
+            let matchedExtras = extrasByParentDir[dir] ?? []
+            return matchedExtras.isEmpty ? disc : Film(bluRayRoot: disc.bdmvRoot ?? disc.url, titles: disc.bluRayTitles, extras: matchedExtras)
+        }
+        return (discFilms + fileFilms).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 }
 
@@ -178,7 +229,7 @@ struct MediaServer: Identifiable, Codable, Hashable, Sendable {
 }
 
 /// Imports movies and TV episodes from Jellyfin, Emby, Plex, SMB network shares, WebDAV, or M3U playlists
-/// so they appear and stream in Defuse identically to local files.
+/// so they appear and stream in Mavlo identically to local files.
 actor MediaServerClient {
     static let shared = MediaServerClient()
 
@@ -443,8 +494,10 @@ struct Match: Codable {
     var cast: [String]?
     var trailer_key: String?
     var credits_checked: Bool?
+    var collection_id: Int?
+    var collection_name: String?
+    var collection_checked: Bool?
 
-    /// Returns up to three human-readable genre names for the hero metadata line.
     var genreNames: [String] {
         if let genres, !genres.isEmpty {
             return Array(genres.prefix(3))
@@ -505,7 +558,6 @@ actor Artwork {
         return nil
     }
 
-    /// Fetches the best title logo (preferring English, converting SVG paths to TMDB's PNG rendition).
     private func logo(id: Int, movie: Bool, token: String) async -> (path: String?, checked: Bool) {
         struct Images: Decodable {
             struct Logo: Decodable {
@@ -535,11 +587,12 @@ actor Artwork {
         return (path, true)
     }
 
-    /// Fetches genres, director/creator, top cast, and official YouTube trailer in a single TMDB request.
-    private func fetchDetails(id: Int, movie: Bool, token: String) async -> (genres: [String]?, director: String?, cast: [String]?, trailer: String?, checked: Bool) {
+    /// Fetches genres, director/creator, top cast, official YouTube trailer, and TMDB franchise collection in a single request.
+    private func fetchDetails(id: Int, movie: Bool, token: String) async -> (genres: [String]?, director: String?, cast: [String]?, trailer: String?, collectionID: Int?, collectionName: String?, checked: Bool) {
         struct Details: Decodable {
             struct Genre: Decodable { let name: String }
             struct Creator: Decodable { let name: String }
+            struct Collection: Decodable { let id: Int; let name: String }
             struct Credits: Decodable {
                 struct Person: Decodable { let name: String; let job: String? }
                 let cast: [Person]?
@@ -551,18 +604,19 @@ actor Artwork {
             }
             let genres: [Genre]?
             let created_by: [Creator]?
+            let belongs_to_collection: Collection?
             let credits: Credits?
             let videos: Videos?
         }
         guard !token.isEmpty,
               let url = URL(string: "https://api.themoviedb.org/3/\(movie ? "movie" : "tv")/\(id)?append_to_response=credits,videos")
-        else { return (nil, nil, nil, nil, false) }
+        else { return (nil, nil, nil, nil, nil, nil, false) }
         var request = URLRequest(url: url)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let details = try? JSONDecoder().decode(Details.self, from: data)
-        else { return (nil, nil, nil, nil, false) }
+        else { return (nil, nil, nil, nil, nil, nil, false) }
 
         let names = (details.genres ?? []).map { $0.name == "Science Fiction" ? "Sci-Fi" : $0.name }
         let director: String? = movie
@@ -573,7 +627,7 @@ actor Artwork {
         let trailer = ytVideos.first(where: { $0.type == "Trailer" && $0.official == true })?.key
             ?? ytVideos.first(where: { $0.type == "Trailer" })?.key
             ?? ytVideos.first?.key
-        return (names, director, cast.isEmpty ? nil : Array(cast), trailer, true)
+        return (names, director, cast.isEmpty ? nil : Array(cast), trailer, details.belongs_to_collection?.id, details.belongs_to_collection?.name, true)
     }
 
     func match(_ film: Film, token: String) async throws -> Match? {
@@ -591,15 +645,18 @@ actor Artwork {
                     changed = true
                 }
             }
-            if (hit.genreNames.isEmpty && hit.details_checked != true) || hit.credits_checked != true, !token.isEmpty {
+            if ((hit.genreNames.isEmpty && hit.details_checked != true) || hit.credits_checked != true || (movie && hit.collection_checked != true)), !token.isEmpty {
                 let details = await fetchDetails(id: hit.id, movie: movie, token: token)
                 if details.checked {
                     if hit.genreNames.isEmpty { hit.genres = details.genres }
                     hit.director = details.director
                     hit.cast = details.cast
                     hit.trailer_key = details.trailer
+                    hit.collection_id = details.collectionID
+                    hit.collection_name = details.collectionName
                     hit.details_checked = true
                     hit.credits_checked = true
+                    hit.collection_checked = true
                     changed = true
                 }
             }
@@ -644,8 +701,11 @@ actor Artwork {
             hit.director = details.director
             hit.cast = details.cast
             hit.trailer_key = details.trailer
+            hit.collection_id = details.collectionID
+            hit.collection_name = details.collectionName
             hit.details_checked = true
             hit.credits_checked = true
+            hit.collection_checked = true
         }
         try JSONEncoder().encode(hit).write(to: file, options: .atomic)
         return hit

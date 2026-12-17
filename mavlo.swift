@@ -1,3 +1,4 @@
+import AppKit
 import AuthenticationServices
 import CoreSpotlight
 import SwiftUI
@@ -6,31 +7,31 @@ import UniformTypeIdentifiers
 let amber = Color.orange
 let ink = Color(red: 0.045, green: 0.054, blue: 0.075)
 
-/// Self-contained glass search field for the library toolbar.
-private struct DefuseSearchField: View {
+/// Self-contained glass search field sized to match the exact thickness of macOS Liquid Glass toolbar buttons.
+private struct MavloSearchField: View {
     @Binding var query: String
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.caption.weight(.medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
             TextField("Search", text: $query)
                 .textFieldStyle(.plain)
-                .font(.subheadline)
+                .font(.system(size: 13.5))
                 .focused($isFocused)
             if !query.isEmpty {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.caption)
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 14)
+        .frame(height: 36)
         .glassEffect(.regular, in: Capsule())
     }
 }
@@ -156,63 +157,65 @@ struct LiquidSlider: View {
 
     var body: some View {
         GeometryReader { geo in
+            let w = max(1, geo.size.width)
             let pill = Capsule()
-            let active = (hovering || dragging) && !disabled
-            let usable = max(1, geo.size.width - thumbWidth)
+            let active = hovering || dragging
+            let h = active && !disabled ? trackHeight + 1.5 : trackHeight
+            let usable = max(1, w - thumbWidth)
             let thumbX = thumbWidth / 2 + usable * fraction
-            let fillW = max(trackHeight, thumbX)
+            let fillW = max(h, thumbX)
 
             ZStack(alignment: .leading) {
                 ZStack(alignment: .leading) {
-                    pill
-                        .fill(Color.white.opacity(disabled ? 0.08 : (hovering ? 0.22 : 0.16)))
+                    pill.fill(Color.white.opacity(disabled ? 0.10 : (active ? 0.22 : 0.16)))
                     if fillW > 0 {
-                        LiquidFill()
+                        LiquidFill(leadingGlow: !disabled)
+                            .opacity(disabled ? 0.35 : 1.0)
                             .frame(width: fillW)
-                            .opacity(disabled ? 0.35 : 1)
-                            .shadow(color: amber.opacity(disabled ? 0 : 0.50), radius: 5, x: 1)
+                            .shadow(color: amber.opacity(disabled ? 0 : 0.45), radius: 4, x: 1)
                     }
                 }
-                .frame(height: active ? trackHeight + 1.5 : trackHeight)
+                .frame(height: h)
                 .clipShape(pill)
-                .overlay(
-                    pill.strokeBorder(.white.opacity(active ? 0.28 : 0.14), lineWidth: 0.75)
-                )
+                .overlay(pill.strokeBorder(.white.opacity(active && !disabled ? 0.28 : 0.12), lineWidth: 0.75))
 
                 AppleSliderThumb(dragging: dragging, hovering: hovering, compact: compact, disabled: disabled)
                     .position(x: thumbX, y: geo.size.height / 2)
             }
             .frame(maxHeight: .infinity, alignment: .center)
             .contentShape(Rectangle())
+            .onHover { hovering = $0 }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { gesture in
                         dragging = true
-                        update(at: gesture.location.x, width: geo.size.width)
+                        update(at: gesture.location.x, width: w)
                     }
                     .onEnded { gesture in
-                        update(at: gesture.location.x, width: geo.size.width)
+                        update(at: gesture.location.x, width: w)
                         dragging = false
                     }
             )
             .animation(.easeOut(duration: 0.12), value: active)
         }
-        .frame(height: compact ? 22 : 24)
-        .onHover { hovering = $0 }
-        .allowsHitTesting(!disabled)
+        .frame(height: compact ? 18 : 22)
+        .opacity(disabled ? 0.55 : 1.0)
     }
 }
 
-/// Rounded hollow play-triangle matching Defuse's tube logo geometry.
+/// Rounded hollow play-triangle matching Mavlo's sleek 3D equilateral-tube logo geometry.
 struct PlayTriangleShape: Shape {
     func path(in rect: CGRect) -> Path {
-        let inset = min(rect.width, rect.height) * 0.14
-        let r = rect.insetBy(dx: inset, dy: inset)
-        let p1 = CGPoint(x: r.minX + r.width * 0.08, y: r.minY)
-        let p2 = CGPoint(x: r.maxX, y: r.midY)
-        let p3 = CGPoint(x: r.minX + r.width * 0.08, y: r.maxY)
-        let start = CGPoint(x: p1.x, y: r.midY)
-        let radius = min(r.width, r.height) * 0.20
+        let side = min(rect.width, rect.height)
+        let h = side * 0.72
+        let w = h * 0.875
+        let leftX = rect.midX - w * 0.44
+        let rightX = leftX + w
+        let p1 = CGPoint(x: leftX, y: rect.midY - h * 0.5)
+        let p2 = CGPoint(x: rightX, y: rect.midY)
+        let p3 = CGPoint(x: leftX, y: rect.midY + h * 0.5)
+        let start = CGPoint(x: leftX, y: rect.midY)
+        let radius = side * 0.092
 
         var path = Path()
         path.move(to: start)
@@ -224,7 +227,7 @@ struct PlayTriangleShape: Shape {
     }
 }
 
-/// Animated rising liquid surface used to fill the Defuse logo on app launch.
+/// Animated rising liquid surface used to fill the hollow glass Mavlo play-triangle tube on app launch.
 private struct LiquidWaveShape: Shape {
     var progress: CGFloat
     var phase: CGFloat
@@ -239,19 +242,19 @@ private struct LiquidWaveShape: Shape {
     }
 
     func path(in rect: CGRect) -> Path {
-        let clamped = max(0, min(1.06, progress))
+        let clamped = max(0, min(1.10, progress))
         let baseY = rect.height * (1.0 - clamped)
-        let waveAmp = amplitude * (1.0 - min(1.0, max(0.0, (clamped - 0.85) / 0.20)))
+        let waveAmp = amplitude * (1.0 - min(1.0, max(0.0, (clamped - 0.88) / 0.18)))
         var path = Path()
         path.move(to: CGPoint(x: 0, y: rect.height))
         path.addLine(to: CGPoint(x: 0, y: baseY))
-        let steps = 40
+        let steps = 48
         for i in 0...steps {
             let x = rect.width * CGFloat(i) / CGFloat(steps)
             let norm = x / max(1, rect.width)
             let y = baseY
-                + sin(norm * .pi * 2.4 + phase) * waveAmp
-                + cos(norm * .pi * 4.2 - phase * 1.35) * (waveAmp * 0.42)
+                + sin(norm * .pi * 2.5 + phase) * waveAmp
+                + cos(norm * .pi * 4.4 - phase * 1.4) * (waveAmp * 0.45)
             path.addLine(to: CGPoint(x: x, y: y))
         }
         path.addLine(to: CGPoint(x: rect.width, y: rect.height))
@@ -260,8 +263,9 @@ private struct LiquidWaveShape: Shape {
     }
 }
 
-/// Cinematic launch screen: zooms into the glass Defuse logo while molten amber liquid fills it,
-/// then fades the background away to reveal the loaded library smoothly (preventing any empty-state flash).
+/// Cinematic Mavlo launch screen: a large hollow 3D glass play-triangle tube (matching Mavlo's logo)
+/// zooms gently in while molten tangerine-orange liquid rises inside the tube to 100%, holds briefly
+/// in full 3D gloss, then fades the dark backdrop out to reveal the loaded library seamlessly.
 private struct LaunchSplashView: View {
     let isReady: Bool
     let onFinished: () -> Void
@@ -269,21 +273,21 @@ private struct LaunchSplashView: View {
     @State private var startDate = Date()
     @State private var revealStarted = false
     @State private var bgOpacity: Double = 1.0
-    @State private var logoScale: CGFloat = 0.84
+    @State private var logoScale: CGFloat = 0.80
     @State private var logoOpacity: Double = 1.0
 
     private func triggerRevealIfReady(elapsed: TimeInterval) {
-        guard !revealStarted, isReady, elapsed >= 0.78 else { return }
+        guard !revealStarted, isReady, elapsed >= 2.15 else { return }
         revealStarted = true
-        withAnimation(.easeInOut(duration: 0.44)) {
+        withAnimation(.easeInOut(duration: 0.54)) {
             bgOpacity = 0.0
         }
-        withAnimation(.easeIn(duration: 0.40)) {
-            logoScale = 1.28
+        withAnimation(.easeIn(duration: 0.48)) {
+            logoScale = 1.24
             logoOpacity = 0.0
         }
         Task {
-            try? await Task.sleep(for: .milliseconds(460))
+            try? await Task.sleep(for: .milliseconds(560))
             onFinished()
         }
     }
@@ -291,85 +295,126 @@ private struct LaunchSplashView: View {
     var body: some View {
         TimelineView(.animation) { timeline in
             let elapsed = max(0, timeline.date.timeIntervalSince(startDate))
-            let rawFill = min(1.0, elapsed / 0.72)
-            let easedFill = 1.0 - pow(1.0 - rawFill, 2.3)
-            let fillLevel = CGFloat(easedFill * 1.05)
-            let phase = CGFloat(elapsed * 6.4)
-            let activeScale: CGFloat = revealStarted ? logoScale : (0.84 + 0.18 * CGFloat(easedFill))
+            let rawFill = min(1.0, elapsed / 1.70)
+            let easedFill = 1.0 - pow(1.0 - rawFill, 2.2)
+            let fillLevel = CGFloat(easedFill * 1.08)
+            let phase = CGFloat(elapsed * 5.8)
+            let settleGlow = rawFill >= 1.0 ? min(1.0, (elapsed - 1.70) / 0.35) : 0.0
+            let activeScale: CGFloat = revealStarted ? logoScale : (0.80 + 0.22 * CGFloat(easedFill))
+
+            let logoSize: CGFloat = 224
+            let tubeWidth: CGFloat = logoSize * 0.148
+            let tubeStyle = StrokeStyle(lineWidth: tubeWidth, lineCap: .round, lineJoin: .round)
+            let liquidStyle = StrokeStyle(lineWidth: tubeWidth * 0.90, lineCap: .round, lineJoin: .round)
 
             ZStack {
                 ZStack {
                     ink
                     RadialGradient(
                         colors: [
-                            Color(red: 1.0, green: 0.48, blue: 0.04).opacity(0.18 * Double(easedFill)),
+                            Color(red: 1.0, green: 0.44, blue: 0.02).opacity(0.24 * Double(easedFill) + 0.08 * settleGlow),
+                            Color(red: 0.96, green: 0.28, blue: 0.00).opacity(0.08 * Double(easedFill)),
                             Color.clear
                         ],
                         center: .center,
-                        startRadius: 10,
-                        endRadius: 320
+                        startRadius: 18,
+                        endRadius: 380
                     )
                 }
                 .ignoresSafeArea()
                 .opacity(bgOpacity)
 
                 ZStack {
-                    // Subtle glass play-triangle body
-                    PlayTriangleShape()
-                        .fill(Color.white.opacity(0.05))
-                        .overlay(
-                            PlayTriangleShape()
-                                .stroke(
-                                    LinearGradient(
-                                        colors: [.white.opacity(0.32), .white.opacity(0.08), .white.opacity(0.22)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    style: StrokeStyle(lineWidth: 10, lineCap: .round, lineJoin: .round)
-                                )
-                        )
-
-                    // Rising glowing molten-amber liquid masked cleanly inside the play logo
-                    ZStack {
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.90, green: 0.28, blue: 0.01),
-                                Color(red: 1.00, green: 0.48, blue: 0.04),
-                                Color(red: 1.00, green: 0.74, blue: 0.24)
-                            ],
-                            startPoint: .bottom,
-                            endPoint: .top
-                        )
-                        .mask(
-                            LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 7.5)
-                        )
-
-                        // Soft secondary wave crest for depth
-                        Color.white.opacity(0.22)
-                            .mask(
-                                LiquidWaveShape(progress: max(0, fillLevel - 0.03), phase: -phase * 0.85 + 1.4, amplitude: 5.5)
-                            )
-                    }
-                    .mask(PlayTriangleShape())
-                    .shadow(color: amber.opacity(0.65 * Double(easedFill)), radius: 22)
-
-                    // Specular top-left glass reflection along the tube rim
+                    // 1. Hollow 3D clear glass play-triangle tube shell
                     PlayTriangleShape()
                         .stroke(
                             LinearGradient(
-                                colors: [.white.opacity(0.68), .clear, .white.opacity(0.20)],
+                                colors: [.white.opacity(0.26), .white.opacity(0.08), .white.opacity(0.18)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             ),
-                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
+                            style: tubeStyle
                         )
-                        .offset(x: -1.5, y: -1.5)
+                        .shadow(color: .black.opacity(0.65), radius: 22, y: 10)
+
+                    // Recessed dark interior bore of the empty glass tube
+                    PlayTriangleShape()
+                        .stroke(Color.black.opacity(0.46), style: liquidStyle)
+
+                    // 2. Molten 3D orange-to-tangerine liquid rising strictly inside the hollow glass tube
+                    ZStack {
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.98, green: 0.22, blue: 0.00),
+                                Color(red: 1.00, green: 0.44, blue: 0.00),
+                                Color(red: 1.00, green: 0.65, blue: 0.06)
+                            ],
+                            startPoint: .bottomLeading,
+                            endPoint: .topTrailing
+                        )
+                        .mask(
+                            LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 11.5)
+                        )
+
+                        // Luminous golden-amber surface crest riding the rising liquid wave
+                        LinearGradient(
+                            colors: [Color(red: 1.0, green: 0.88, blue: 0.42).opacity(0.55), .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .mask(
+                            LiquidWaveShape(progress: max(0, fillLevel - 0.02), phase: -phase * 0.9 + 1.5, amplitude: 8.5)
+                        )
+
+                        // Cylindrical 3D depth shading inside the filled liquid matching Mavlo's glossy logo
+                        PlayTriangleShape()
+                            .stroke(
+                                LinearGradient(
+                                    colors: [Color(red: 1.0, green: 0.86, blue: 0.44).opacity(0.70), .clear],
+                                    startPoint: .topTrailing,
+                                    endPoint: .bottomLeading
+                                ),
+                                style: StrokeStyle(lineWidth: tubeWidth * 0.34, lineCap: .round, lineJoin: .round)
+                            )
+                            .offset(x: 3.5, y: -5.5)
+                            .blur(radius: 5.5)
+                            .blendMode(.screen)
+                            .mask(
+                                LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 11.5)
+                            )
+
+                        PlayTriangleShape()
+                            .stroke(
+                                Color(red: 0.62, green: 0.08, blue: 0.00).opacity(0.45),
+                                style: StrokeStyle(lineWidth: tubeWidth * 0.30, lineCap: .round, lineJoin: .round)
+                            )
+                            .offset(x: -3.5, y: 6.0)
+                            .blur(radius: 5.0)
+                            .blendMode(.multiply)
+                            .mask(
+                                LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 11.5)
+                            )
+                    }
+                    .mask(PlayTriangleShape().stroke(style: liquidStyle))
+                    .shadow(color: Color(red: 1.0, green: 0.44, blue: 0.0).opacity(0.68 * Double(easedFill)), radius: 28)
+
+                    // 3. Outer glossy glass specular highlight curving along the tube rim
+                    PlayTriangleShape()
+                        .stroke(
+                            LinearGradient(
+                                colors: [.white.opacity(0.62), .white.opacity(0.14), .clear, .white.opacity(0.24)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            style: StrokeStyle(lineWidth: max(2.5, tubeWidth * 0.14), lineCap: .round, lineJoin: .round)
+                        )
+                        .offset(x: -tubeWidth * 0.16, y: -tubeWidth * 0.18)
+                        .blur(radius: 1.2)
                         .blendMode(.screen)
                 }
-                .frame(width: 132, height: 132)
+                .frame(width: logoSize, height: logoSize)
                 .scaleEffect(activeScale)
                 .opacity(logoOpacity)
-                .shadow(color: .black.opacity(0.55), radius: 24, y: 8)
             }
             .onChange(of: timeline.date) { _, _ in
                 triggerRevealIfReady(elapsed: elapsed)
@@ -385,8 +430,8 @@ private struct LaunchSplashView: View {
     }
 }
 
-/// Fluid glowing amber liquid flowing inside a translucent glass play-triangle tube.
-struct DefuseLoader: View {
+/// Fluid glowing amber liquid flowing inside a translucent hollow glass play-triangle tube.
+struct MavloLoader: View {
     var size: CGFloat = 56
 
     @ViewBuilder
@@ -413,7 +458,7 @@ struct DefuseLoader: View {
     }
 
     var body: some View {
-        let tubeWidth = max(2.6, size * 0.15)
+        let tubeWidth = max(2.4, size * 0.135)
         let fluidWidth = tubeWidth * 0.72
         let highlightWidth = max(0.8, tubeWidth * 0.22)
 
@@ -482,6 +527,8 @@ struct DefuseLoader: View {
         .accessibilityLabel("Loading")
     }
 }
+
+typealias DefuseLoader = MavloLoader
 
 private enum ArtworkRequests {
     static let session: URLSession = {
@@ -650,75 +697,144 @@ struct Art: View {
             guard remote == nil || failedImage == remote else { return }
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
-            if let data = await Artwork.shared.still(film), !Task.isCancelled { frame = NSImage(data: data) }
+            guard let data = await Artwork.shared.still(film), !Task.isCancelled else { return }
+            frame = NSImage(data: data)
         }
     }
 }
 
-struct LibraryTile: View {
+/// Reconstructed library tile: artwork, selection, title, grouping badge and liquid watch progress.
+private struct LibraryTile: View {
     let film: Film
     let hit: Match?
     let selected: Bool
     let progress: Double
-    var badgeText: String? = nil
-    let select: () -> Void
+    let badgeText: String?
+    let action: () -> Void
+    @State private var hovering = false
+
+    private var title: String { hit?.title ?? hit?.name ?? film.title }
+    private var fraction: CGFloat { CGFloat(min(1, max(0, progress / 100))) }
 
     var body: some View {
-        let rounded = RoundedRectangle(cornerRadius: 12)
-        return Button(action: select) {
-            VStack(alignment: .leading, spacing: 10) {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 7) {
                 Art(film: film, remote: hit?.poster_path)
-                    .aspectRatio(hit?.poster_path == nil ? 1.65 : 2.0 / 3, contentMode: .fit)
+                    .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
+                    .overlay(alignment: .bottom) {
+                        if fraction > 0 {
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(.black.opacity(0.55))
+                                    LiquidFill().frame(width: geo.size.width * fraction)
+                                }
+                                .clipShape(Capsule())
+                            }
+                            .frame(height: 4)
+                            .padding(7)
+                        }
+                    }
                     .overlay(alignment: .topTrailing) {
                         if let badgeText, !badgeText.isEmpty {
                             Text(badgeText)
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(.white)
+                                .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(.black.opacity(0.68), in: Capsule())
-                                .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
-                                .padding(8)
+                                .padding(.vertical, 4)
+                                .background(.black.opacity(0.7), in: Capsule())
+                                .padding(7)
                         }
                     }
-                    .overlay(alignment: .bottom) {
-                        if progress > 0 && !selected {
-                            GeometryReader { rect in
-                                LiquidFill(leadingGlow: false)
-                                    .frame(width: max(6, rect.size.width * progress / 100))
-                            }.frame(height: 4).background(.white.opacity(0.22))
-                        }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 11)
+                            .strokeBorder(selected ? amber : .white.opacity(hovering ? 0.35 : 0.10), lineWidth: selected ? 2 : 1)
                     }
-                    .clipShape(rounded)
-                    .overlay(rounded.strokeBorder(selected ? amber : .white.opacity(0.12), lineWidth: selected ? 3 : 1))
-                Text(hit?.title ?? hit?.name ?? film.title)
-                    .font(.system(size: 14, weight: .medium)).lineLimit(1)
-                    .foregroundStyle(selected ? amber : Color.white)
-                if let badgeText, !badgeText.isEmpty {
-                    Text(badgeText).font(.caption).foregroundStyle(.secondary)
-                } else if film.episode != nil {
-                    Text(film.label).font(.caption).foregroundStyle(.secondary)
-                }
-            }.contentShape(Rectangle())
+                Text(title)
+                    .font(.subheadline.weight(selected ? .semibold : .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(String((hit?.release_date ?? hit?.first_air_date ?? film.year).prefix(4)))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .onHover { hovering = $0 }
+        .accessibilityLabel(title)
     }
 }
 
-/// Groups episodes of the same TV show into a single poster card on the Home screen.
-private struct LibraryGroup: Identifiable, Equatable {
-    let id: String
-    let isShow: Bool
-    let episodes: [Film]
-    let active: Film
+/// Bonus Extras & Featurettes drawer for movies that have bonus clips tucked inside their folder.
+private struct ExtrasDrawer: View {
+    @ObservedObject var library: Library
+    let movieTitle: String
+    let extras: [URL]
+    @Environment(\.dismiss) private var dismiss
 
-    var badgeText: String? {
-        if active.isBluRayDisc { return "Blu-ray" }
-        guard isShow else { return nil }
-        let seasons = Set(episodes.compactMap(\.season)).count
-        if seasons > 1 { return "\(seasons) Seasons" }
-        return "\(episodes.count) \(episodes.count == 1 ? "Episode" : "Episodes")"
+    private func cleanExtraName(_ url: URL) -> String {
+        let stem = url.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: "[._]+", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "(?i)-(featurette|behindthescenes|deleted|interview|scene|short|trailer|extra)$", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stem.isEmpty ? url.lastPathComponent : stem
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(movieTitle) · Extras").font(.title2.bold())
+                    Text("\(extras.count) bonus \(extras.count == 1 ? "clip" : "clips")")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(extras, id: \.self) { url in
+                        Button {
+                            dismiss()
+                            library.play(Film(url), restart: true)
+                        } label: {
+                            HStack(spacing: 14) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color.white.opacity(0.08))
+                                        .frame(width: 54, height: 38)
+                                    Image(systemName: "film.stack")
+                                        .font(.headline)
+                                        .foregroundStyle(amber)
+                                }
+                                Text(cleanExtraName(url))
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "play.circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(.white.opacity(0.8))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.05)))
+                            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.08), lineWidth: 1))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 500, height: 380)
+        .preferredColorScheme(.dark)
+        .tint(.orange)
     }
 }
 
@@ -798,7 +914,7 @@ private struct BluRayDrawer: View {
     }
 }
 
-/// Infuse/Plex-style Season & Episode picker drawer for grouped TV shows.
+/// Season & Episode picker drawer for grouped TV shows.
 private struct EpisodeDrawer: View {
     @ObservedObject var library: Library
     let showTitle: String
@@ -986,20 +1102,51 @@ private struct EpisodeDrawer: View {
             }
             Button("Cancel", role: .cancel) { pendingDelete = [] }
         } message: {
-            Text("The file will be moved to your Mac's Trash and all cached posters, progress, and settings for it will be removed.")
+            Text(pendingDelete.first?.isRemote == true
+                 ? "All cached artwork, progress, and settings will be removed."
+                 : "Files will be moved to your Mac's Trash and all cached Mavlo data will be removed.")
         }
     }
 }
 
-/// Glass capsule Resume button partially filled with a subtle, thumb-free liquid amber gauge.
+/// Glass capsule Play / Resume / Rewatch button:
+/// - Play (unwatched): empty clear Liquid Glass capsule (no liquid fill)
+/// - Resume (in progress): proportionally filled molten-amber liquid gauge
+/// - Rewatch (already watched): 100% full molten-amber liquid fill
 private struct ResumeProgressButton: View {
-    var title: String = "Resume"
-    let progress: Double
+    enum FillMode: Equatable {
+        case empty
+        case progress(Double)
+        case full
+    }
+
+    var title: String = "Play"
+    let mode: FillMode
     let action: () -> Void
     @State private var hovering = false
 
     private var fraction: CGFloat {
-        CGFloat(min(0.96, max(0.08, progress / 100.0)))
+        switch mode {
+        case .empty: return 0.0
+        case .progress(let pct): return CGFloat(min(0.96, max(0.06, pct / 100.0)))
+        case .full: return 1.0
+        }
+    }
+
+    private var helpText: String {
+        switch mode {
+        case .empty: return "Play"
+        case .progress(let pct): return "Resume (\(Int(pct.rounded()))% watched)"
+        case .full: return "Rewatch from beginning"
+        }
+    }
+
+    private var accessibilityText: String {
+        switch mode {
+        case .empty: return "Play"
+        case .progress(let pct): return "\(Int(pct.rounded())) percent watched"
+        case .full: return "Watched"
+        }
     }
 
     var body: some View {
@@ -1013,13 +1160,22 @@ private struct ResumeProgressButton: View {
                 .frame(minWidth: 118, minHeight: 36)
                 .background {
                     GeometryReader { geo in
-                        let fillWidth = max(14, geo.size.width * fraction)
                         ZStack(alignment: .leading) {
-                            amber.opacity(hovering ? 0.22 : 0.14)
-                            LiquidFill()
-                                .frame(width: fillWidth)
-                                .shadow(color: amber.opacity(0.55), radius: 6, x: 2)
-                                .animation(.easeOut(duration: 0.32), value: fraction)
+                            switch mode {
+                            case .empty:
+                                Color.white.opacity(hovering ? 0.12 : 0.04)
+                            case .progress:
+                                amber.opacity(hovering ? 0.22 : 0.14)
+                                LiquidFill(leadingGlow: true)
+                                    .frame(width: max(14, geo.size.width * fraction))
+                                    .shadow(color: amber.opacity(0.55), radius: 6, x: 2)
+                                    .animation(.easeOut(duration: 0.32), value: fraction)
+                            case .full:
+                                LiquidFill(leadingGlow: false)
+                                    .frame(width: geo.size.width)
+                                    .brightness(hovering ? 0.05 : 0.0)
+                                    .shadow(color: amber.opacity(0.45), radius: 6, x: 0)
+                            }
                         }
                     }
                     .clipShape(pill)
@@ -1027,7 +1183,7 @@ private struct ResumeProgressButton: View {
                     .overlay(
                         pill.strokeBorder(
                             LinearGradient(
-                                colors: [.white.opacity(hovering ? 0.45 : 0.30), .white.opacity(0.08)],
+                                colors: [.white.opacity(hovering ? 0.50 : 0.32), .white.opacity(0.10)],
                                 startPoint: .top,
                                 endPoint: .bottom
                             ),
@@ -1042,8 +1198,8 @@ private struct ResumeProgressButton: View {
         .buttonStyle(.plain)
         .keyboardShortcut(.return, modifiers: [])
         .onHover { hovering = $0 }
-        .help("Resume (\(Int(progress.rounded()))% watched)")
-        .accessibilityValue("\(Int(progress.rounded())) percent watched")
+        .help(helpText)
+        .accessibilityValue(accessibilityText)
     }
 }
 
@@ -1196,7 +1352,9 @@ struct Home: View {
     @State private var ratingOpen = false
     @State private var episodesOpen = false
     @State private var bluRayOpen = false
+    @State private var extrasOpen = false
     @State private var castOpen = false
+    @State private var activeCollection: (id: Int, name: String)?
     @State private var pendingDelete: [Film] = []
     @State private var pendingDeleteTitle = ""
     @State private var deletePromptOpen = false
@@ -1265,12 +1423,43 @@ struct Home: View {
         return matchedSmart
     }
 
-    var visible: [Film] {
+    private var tabItems: [Film] {
         library.films.filter { f in
             let progress = library.progress[f.id] ?? 0
-            let include = filter == "Library" || (filter == "Movies" && f.episode == nil) ||
-                (filter == "TV" && f.episode != nil) || (filter == "Continue" && progress > 0 && progress < 95)
-            return include && matchesSearch(f, query: search)
+            return filter == "Library"
+                || (filter == "Movies" && f.episode == nil)
+                || (filter == "TV" && f.episode != nil)
+                || (filter == "Continue" && progress > 0 && progress < 95)
+        }
+    }
+
+    var visible: [Film] {
+        tabItems.filter { film in
+            if let col = activeCollection {
+                guard library.info[film.id]?.collection_id == col.id else { return false }
+            }
+            return matchesSearch(film, query: search)
+        }
+    }
+
+    /// Returns the collection (id, name, count) if the selected movie belongs to a TMDB collection with 2+ titles in the library.
+    private func collectionFor(_ film: Film) -> (id: Int, name: String, count: Int)? {
+        guard let m = library.info[film.id],
+              let cid = m.collection_id,
+              let cname = m.collection_name, !cname.isEmpty else { return nil }
+        let count = library.films.filter { library.info[$0.id]?.collection_id == cid }.count
+        return count >= 2 ? (cid, cname, count) : nil
+    }
+
+    private var emptyTabMessage: String {
+        if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "No matching titles"
+        }
+        switch filter {
+        case "Continue": return "Nothing in Continue Watching"
+        case "Movies": return "No movies in your library"
+        case "TV": return "No TV shows in your library"
+        default: return "No matching titles"
         }
     }
 
@@ -1408,11 +1597,16 @@ struct Home: View {
         let position = library.progress[film.id] ?? 0
         let resume = position > 0 && position < 95
         let watched = library.isWatched(film)
+        let rewatch = watched && !resume
         let meta = heroMeta(for: film, match: match)
         let episodes = showEpisodes(for: film)
         let primaryLabel = film.episode != nil
-            ? (resume ? "Resume \(film.label)" : "Play \(film.label)")
-            : (resume ? "Resume" : "Play")
+            ? (resume ? "Resume \(film.label)" : (rewatch ? "Rewatch \(film.label)" : "Play \(film.label)"))
+            : (resume ? "Resume" : (rewatch ? "Rewatch" : "Play"))
+        let buttonMode: ResumeProgressButton.FillMode = resume
+            ? .progress(position)
+            : (rewatch ? .full : .empty)
+
         return VStack(alignment: .leading, spacing: 14) {
             TitleLogo(path: match?.logo_path, title: match?.title ?? match?.name ?? film.title)
                 .padding(.bottom, 10)
@@ -1503,17 +1697,37 @@ struct Home: View {
                 }
             }
             HStack(spacing: 12) {
-                if resume {
-                    ResumeProgressButton(title: primaryLabel, progress: position) {
-                        library.play(film)
+                ResumeProgressButton(title: primaryLabel, mode: buttonMode) {
+                    library.play(film, restart: rewatch)
+                }
+                if let col = collectionFor(film) {
+                    let filtering = activeCollection?.id == col.id
+                    Button {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            activeCollection = filtering ? nil : (col.id, col.name)
+                        }
+                    } label: {
+                        Label(filtering ? "All Titles" : "\(col.count) in Series",
+                              systemImage: filtering ? "xmark" : "square.stack.3d.up")
+                            .frame(minHeight: 24)
                     }
-                } else {
-                    Button { library.play(film) } label: {
-                        Label(primaryLabel, systemImage: "play.fill")
-                            .frame(minWidth: 92, minHeight: 24)
+                    .buttonStyle(.glass).buttonBorderShape(.capsule)
+                    .help(filtering ? "Exit \(col.name)" : "Show all \(col.count) movies in \(col.name)")
+                }
+                if !film.extras.isEmpty {
+                    Button { extrasOpen = true } label: {
+                        Label("Extras", systemImage: "film.stack")
+                            .frame(minHeight: 24)
                     }
-                    .buttonStyle(.glassProminent).buttonBorderShape(.capsule).tint(.orange)
-                    .keyboardShortcut(.return, modifiers: [])
+                    .buttonStyle(.glass).buttonBorderShape(.capsule)
+                    .help("Watch bonus featurettes & deleted scenes")
+                    .sheet(isPresented: $extrasOpen) {
+                        ExtrasDrawer(
+                            library: library,
+                            movieTitle: match?.title ?? match?.name ?? film.title,
+                            extras: film.extras
+                        )
+                    }
                 }
                 if film.isBluRayDisc && film.bluRayTitles.count > 1 {
                     Button { bluRayOpen = true } label: {
@@ -1620,8 +1834,14 @@ struct Home: View {
                     }
                 } label: {
                     icon("ellipsis")
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .glassEffect(.regular.interactive(), in: Circle())
+                        .contentShape(Circle())
                 }
+                .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
+                .fixedSize()
                 .help("More options")
                 if let match {
                     RatingStrip(match: match, movie: film.episode == nil, generation: generation)
@@ -1668,7 +1888,7 @@ struct Home: View {
                         .buttonStyle(.borderedProminent).tint(amber).foregroundStyle(.black).controlSize(.large)
                     Spacer()
                 } else if visible.isEmpty {
-                    Text("No matching titles").font(.title2)
+                    Text(emptyTabMessage).font(.title2).foregroundStyle(.secondary)
                     Spacer()
                 } else if let film = library.selected {
                     hero(film)
@@ -1779,30 +1999,35 @@ struct Home: View {
         .asyncImageURLSession(ArtworkRequests.session)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if !library.films.isEmpty {
-                    if groupedVisible.count > 1 {
-                        Menu {
-                            Picker("Sort By", selection: $sortBy) {
-                                Text("Title (A–Z)").tag("title")
-                                Text("Recently Added").tag("recent")
-                                Text("Highest Rated").tag("rating")
-                                Text("Release Year").tag("year")
-                                Text("Shortest First").tag("duration")
-                            }
-                            .pickerStyle(.inline)
-                        } label: {
-                            Image(systemName: "arrow.up.arrow.down")
+            if (!tabItems.isEmpty || !search.isEmpty) && groupedVisible.count > 1 {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Menu {
+                        Picker("Sort By", selection: $sortBy) {
+                            Text("Title (A–Z)").tag("title")
+                            Text("Recently Added").tag("recent")
+                            Text("Highest Rated").tag("rating")
+                            Text("Release Year").tag("year")
+                            Text("Shortest First").tag("duration")
                         }
-                        .help("Sort library")
-
-                        Button(action: pickSurprise) {
-                            Image(systemName: "shuffle")
-                        }
-                        .help("Pick a random unwatched title")
+                        .pickerStyle(.inline)
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
                     }
-                    DefuseSearchField(query: $search).frame(width: 170)
+                    .help("Sort library")
+
+                    Button(action: pickSurprise) {
+                        Image(systemName: "shuffle")
+                    }
+                    .help("Pick a random unwatched title")
                 }
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+            }
+
+            if !tabItems.isEmpty || !search.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    MavloSearchField(query: $search).frame(width: 204)
+                }
+                .sharedBackgroundVisibility(.hidden)
             }
         }
         .preferredColorScheme(.dark)
@@ -1819,7 +2044,7 @@ struct Home: View {
         }
         .confirmationDialog(
             pendingDelete.first?.isRemote == true
-                ? "Remove \"\(pendingDeleteTitle)\" from Defuse?"
+                ? "Remove \"\(pendingDeleteTitle)\" from Mavlo?"
                 : "Move \"\(pendingDeleteTitle)\" to Trash?",
             isPresented: $deletePromptOpen,
             titleVisibility: .visible
@@ -1844,6 +2069,9 @@ struct Preferences: View {
     @AppStorage("hdrBrightness") var hdrBrightness = "auto"
     @AppStorage("matchRefreshRate") var matchRefreshRate = true
     @AppStorage("motionSmoothing") var motionSmoothing = false
+    @AppStorage("enableNativeAppleHDR") var enableNativeAppleHDR = true
+    @AppStorage("enableCinemaUpscaling") var enableCinemaUpscaling = false
+    @AppStorage("enableIVTC") var enableIVTC = false
     @AppStorage("blackoutOtherScreens") var blackoutOtherScreens = true
     @AppStorage("enableSkipSegments") var enableSkipSegments = true
     @AppStorage("autoSkipIntro") var autoSkipIntro = false
@@ -1858,15 +2086,25 @@ struct Preferences: View {
     @AppStorage("preferredAudioDevice") var preferredAudioDevice = "auto"
     @AppStorage("enableSpatialAudio") var enableSpatialAudio = true
     @AppStorage("enableDACIntegerMode") var enableDACIntegerMode = true
+    @AppStorage("headphoneSpatialMode") var headphoneSpatialMode = "off"
+    @AppStorage("enableLoudnessNorm") var enableLoudnessNorm = false
+    @AppStorage("lpcmLfeBoost") var lpcmLfeBoost = 0
     @AppStorage("enableCloudSync") var enableCloudSync = true
     @AppStorage("audioLanguage") var audioLanguage = "eng,en"
     @AppStorage("language") var language = "eng,en"
     @AppStorage("size") var size = 28
     @AppStorage("subPlacementMode") var subPlacementMode = "screen"
-    @AppStorage("subHeight") var subHeight = 24
-    @AppStorage("subHeightScreen") var subHeightScreen = 36
+    @AppStorage("subPosPercentPicture") var subPosPicture = 4.0
+    @AppStorage("subPosPercentScreen") var subPosScreen = 5.0
+    @AppStorage("subBackdrop") var subBackdrop = false
     @AppStorage("hideSubs") var hide = false
     @State var audioDevices = [CoreAudioDevice]()
+    @State var activeDisplayLUT = ""
+    @State var activeAutoEQName = ""
+    @State var activeSOFAName = ""
+    @State var speakerEngineStatus = ""
+    @State var showProPicture = false
+    @State var showProAudio = false
     @State var token = ""
     @State var omdb = ""
     @State var omdbStatus = ""
@@ -1903,17 +2141,17 @@ struct Preferences: View {
         } catch { self.error = error.localizedDescription; return false }
     }
 
-    private var activeSubHeight: Int {
-        subPlacementMode == "picture" ? subHeight : subHeightScreen
+    private var activeSubPosPercent: Double {
+        subPlacementMode == "picture" ? subPosPicture : subPosScreen
     }
 
-    private var activeSubHeightBinding: Binding<Double> {
+    private var activeSubPosBinding: Binding<Double> {
         Binding(
-            get: { Double(subPlacementMode == "picture" ? subHeight : subHeightScreen) },
+            get: { subPlacementMode == "picture" ? subPosPicture : subPosScreen },
             set: { val in
-                let rounded = Int(val.rounded())
-                if subPlacementMode == "picture" { subHeight = rounded }
-                else { subHeightScreen = rounded }
+                let clamped = min(100, max(0, val.rounded()))
+                if subPlacementMode == "picture" { subPosPicture = clamped }
+                else { subPosScreen = clamped }
             }
         )
     }
@@ -1932,31 +2170,65 @@ struct Preferences: View {
         )
     }
 
+    private func optionToggle(_ title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var pictureTab: some View {
-        Form {
+        let displaySnap = AutomaticDeviceEnvironment.currentDisplay(for: NSApp.mainWindow?.screen)
+        return Form {
             Section {
-                Picker("HDR brightness", selection: $hdrBrightness) {
+                Picker("Room brightness", selection: $hdrBrightness) {
                     Text("Auto").tag("auto")
                     Text("Dark Room").tag("dim")
                     Text("Bright Room").tag("bright")
                 }
                 .pickerStyle(.segmented)
-                Toggle("Match movie frame rate", isOn: $matchRefreshRate)
-                Toggle("Motion smoothing", isOn: $motionSmoothing)
-                Toggle("Black out other screens in full screen", isOn: $blackoutOtherScreens)
+                optionToggle(
+                    "Match movie frame rate",
+                    subtitle: "Syncs your TV or projector to 24 fps movies to eliminate stutter on slow pans.",
+                    isOn: $matchRefreshRate
+                )
+                optionToggle(
+                    "Motion smoothing",
+                    subtitle: "Blends frames for extra smoothness. Keep off for the authentic cinema look.",
+                    isOn: $motionSmoothing
+                )
+                optionToggle(
+                    "Sharpen 1080p for 4K screens",
+                    subtitle: "Uses Apple Silicon MetalFX to gently crisp up HD movies on 4K displays.",
+                    isOn: $enableCinemaUpscaling
+                )
+                optionToggle(
+                    "Dim other screens in full screen",
+                    subtitle: "Turns extra monitors black so stray light doesn't wash out a dark room.",
+                    isOn: $blackoutOtherScreens
+                )
+            } header: {
+                Text("Picture")
+            } footer: {
+                Text("HDR color, 4:4:4 chroma precision, 4K-to-1080p downscaling, and display detection are tuned automatically under the hood.")
+            }
+
+            Section("Playback") {
                 Toggle("Show Skip Intro & Credits buttons", isOn: $enableSkipSegments)
                 Toggle("Auto-skip intros & recaps", isOn: $autoSkipIntro)
                 Toggle("Autoplay next episode when finished", isOn: $autoplayNextEpisode)
-            } header: {
-                Text("Cinema")
-            } footer: {
-                Text("Automatically adapts color, HDR10+ / Dolby Vision RPU scene metadata, EDR headroom, and 24 fps cadence to any HDMI projector, TV (including mirrored displays), or MacBook Pro XDR screen.")
             }
 
             Section("Widescreen & Ambient") {
-                Toggle("Remove constant black bars", isOn: Binding(
-                    get: { !keepBlackBars }, set: { keepBlackBars = !$0 }
-                ))
+                optionToggle(
+                    "Remove constant black bars",
+                    subtitle: "Crops fixed letterbox bars while keeping full-frame and IMAX scenes untouched.",
+                    isOn: Binding(get: { !keepBlackBars }, set: { keepBlackBars = !$0 })
+                )
                 Toggle("Ambient glow", isOn: Binding(
                     get: { !disableAmbient }, set: { disableAmbient = !$0 }
                 ))
@@ -1979,6 +2251,66 @@ struct Preferences: View {
                     }
                 }
             }
+
+            Section {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { showProPicture.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(showProPicture ? 90 : 0))
+                            .frame(width: 12)
+                        Text("Advanced (Pro)")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                    }
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showProPicture {
+                    optionToggle(
+                        "Native Apple Dolby Vision & HDR10+",
+                        subtitle: "Uses macOS's built-in HDR display engine on supported XDR screens and HDR TVs.",
+                        isOn: $enableNativeAppleHDR
+                    )
+                    optionToggle(
+                        "Fix old DVD & TV cadence (IVTC)",
+                        subtitle: "Restores 29.97 fps interlaced broadcast or DVD rips back to smooth 24 fps film.",
+                        isOn: $enableIVTC
+                    )
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Display color calibration (.cube LUT)")
+                            Text(activeDisplayLUT.isEmpty
+                                 ? "Optional calibration file for projectors or studio monitors."
+                                 : URL(fileURLWithPath: activeDisplayLUT).lastPathComponent)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if !activeDisplayLUT.isEmpty {
+                            Button("Clear") {
+                                CinemaShaderCatalog.saveLUTPath(nil, for: displaySnap.displayID)
+                                activeDisplayLUT = ""
+                            }
+                        }
+                        Button("Load .cube…") {
+                            let panel = NSOpenPanel()
+                            panel.allowedContentTypes = [UTType(filenameExtension: "cube")].compactMap { $0 }
+                            if panel.runModal() == .OK, let url = panel.url {
+                                CinemaShaderCatalog.saveLUTPath(url.path, for: displaySnap.displayID)
+                                activeDisplayLUT = url.path
+                            }
+                        }
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
     }
@@ -1987,14 +2319,18 @@ struct Preferences: View {
         let activeRoute = CoreAudioProbe.resolveRoute(mode: audioMode, preferredDeviceName: preferredAudioDevice)
         return Form {
             Section {
-                Picker("Sound output", selection: $audioMode) {
-                    Text("Automatic").tag("auto")
-                    Text("HDMI Bitstream").tag("bitstream")
-                    Text("PCM / Spatial").tag("pcm")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Sound output")
+                    Picker("Sound output", selection: $audioMode) {
+                        Text("Automatic").tag("auto")
+                        Text("Home Theater (HDMI)").tag("bitstream")
+                        Text("Standard / Spatial").tag("pcm")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
-                .pickerStyle(.segmented)
                 Picker("Output device", selection: $preferredAudioDevice) {
-                    Text("Automatic (System / HDMI)").tag("auto")
+                    Text("Automatic (Follow Mac)").tag("auto")
                     ForEach(audioDevices) { dev in
                         Text("\(dev.name) (\(dev.transport))").tag(dev.name)
                     }
@@ -2012,14 +2348,131 @@ struct Preferences: View {
                         Text(lang.name).tag(lang.codes)
                     }
                 }
-                Toggle("AirPods Spatial Audio (5.1 / 7.1 / Atmos)", isOn: $enableSpatialAudio)
-                Toggle("Audiophile USB DAC Integer Mode", isOn: $enableDACIntegerMode)
+                optionToggle(
+                    "Spatial Audio for AirPods",
+                    subtitle: "Delivers 3D surround sound and Dolby Atmos with head tracking on AirPods & Beats.",
+                    isOn: $enableSpatialAudio
+                )
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("3D sound for wired headphones")
+                        Spacer()
+                        Picker("3D sound for wired headphones", selection: $headphoneSpatialMode) {
+                            Text("Off").tag("off")
+                            Text("Subtle").tag("crossfeed")
+                            Text("Cinema Room").tag("cinema")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: 280)
+                    }
+                    Text("Makes wired headphones sound like speakers in a room instead of inside your head.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                optionToggle(
+                    "Keep movie volumes consistent",
+                    subtitle: "Evens out quiet and loud movies automatically without squashing action scenes.",
+                    isOn: $enableLoudnessNorm
+                )
             } header: {
                 Text("Audio")
             } footer: {
-                Text(activeRoute.bitstream
-                    ? "Automatically sends bit-exact Dolby Atmos, TrueHD, and DTS-HD straight to your receiver or soundbar. AirPods automatically switch to native Spatial Audio and USB DACs engage bit-perfect Integer Hog Mode."
-                    : "Automatically switches between HDMI Atmos bitstream, native Apple Spatial Audio on AirPods, Integer Hog Mode on USB DACs, and pure neutral stereo on wired headphones.")
+                Text("Automatically sends Dolby Atmos to HDMI soundbars/receivers, lossless surround to eARC, and studio-grade audio to AirPods, headphones, and USB DACs.")
+            }
+
+            Section {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { showProAudio.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(showProAudio ? 90 : 0))
+                            .frame(width: 12)
+                        Text("Advanced Audio (Pro)")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                    }
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showProAudio {
+                    optionToggle(
+                        "Exclusive USB DAC mode",
+                        subtitle: "Sends bit-perfect audio straight to USB/Thunderbolt DACs (mutes other Mac apps while playing).",
+                        isOn: $enableDACIntegerMode
+                    )
+                    if let dev = activeRoute.device, dev.isDigitalVideoAudio && dev.midiChannels >= 6 {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Picker("Soundbar bass boost (LPCM)", selection: $lpcmLfeBoost) {
+                                Text("0 dB (Default)").tag(0)
+                                Text("+5 dB").tag(5)
+                                Text("+10 dB").tag(10)
+                            }
+                            Text("Adds extra subwoofer punch if your soundbar sounds quiet on non-Dolby surround tracks.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if headphoneSpatialMode == "cinema" {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Custom 3D Headphone Profile (.sofa)")
+                                Text(activeSOFAName.isEmpty ? "Built-In Cinema Room" : activeSOFAName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if !activeSOFAName.isEmpty {
+                                Button("Built-In") {
+                                    CinemaShaderCatalog.saveSOFAPath(nil)
+                                    activeSOFAName = ""
+                                }
+                            }
+                            Button("Load .sofa…") {
+                                let panel = NSOpenPanel()
+                                panel.allowedContentTypes = [UTType(filenameExtension: "sofa")].compactMap { $0 }
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    CinemaShaderCatalog.saveSOFAPath(url.path)
+                                    activeSOFAName = url.lastPathComponent
+                                }
+                            }
+                        }
+                    }
+                    if let dev = activeRoute.device, dev.isHeadphones && !dev.isAirPods {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Headphone EQ Profile (\(dev.name))")
+                                Text(activeAutoEQName.isEmpty ? "Import an AutoEQ / EqualizerAPO .txt tuning file." : activeAutoEQName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if !activeAutoEQName.isEmpty {
+                                Button("Clear") {
+                                    AutoEQStore.save(nil, forDeviceUID: dev.uid)
+                                    activeAutoEQName = ""
+                                }
+                            }
+                            Button("Import .txt…") {
+                                let panel = NSOpenPanel()
+                                panel.allowedContentTypes = [.plainText]
+                                if panel.runModal() == .OK, let url = panel.url,
+                                   let text = try? String(contentsOf: url, encoding: .utf8),
+                                   let parsed = AutoEQStore.parseEqualizerAPO(text, name: url.deletingPathExtension().lastPathComponent) {
+                                    AutoEQStore.save(parsed, forDeviceUID: dev.uid)
+                                    activeAutoEQName = "\(parsed.name) (\(parsed.bandCount) bands)"
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Section {
@@ -2042,7 +2495,8 @@ struct Preferences: View {
                             set: { size = Int($0.rounded()) }
                         ),
                         range: 22...64,
-                        step: 1
+                        step: 1,
+                        stops: [28]
                     )
                     Text("\(size) pt")
                         .monospacedDigit()
@@ -2051,32 +2505,36 @@ struct Preferences: View {
                 }
                 HStack(spacing: 12) {
                     Text(subPlacementMode == "picture"
-                         ? "Height above picture"
-                         : (subPlacementMode == "speaker" ? "Fallback height" : "Height from bottom"))
+                         ? "Height in picture"
+                         : (subPlacementMode == "speaker" ? "Fallback height" : "Vertical position"))
                     LiquidSlider(
-                        value: activeSubHeightBinding,
-                        range: 0...140,
-                        step: 2
+                        value: activeSubPosBinding,
+                        range: 0...100,
+                        step: 1,
+                        stops: [subPlacementMode == "picture" ? 4.0 : 5.0]
                     )
-                    Text("\(activeSubHeight) pt")
+                    Text("\(Int(activeSubPosPercent.rounded()))%")
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .frame(width: 46, alignment: .trailing)
                 }
+                Toggle("Readable dark backdrop", isOn: $subBackdrop)
                 Toggle("Auto-download missing subtitles", isOn: $autoFetchMissingSubs)
-                Toggle("Auto-sync to dialogue", isOn: Binding(
-                    get: { !disableAutoSyncSubs }, set: { disableAutoSyncSubs = !$0 }
-                ))
+                optionToggle(
+                    "Auto-sync to voices",
+                    subtitle: "Automatically lines up text subtitles if they're ahead or behind speech.",
+                    isOn: Binding(get: { !disableAutoSyncSubs }, set: { disableAutoSyncSubs = !$0 })
+                )
                 Toggle("Start with subtitles off", isOn: $hide)
             } header: {
                 Text("Subtitles")
             } footer: {
                 Text(
                     subPlacementMode == "speaker"
-                        ? "Uses on-device Apple Vision to detect mouth movement and position subtitles near the active speaker without covering faces or clipping off-screen."
+                        ? "Follows whoever is speaking on screen (\(speakerEngineStatus.isEmpty ? "Vision + Audio-Visual Sync" : speakerEngineStatus)). Fallback height spans 0% (bottom) to 100% (top). Changes made during a movie save only for that title."
                         : (subPlacementMode == "picture"
-                            ? "Measures height from the bottom edge of the visible movie frame after black bars are removed."
-                            : "Standard subtitle placement measured from the bottom of the screen. Switch anytime while watching.")
+                            ? "Positioned inside the movie frame from 0% (bottom) to 100% (top). Changes made during a movie save only for that title."
+                            : "Measured from 0% (bottom of screen) to 100% (top of screen). Changes made during a movie save only for that title.")
                 )
             }
         }
@@ -2121,7 +2579,7 @@ struct Preferences: View {
                 }
                 if !omdbStatus.isEmpty {
                     HStack(spacing: 6) {
-                        if omdbTesting { DefuseLoader(size: 16) }
+                        if omdbTesting { MavloLoader(size: 16) }
                         Text(omdbStatus).font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -2145,10 +2603,18 @@ struct Preferences: View {
                             do { try Vault.save("oauth", ""); trakt.connected = false; trakt.status = "" }
                             catch { self.error = error.localizedDescription }
                         }
+                        Button("Sync History") {
+                            library.syncTraktNow()
+                        }
                     } else {
                         Button("Connect Trakt") {
                             client = client.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if save() { Task { await trakt.connect(authentication) } }
+                            if save() {
+                                Task {
+                                    await trakt.connect(authentication)
+                                    if trakt.connected { library.syncTraktNow() }
+                                }
+                            }
                         }
                         .disabled(trakt.connecting || client.isEmpty)
                     }
@@ -2212,7 +2678,8 @@ struct Preferences: View {
                     }
                 }
                 HStack {
-                    Button("Add Folder…", action: library.browse)
+                    Button("Add Folder…", action: library.browseFolders)
+                    Button("Add Files…", action: library.browse)
                     Button("Rescan Now") { library.scan() }
                 }
             }
@@ -2282,9 +2749,10 @@ struct Preferences: View {
             }
 
             Section("Playback Shortcuts") {
-                LabeledContent("Play / Pause", value: "Space")
+                LabeledContent("Play / Pause (Hold: 2× Speed)", value: "Space")
                 LabeledContent("Seek ±10 s / ±5 s", value: "← → / ⇧← ⇧→")
-                LabeledContent("Volume", value: "↑ / ↓ / Scroll")
+                LabeledContent("Scrub / Volume", value: "Trackpad Swipe / ↑ ↓")
+                LabeledContent("Chapters", value: "K")
                 LabeledContent("What Did They Say? (-10s)", value: "W")
                 LabeledContent("Frame Step", value: ", / .")
                 LabeledContent("A-B Scene Loop", value: "L")
@@ -2293,7 +2761,7 @@ struct Preferences: View {
                 LabeledContent("Picture in Picture", value: "P")
                 LabeledContent("Float Window on Top", value: "T")
                 LabeledContent("Zoom to Fill", value: "E")
-                LabeledContent("Save Screenshot", value: "C")
+                LabeledContent("Screenshot / Copy Text", value: "C / ⇧C")
                 LabeledContent("Identify Song (Shazam)", value: "M")
                 LabeledContent("Playback Speed", value: "[ / ]")
                 LabeledContent("Stream Info", value: "I")
@@ -2320,89 +2788,64 @@ struct Preferences: View {
         .tint(.orange)
         .onAppear {
             audioDevices = CoreAudioProbe.allOutputDevices()
+            let disp = AutomaticDeviceEnvironment.currentDisplay(for: NSApp.mainWindow?.screen)
+            activeDisplayLUT = CinemaShaderCatalog.lutPath(for: disp.displayID) ?? ""
+            activeSOFAName = CinemaShaderCatalog.sofaPath().map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+            let route = CoreAudioProbe.resolveRoute(mode: audioMode, preferredDeviceName: preferredAudioDevice)
+            if let dev = route.device, let eq = AutoEQStore.profile(forDeviceUID: dev.uid) {
+                activeAutoEQName = "\(eq.name) (\(eq.bandCount) bands)"
+            } else {
+                activeAutoEQName = ""
+            }
             token = Vault.read("tmdb")
             omdb = Vault.read("omdb")
             client = defaults.string(forKey: "client") ?? ""
-            Task { library.cloudSyncStatus = await CloudSyncManager.shared.statusLabel() }
+            Task {
+                library.cloudSyncStatus = await CloudSyncManager.shared.statusLabel()
+                speakerEngineStatus = await CoreMLActiveSpeakerEngine.shared.statusLabel()
+            }
         }
         .onDisappear { _ = save() }
     }
 }
 
-@main struct Defuse: App {
-    @StateObject var library = Library()
-    @State private var showLaunchSplash = true
-    @State private var streamPrompt = false
-    @State private var streamURLText = ""
-    @State private var streamTitleText = ""
-    init() { try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true) }
+@main
+struct Mavlo: App {
+    @StateObject private var library = Library()
+    @State private var splashVisible = true
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some Scene {
-        Window("Defuse", id: "main") {
+        WindowGroup {
             ZStack {
                 if let playback = library.playback {
-                    Screening(player: playback)
+                    Screening(player: playback).id(playback.film.id)
                 } else {
                     Home(library: library)
                 }
-                if showLaunchSplash {
-                    LaunchSplashView(isReady: library.initialScanDone) {
-                        showLaunchSplash = false
-                    }
-                    .zIndex(100)
+                if splashVisible {
+                    LaunchSplashView(isReady: library.initialScanDone) { splashVisible = false }
+                        .zIndex(10)
                 }
             }
-            .frame(minWidth: 950, minHeight: 680)
-            .tint(.orange)
-            .onAppear { library.scan() }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                library.rescanIfNeeded()
+            .frame(minWidth: 800, minHeight: 500)
+            .preferredColorScheme(.dark)
+            .task {
+                try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+                if !library.initialScanDone { library.scan() }
             }
+            .onChange(of: scenePhase) { _, phase in if phase == .active { library.rescanIfNeeded() } }
             .onContinueUserActivity(CSSearchableItemActionType) { activity in
-                if let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String {
-                    library.openFromSpotlight(id: id)
-                }
+                if let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String { library.openFromSpotlight(id: id) }
             }
-            .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                for provider in providers {
-                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                        guard let data = item as? Data,
-                              let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                        Task { @MainActor in library.openDropped(urls: [url]) }
-                    }
-                }
-                return true
-            }
-            .sheet(isPresented: $streamPrompt) {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Open Stream URL").font(.headline)
-                    TextField("https://example.com/movie.mkv or .m3u8", text: $streamURLText)
-                    TextField("Title (optional)", text: $streamTitleText)
-                    HStack {
-                        Spacer()
-                        Button("Cancel") { streamPrompt = false }
-                        Button("Play") {
-                            if let url = URL(string: streamURLText.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                                library.playStream(url: url, title: streamTitleText.trimmingCharacters(in: .whitespacesAndNewlines))
-                                streamPrompt = false
-                                streamURLText = ""
-                                streamTitleText = ""
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(URL(string: streamURLText.trimmingCharacters(in: .whitespacesAndNewlines)) == nil)
-                    }
-                }
-                .padding(20)
-                .frame(width: 440)
-                .tint(.orange)
-            }
+            .onOpenURL { url in if url.isFileURL { library.openDropped(urls: [url]) } else { library.playStream(url: url) } }
+            .dropDestination(for: URL.self) { urls, _ in library.openDropped(urls: urls); return !urls.isEmpty }
         }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1350, height: 850)
+        .defaultSize(width: 1200, height: 780)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Add Files or Folders…", action: library.browse).keyboardShortcut("o")
-                Button("Open Stream URL…") { streamPrompt = true }.keyboardShortcut("u")
+                Button("Add Movies or Folders…") { library.browse() }.keyboardShortcut("o", modifiers: .command)
+                Button("Rescan Library") { library.scan() }.keyboardShortcut("r", modifiers: .command)
             }
         }
         Settings { Preferences(library: library, trakt: library.trakt) }
