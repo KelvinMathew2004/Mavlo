@@ -17,9 +17,10 @@ let extensions = Set("mkv mp4 m4v mov avi ts mts m2ts webm mpg mpeg mpe m2v mp2 
 
 struct Film: Identifiable, Hashable, Sendable {
     let url: URL
-    var id: String { bdmvRoot?.path ?? (url.isFileURL ? url.path : url.absoluteString) }
+    var id: String { bdmvRoot?.path ?? dvdRoot?.path ?? (url.isFileURL ? url.path : url.absoluteString) }
     var isRemote: Bool { !url.isFileURL }
     var isBluRayDisc: Bool { bdmvRoot != nil }
+    var isDVDDisc: Bool { dvdRoot != nil }
     let title: String
     let year: String
     let season: Int?
@@ -29,6 +30,7 @@ struct Film: Identifiable, Hashable, Sendable {
     let remoteDuration: Double?
     let sourceName: String?
     let bdmvRoot: URL?
+    let dvdRoot: URL?
     let bluRayTitles: [BluRayTitle]
     let extras: [URL]
 
@@ -81,6 +83,7 @@ struct Film: Identifiable, Hashable, Sendable {
         remoteDuration = nil
         sourceName = nil
         bdmvRoot = nil
+        dvdRoot = nil
         bluRayTitles = []
         self.extras = extras
     }
@@ -103,7 +106,29 @@ struct Film: Identifiable, Hashable, Sendable {
         remoteDuration = titles.first?.duration
         sourceName = "Blu-ray"
         bdmvRoot = bluRayRoot
+        dvdRoot = nil
         bluRayTitles = titles
+        self.extras = extras
+    }
+
+    init(dvdRoot: URL, extras: [URL] = []) {
+        url = dvdRoot
+        let folderName = dvdRoot.lastPathComponent.uppercased() == "VIDEO_TS"
+            ? dvdRoot.deletingLastPathComponent().lastPathComponent
+            : dvdRoot.lastPathComponent
+        let parsed = Self.parseFilename(folderName)
+        title = parsed.title
+        year = parsed.year
+        season = nil
+        episode = nil
+        let vals = try? dvdRoot.resourceValues(forKeys: [.addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey])
+        addedDate = vals?.addedToDirectoryDate ?? vals?.creationDate ?? vals?.contentModificationDate ?? .distantPast
+        remoteTMDBID = nil
+        remoteDuration = nil
+        sourceName = "DVD"
+        bdmvRoot = nil
+        self.dvdRoot = dvdRoot
+        bluRayTitles = []
         self.extras = extras
     }
 
@@ -127,8 +152,17 @@ struct Film: Identifiable, Hashable, Sendable {
         self.remoteDuration = duration
         self.sourceName = sourceName
         self.bdmvRoot = nil
+        self.dvdRoot = nil
         self.bluRayTitles = []
         self.extras = []
+    }
+
+    static func videoTSDirectory(in root: URL) -> URL? {
+        let fm = FileManager.default
+        let direct = root.appendingPathComponent("VIDEO_TS", isDirectory: true)
+        let candidate = root.lastPathComponent.uppercased() == "VIDEO_TS" ? root : direct
+        let ifo = candidate.appendingPathComponent("VIDEO_TS.IFO")
+        return fm.fileExists(atPath: ifo.path) ? candidate : nil
     }
 
     static func scan(_ paths: [String]) -> [Film] {
@@ -153,6 +187,13 @@ struct Film: Identifiable, Hashable, Sendable {
                 }
                 continue
             }
+            if videoTSDirectory(in: root) != nil {
+                let discRoot = root.lastPathComponent.uppercased() == "VIDEO_TS" ? root.deletingLastPathComponent() : root
+                if seenDiscRoots.insert(discRoot.path).inserted {
+                    discs.append(Film(dvdRoot: discRoot))
+                }
+                continue
+            }
 
             let enumerator = FileManager.default.enumerator(
                 at: root,
@@ -173,9 +214,17 @@ struct Film: Identifiable, Hashable, Sendable {
                         enumerator?.skipDescendants()
                         continue
                     }
+                    if videoTSDirectory(in: url) != nil {
+                        let discRoot = url.lastPathComponent.uppercased() == "VIDEO_TS" ? url.deletingLastPathComponent() : url
+                        if seenDiscRoots.insert(discRoot.path).inserted {
+                            discs.append(Film(dvdRoot: discRoot))
+                        }
+                        enumerator?.skipDescendants()
+                        continue
+                    }
                 } else if vals?.isRegularFile == true,
                           extensions.contains(url.pathExtension.lowercased()) {
-                    if !url.path.contains("/BDMV/STREAM/") {
+                    if !url.path.contains("/BDMV/STREAM/") && !url.path.contains("/VIDEO_TS/") {
                         if isExtraFile(url) {
                             extraFiles.append(url)
                         } else {
@@ -518,7 +567,46 @@ struct Match: Codable {
     ]
 }
 
+struct TMDBArtworkImage: Identifiable, Decodable, Hashable, Sendable {
+    let file_path: String
+    let aspect_ratio: Double?
+    let iso_639_1: String?
+    let vote_average: Double?
+    var id: String { file_path }
+}
+
+struct TMDBArtworkSet: Sendable {
+    let posters: [TMDBArtworkImage]
+    let backdrops: [TMDBArtworkImage]
+    let logos: [TMDBArtworkImage]
+}
+
 actor Artwork {
+    func allArtwork(id: Int, movie: Bool, token: String) async -> TMDBArtworkSet {
+        struct ImagesResp: Decodable {
+            let posters: [TMDBArtworkImage]?
+            let backdrops: [TMDBArtworkImage]?
+            let logos: [TMDBArtworkImage]?
+        }
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard id > 0, !cleanToken.isEmpty,
+              let url = URL(string: "https://api.themoviedb.org/3/\(movie ? "movie" : "tv")/\(id)/images?include_image_language=en,null") else {
+            return TMDBArtworkSet(posters: [], backdrops: [], logos: [])
+        }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue("Bearer " + cleanToken, forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(ImagesResp.self, from: data) else {
+            return TMDBArtworkSet(posters: [], backdrops: [], logos: [])
+        }
+        let cleanLogos = (decoded.logos ?? []).filter { !$0.file_path.lowercased().hasSuffix(".svg") }
+        return TMDBArtworkSet(
+            posters: Array((decoded.posters ?? []).prefix(24)),
+            backdrops: Array((decoded.backdrops ?? []).prefix(24)),
+            logos: Array(cleanLogos.prefix(18))
+        )
+    }
     static let shared = Artwork()
 
     func duration(_ film: Film) -> Double? {
@@ -588,7 +676,7 @@ actor Artwork {
     }
 
     /// Fetches genres, director/creator, top cast, official YouTube trailer, and TMDB franchise collection in a single request.
-    private func fetchDetails(id: Int, movie: Bool, token: String) async -> (genres: [String]?, director: String?, cast: [String]?, trailer: String?, collectionID: Int?, collectionName: String?, checked: Bool) {
+    private func fetchDetails(id: Int, movie: Bool, token: String) async -> (overview: String?, genres: [String]?, director: String?, cast: [String]?, trailer: String?, collectionID: Int?, collectionName: String?, checked: Bool) {
         struct Details: Decodable {
             struct Genre: Decodable { let name: String }
             struct Creator: Decodable { let name: String }
@@ -602,6 +690,7 @@ actor Artwork {
                 struct Item: Decodable { let key: String; let site: String?; let type: String?; let official: Bool? }
                 let results: [Item]?
             }
+            let overview: String?
             let genres: [Genre]?
             let created_by: [Creator]?
             let belongs_to_collection: Collection?
@@ -610,13 +699,13 @@ actor Artwork {
         }
         guard !token.isEmpty,
               let url = URL(string: "https://api.themoviedb.org/3/\(movie ? "movie" : "tv")/\(id)?append_to_response=credits,videos")
-        else { return (nil, nil, nil, nil, nil, nil, false) }
+        else { return (nil, nil, nil, nil, nil, nil, nil, false) }
         var request = URLRequest(url: url)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let details = try? JSONDecoder().decode(Details.self, from: data)
-        else { return (nil, nil, nil, nil, nil, nil, false) }
+        else { return (nil, nil, nil, nil, nil, nil, nil, false) }
 
         let names = (details.genres ?? []).map { $0.name == "Science Fiction" ? "Sci-Fi" : $0.name }
         let director: String? = movie
@@ -627,7 +716,8 @@ actor Artwork {
         let trailer = ytVideos.first(where: { $0.type == "Trailer" && $0.official == true })?.key
             ?? ytVideos.first(where: { $0.type == "Trailer" })?.key
             ?? ytVideos.first?.key
-        return (names, director, cast.isEmpty ? nil : Array(cast), trailer, details.belongs_to_collection?.id, details.belongs_to_collection?.name, true)
+        let ov = (details.overview ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (ov.isEmpty ? nil : ov, names, director, cast.isEmpty ? nil : Array(cast), trailer, details.belongs_to_collection?.id, details.belongs_to_collection?.name, true)
     }
 
     private func overlayLocalSidecar(_ base: Match?, film: Film) -> Match? {
@@ -660,7 +750,9 @@ actor Artwork {
             if ((hit.genreNames.isEmpty && hit.details_checked != true) || hit.credits_checked != true || (movie && hit.collection_checked != true)), !token.isEmpty {
                 let details = await fetchDetails(id: hit.id, movie: movie, token: token)
                 if details.checked {
-                    if hit.genreNames.isEmpty { hit.genres = details.genres }
+                    if (hit.overview ?? "").isEmpty, let ov = details.overview { hit.overview = ov }
+                    if (hit.overview ?? "").isEmpty, let ov = details.overview { hit.overview = ov }
+            if hit.genreNames.isEmpty { hit.genres = details.genres }
                     hit.director = details.director
                     hit.cast = details.cast
                     hit.trailer_key = details.trailer
@@ -709,6 +801,7 @@ actor Artwork {
         }
         let details = await fetchDetails(id: hit.id, movie: movie, token: token)
         if details.checked {
+            if (hit.overview ?? "").isEmpty, let ov = details.overview { hit.overview = ov }
             if hit.genreNames.isEmpty { hit.genres = details.genres }
             hit.director = details.director
             hit.cast = details.cast

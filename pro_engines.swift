@@ -817,6 +817,11 @@ final class SpatialAudioEngine: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "com.mavlo.spatial.audio", qos: .userInitiated)
+    private let producerQueue = DispatchQueue(label: "com.mavlo.spatial.producer", qos: .userInitiated)
+    private let ringCond = NSCondition()
+    private var ringBuffer = [CMSampleBuffer]()
+    private var ringEOF = false
+    private var producerGeneration: UInt64 = 0
     private var renderer: AVSampleBufferAudioRenderer
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private var flushObserver: NSObjectProtocol?
@@ -1078,7 +1083,61 @@ final class SpatialAudioEngine: @unchecked Sendable {
         }
     }
 
+    private func invalidateProducer() {
+        ringCond.lock()
+        producerGeneration &+= 1
+        ringBuffer.removeAll()
+        ringEOF = false
+        ringCond.broadcast()
+        ringCond.unlock()
+    }
+
+    private func startProducerLocked() -> UInt64 {
+        let sMode = sourceMode
+        let capacity = (sMode == .pcmPipe) ? 24 : 64
+        ringCond.lock()
+        producerGeneration &+= 1
+        let myProdGen = producerGeneration
+        ringBuffer.removeAll()
+        ringEOF = false
+        ringCond.broadcast()
+        ringCond.unlock()
+
+        producerQueue.async { [weak self] in
+            guard let self else { return }
+            while true {
+                self.ringCond.lock()
+                while self.producerGeneration == myProdGen && self.ringBuffer.count >= capacity {
+                    self.ringCond.wait()
+                }
+                let alive = (self.producerGeneration == myProdGen)
+                self.ringCond.unlock()
+                if !alive { return }
+
+                let nextSample: CMSampleBuffer?
+                switch sMode {
+                case .mp4AssetEC3: nextSample = self.assetOutput?.copyNextSampleBuffer()
+                case .fmp4PipeEC3: nextSample = self.readNextMKVEC3SampleBufferLocked()
+                case .pcmPipe: nextSample = self.readNextPCMSampleBufferLocked()
+                case .none: nextSample = nil
+                }
+
+                self.ringCond.lock()
+                let stillAlive = (self.producerGeneration == myProdGen)
+                if stillAlive {
+                    if let sample = nextSample { self.ringBuffer.append(sample) }
+                    else { self.ringEOF = true }
+                    self.ringCond.broadcast()
+                }
+                self.ringCond.unlock()
+                if !stillAlive || nextSample == nil { return }
+            }
+        }
+        return myProdGen
+    }
+
     func stop() {
+        invalidateProducer()
         queue.sync {
             self.generation &+= 1
             self.pendingSeekWork?.cancel()
@@ -1087,7 +1146,6 @@ final class SpatialAudioEngine: @unchecked Sendable {
             self.mode = .none
             self.sourceMode = .none
             self.onFailure = nil
-            self.pendingEC3Frames.removeAll()
             self.teardownSourcesLocked()
             self.synchronizer.rate = 0.0
             self.renderer.stopRequestingMediaData()
@@ -1096,17 +1154,19 @@ final class SpatialAudioEngine: @unchecked Sendable {
     }
 
     private func teardownSourcesLocked() {
+        invalidateProducer()
         if let proc = activeProcess {
             if proc.isRunning { proc.terminate() }
             activeProcess = nil
         }
         try? activePipe?.fileHandleForReading.close()
         activePipe = nil
+        assetReader?.cancelReading()
+        producerQueue.sync {}
         if let concat = tempConcatFile {
             try? FileManager.default.removeItem(at: concat)
             tempConcatFile = nil
         }
-        assetReader?.cancelReading()
         assetReader = nil
         assetOutput = nil
         formatDesc = nil
@@ -1635,6 +1695,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
     private func beginPumping() {
         let myGen = generation
+        let myProdGen = startProducerLocked()
         let activeRenderer = renderer
         activeRenderer.requestMediaDataWhenReady(on: queue) { [weak self] in
             guard let self, self.running, self.generation == myGen, self.renderer === activeRenderer else { return }
@@ -1647,32 +1708,22 @@ final class SpatialAudioEngine: @unchecked Sendable {
                     self.restartLocked(at: resumeAt, preferPCMOnFailure: true)
                     return
                 }
-                switch self.sourceMode {
-                case .mp4AssetEC3:
-                    if let output = self.assetOutput, let sample = output.copyNextSampleBuffer() {
-                        activeRenderer.enqueue(sample)
-                    } else {
-                        activeRenderer.stopRequestingMediaData()
-                        return
-                    }
-                case .fmp4PipeEC3:
-                    if let sample = self.readNextMKVEC3SampleBufferLocked() {
-                        activeRenderer.enqueue(sample)
-                    } else {
-                        activeRenderer.stopRequestingMediaData()
-                        return
-                    }
-                case .pcmPipe:
-                    if let sample = self.readNextPCMSampleBufferLocked() {
-                        activeRenderer.enqueue(sample)
-                    } else {
-                        activeRenderer.stopRequestingMediaData()
-                        return
-                    }
-                case .none:
-                    activeRenderer.stopRequestingMediaData()
-                    return
+                var sample: CMSampleBuffer?
+                var isEOF = false
+                var aborted = false
+                self.ringCond.lock()
+                while self.producerGeneration == myProdGen && self.ringBuffer.isEmpty && !self.ringEOF {
+                    self.ringCond.wait(until: Date().addingTimeInterval(0.05))
                 }
+                if self.producerGeneration != myProdGen { aborted = true }
+                else if !self.ringBuffer.isEmpty {
+                    sample = self.ringBuffer.removeFirst()
+                    self.ringCond.broadcast()
+                } else { isEOF = self.ringEOF }
+                self.ringCond.unlock()
+                if aborted { return }
+                if let sample { activeRenderer.enqueue(sample) }
+                else if isEOF { activeRenderer.stopRequestingMediaData(); return }
             }
         }
     }
@@ -2842,13 +2893,13 @@ actor LoudnessAnalyzer {
     private var inFlight = Set<String>()
 
     nonisolated func cachedLUFS(for filmKey: String) -> Double? {
-        let key = "lufs." + filmKey
+        let key = "dlufs." + filmKey
         guard defaults.object(forKey: key) != nil else { return nil }
         let val = defaults.double(forKey: key)
         return (val > -60 && val < 0) ? val : nil
     }
 
-    func measure(mediaPath: String, filmKey: String, audioFFIndex: Int?, duration: Double) async -> Double? {
+    func measure(mediaPath: String, filmKey: String, audioFFIndex: Int?, sourceChannels: Int = 2, duration: Double) async -> Double? {
         if let hit = cachedLUFS(for: filmKey) { return hit }
         guard duration > 30, FileManager.default.fileExists(atPath: mediaPath),
               !inFlight.contains(filmKey) else { return nil }
@@ -2859,6 +2910,10 @@ actor LoudnessAnalyzer {
             let sampleStart = max(10.0, duration * 0.25)
             let sampleDur = min(180.0, max(30.0, duration * 0.30))
             let map = audioFFIndex.map { "0:\($0)" } ?? "0:a:0"
+            // Speech-band dialogue-gated loudness (isolating Center FC on 5.1/7.1) for true Dialnorm consistency.
+            let af = sourceChannels >= 6
+                ? "pan=mono|c0=0.72*FC+0.14*FL+0.14*FR,highpass=f=250,lowpass=f=3400,ebur128=framelog=quiet"
+                : "highpass=f=250,lowpass=f=3400,ebur128=framelog=quiet"
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
             task.qualityOfService = .background
@@ -2869,7 +2924,7 @@ actor LoudnessAnalyzer {
                 "-t", String(format: "%.1f", sampleDur),
                 "-i", mediaPath,
                 "-map", map, "-vn", "-sn", "-dn",
-                "-af", "ebur128=framelog=quiet",
+                "-af", af,
                 "-f", "null", "-"
             ]
             let errPipe = Pipe()
@@ -2892,12 +2947,12 @@ actor LoudnessAnalyzer {
         }.value
 
         if let result {
-            defaults.set(result, forKey: "lufs." + filmKey)
+            defaults.set(result, forKey: "dlufs." + filmKey)
         }
         return result
     }
 
-    static func gainDB(forIntegratedLUFS lufs: Double, targetLUFS: Double = -18.0) -> Double {
+    static func gainDB(forIntegratedLUFS lufs: Double, targetLUFS: Double = -24.0) -> Double {
         let delta = targetLUFS - lufs
         return max(-6.0, min(6.0, (delta * 10.0).rounded() / 10.0))
     }

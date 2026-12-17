@@ -1377,12 +1377,121 @@ private struct LibraryGroup: Identifiable {
     }
 }
 
+private struct ArtworkPickerSheet: View {
+    @ObservedObject var library: Library
+    let film: Film
+    @Environment(\.dismiss) private var dismiss
+    @State private var tab = "posters"
+    @State private var loading = true
+    @State private var artwork = TMDBArtworkSet(posters: [], backdrops: [], logos: [])
+
+    private var match: Match? { library.info[film.id] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(match?.title ?? match?.name ?? film.title).font(.title3.bold())
+                    Text("Choose Artwork from TMDB").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker("Kind", selection: $tab) {
+                    Text("Posters").tag("posters")
+                    Text("Backdrops").tag("backdrops")
+                    Text("Logos").tag("logos")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 240)
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+
+            if loading {
+                Spacer()
+                MavloLoader(size: 40).frame(maxWidth: .infinity)
+                Spacer()
+            } else {
+                let items: [TMDBArtworkImage] = tab == "posters" ? artwork.posters : (tab == "backdrops" ? artwork.backdrops : artwork.logos)
+                if items.isEmpty {
+                    Spacer()
+                    Text("No \(tab) available on TMDB for this title.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                    Spacer()
+                } else {
+                    let cols = tab == "posters"
+                        ? [GridItem(.adaptive(minimum: 112), spacing: 14)]
+                        : [GridItem(.adaptive(minimum: 196), spacing: 14)]
+                    ScrollView {
+                        LazyVGrid(columns: cols, spacing: 14) {
+                            ForEach(items) { item in
+                                let isCurrent = (tab == "posters" && match?.poster_path == item.file_path)
+                                    || (tab == "backdrops" && match?.backdrop_path == item.file_path)
+                                    || (tab == "logos" && match?.logo_path == item.file_path)
+                                Button {
+                                    if tab == "posters" { library.applyCustomArtwork(for: film, poster: item.file_path) }
+                                    else if tab == "backdrops" { library.applyCustomArtwork(for: film, backdrop: item.file_path) }
+                                    else { library.applyCustomArtwork(for: film, logo: item.file_path) }
+                                    dismiss()
+                                } label: {
+                                    ZStack(alignment: .topTrailing) {
+                                        if let req = ArtworkRequests.request(item.file_path, size: tab == "posters" ? "w342" : "w500") {
+                                            AsyncImage(request: req) { phase in
+                                                if let img = phase.image {
+                                                    img.resizable()
+                                                        .aspectRatio(contentMode: tab == "logos" ? .fit : .fill)
+                                                        .padding(tab == "logos" ? 12 : 0)
+                                                } else {
+                                                    Color.white.opacity(0.06)
+                                                }
+                                            }
+                                        }
+                                        if isCurrent {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(amber)
+                                                .padding(6)
+                                        }
+                                    }
+                                    .frame(height: tab == "posters" ? 168 : (tab == "backdrops" ? 112 : 84))
+                                    .frame(maxWidth: .infinity)
+                                    .background(Color.white.opacity(0.05))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .strokeBorder(isCurrent ? amber : .white.opacity(0.14), lineWidth: isCurrent ? 2 : 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(2)
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 640, height: 480)
+        .preferredColorScheme(.dark)
+        .tint(.orange)
+        .task {
+            let id = match?.id ?? 0
+            let tok = Vault.read("tmdb")
+            artwork = await Artwork.shared.allArtwork(id: id, movie: film.episode == nil, token: tok)
+            loading = false
+        }
+    }
+}
+
 struct Home: View {
     @ObservedObject var library: Library
     @State private var ratingOpen = false
     @State private var episodesOpen = false
     @State private var bluRayOpen = false
     @State private var extrasOpen = false
+    @State private var artworkPickerFilm: Film?
+    @State private var queueOpen = false
+    @State private var addProfileOpen = false
+    @State private var newProfileName = ""
     @State private var castOpen = false
     @State private var activeCollection: (id: Int, name: String)?
     @State private var pendingDelete: [Film] = []
@@ -1595,6 +1704,21 @@ struct Home: View {
                 let sa = da > 0 ? da : Double.greatestFiniteMagnitude
                 let sb = db > 0 ? db : Double.greatestFiniteMagnitude
                 if abs(sa - sb) > 1 { return sa < sb }
+            case "resolution":
+                func qualityRank(_ f: Film) -> Int {
+                    let n = (f.bdmvRoot ?? f.url).lastPathComponent.lowercased()
+                    var score = 0
+                    if n.contains("2160") || n.contains("4k") || n.contains("uhd") { score += 400 }
+                    else if n.contains("1080") { score += 200 }
+                    else if n.contains("720") { score += 100 }
+                    if f.isBluRayDisc || n.contains("remux") { score += 40 }
+                    if n.contains("dovi") || n.contains("dv.") || n.contains("dolby") { score += 25 }
+                    else if n.contains("hdr") { score += 15 }
+                    return score
+                }
+                let qa = qualityRank(a.active)
+                let qb = qualityRank(b.active)
+                if qa != qb { return qa > qb }
             default:
                 break
             }
@@ -1877,6 +2001,19 @@ struct Home: View {
                 .help("Play with a subtitle file").disabled(library.playing)
                 Menu {
                     Button {
+                        library.enqueueNext(film)
+                    } label: {
+                        Label("Play Next", systemImage: "text.insert")
+                    }
+                    if let col = collectionFor(film) {
+                        Button {
+                            let seriesFilms = library.films.filter { library.info[$0.id]?.collection_id == col.id }
+                            library.enqueueCollection(seriesFilms)
+                        } label: {
+                            Label("Queue \(col.name)", systemImage: "square.stack.3d.up")
+                        }
+                    }
+                    Button {
                         library.toggleWatched(for: film)
                     } label: {
                         Label(watched ? "Mark as Unwatched" : "Mark as Watched",
@@ -1900,6 +2037,13 @@ struct Home: View {
                         library.refreshMetadata(for: film)
                     } label: {
                         Label("Refresh Artwork & Info", systemImage: "arrow.clockwise")
+                    }
+                    if (library.info[film.id]?.id ?? 0) > 0 {
+                        Button {
+                            artworkPickerFilm = film
+                        } label: {
+                            Label("Choose Artwork…", systemImage: "photo.on.rectangle.angled")
+                        }
                     }
                     if position > 0 || watched {
                         Button {
@@ -2029,6 +2173,11 @@ struct Home: View {
                                         Label((library.progress[film.id] ?? 0) > 0 ? "Resume" : "Play", systemImage: "play.fill")
                                     }
                                     Button {
+                                        library.enqueueNext(film)
+                                    } label: {
+                                        Label("Play Next", systemImage: "text.insert")
+                                    }
+                                    Button {
                                         library.toggleWatched(for: film)
                                     } label: {
                                         Label(tileWatched ? "Mark as Unwatched" : "Mark as Watched",
@@ -2045,6 +2194,13 @@ struct Home: View {
                                         library.refreshMetadata(for: film)
                                     } label: {
                                         Label("Refresh Artwork & Info", systemImage: "arrow.clockwise")
+                                    }
+                                    if (library.info[film.id]?.id ?? 0) > 0 {
+                                        Button {
+                                            artworkPickerFilm = film
+                                        } label: {
+                                            Label("Choose Artwork…", systemImage: "photo.on.rectangle.angled")
+                                        }
                                     }
                                     Divider()
                                     Button(role: .destructive) {
@@ -2111,6 +2267,7 @@ struct Home: View {
                             Text("Highest Rated").tag("rating")
                             Text("Release Year").tag("year")
                             Text("Shortest First").tag("duration")
+                            Text("Resolution (4K First)").tag("resolution")
                         }
                         .pickerStyle(.inline)
                     } label: {
@@ -2122,6 +2279,73 @@ struct Home: View {
                         Image(systemName: "shuffle")
                     }
                     .help("Pick a random unwatched title")
+
+                    if !library.upNextQueue.isEmpty {
+                        Button { queueOpen.toggle() } label: {
+                            Image(systemName: "list.and.film")
+                        }
+                        .help("Up Next Queue (\(library.upNextQueue.count))")
+                        .popover(isPresented: $queueOpen) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Text("Up Next").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("Clear") { library.clearQueue(); queueOpen = false }
+                                        .buttonStyle(.plain).font(.caption).foregroundStyle(.orange)
+                                }
+                                ForEach(library.upNextQueue) { qFilm in
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            queueOpen = false
+                                            library.play(qFilm)
+                                        } label: {
+                                            Text(library.info[qFilm.id]?.title ?? qFilm.title)
+                                                .lineLimit(1)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .buttonStyle(.plain)
+                                        Button { library.removeFromQueue(qFilm) } label: {
+                                            Image(systemName: "xmark").font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                            .padding(14)
+                            .frame(width: 240)
+                        }
+                    }
+
+                    Menu {
+                        ForEach(library.profiles) { prof in
+                            Button {
+                                library.switchProfile(to: prof.id)
+                            } label: {
+                                if library.activeProfileID == prof.id {
+                                    Label(prof.name, systemImage: "checkmark")
+                                } else {
+                                    Text(prof.name)
+                                }
+                            }
+                        }
+                        Divider()
+                        Button {
+                            newProfileName = ""
+                            addProfileOpen = true
+                        } label: {
+                            Label("Add Profile…", systemImage: "person.badge.plus")
+                        }
+                        if library.activeProfileID != "default" && library.activeProfileID != "guest" {
+                            Button(role: .destructive) {
+                                library.removeProfile(library.activeProfileID)
+                            } label: {
+                                Label("Delete \"\(library.activeProfile.name)\"", systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: library.isGuestProfile ? "person.crop.circle.dashed" : "person.crop.circle")
+                    }
+                    .help("Profile: \(library.activeProfile.name)")
                 }
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
@@ -2144,6 +2368,16 @@ struct Home: View {
         }
         .onChange(of: visible) { _, list in
             if let first = list.first, !list.contains(where: { $0 == library.selected }) { library.select(first) }
+        }
+        .sheet(item: $artworkPickerFilm) { target in
+            ArtworkPickerSheet(library: library, film: target)
+        }
+        .alert("New Viewer Profile", isPresented: $addProfileOpen) {
+            TextField("Name", text: $newProfileName)
+            Button("Create") { library.addProfile(name: newProfileName) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Keeps watch progress and ratings separate without touching your primary profile or Trakt.")
         }
         .confirmationDialog(
             pendingDelete.first?.isRemote == true
@@ -2220,6 +2454,7 @@ struct Preferences: View {
     @State var newServerName = ""
     @State var newServerURL = ""
     @State var newServerKey = ""
+    @StateObject private var lanDiscovery = LANDiscoveryBrowser()
     @Environment(\.webAuthenticationSession) private var authentication
     @State var error = ""
 
@@ -2830,6 +3065,29 @@ struct Preferences: View {
                         }
                     }
                 }
+                if !lanDiscovery.devices.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Discovered on Local Network").font(.caption).foregroundStyle(.secondary)
+                        ForEach(lanDiscovery.devices) { dev in
+                            HStack {
+                                Image(systemName: "wifi").foregroundStyle(.orange)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(dev.name).font(.subheadline)
+                                    Text("\(dev.kind.rawValue) · \(dev.suggestedURL)")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Use") {
+                                    newServerKind = dev.kind
+                                    newServerName = dev.name
+                                    newServerURL = dev.suggestedURL
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
                 Picker("Source type", selection: $newServerKind) {
                     ForEach(MediaServer.Kind.allCases, id: \.self) { kind in
                         Text(kind.rawValue).tag(kind)
@@ -2921,17 +3179,75 @@ struct Preferences: View {
             token = Vault.read("tmdb")
             omdb = Vault.read("omdb")
             client = defaults.string(forKey: "client") ?? ""
+            lanDiscovery.start()
             Task {
                 library.cloudSyncStatus = await CloudSyncManager.shared.statusLabel()
                 speakerEngineStatus = await CoreMLActiveSpeakerEngine.shared.statusLabel()
             }
         }
-        .onDisappear { _ = save() }
+        .onDisappear {
+            lanDiscovery.stop()
+            _ = save()
+        }
+    }
+}
+
+@MainActor
+final class MavloAppDelegate: NSObject, NSApplicationDelegate {
+    static weak var sharedLibrary: Library?
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        guard let library = Self.sharedLibrary else { return nil }
+        let menu = NSMenu(title: "Mavlo")
+        if let active = library.playback {
+            let playItem = NSMenuItem(
+                title: active.paused ? "Resume Playback" : "Pause Playback",
+                action: #selector(toggleActivePlayback),
+                keyEquivalent: ""
+            )
+            playItem.target = self
+            menu.addItem(playItem)
+            menu.addItem(.separator())
+        }
+        let recents = library.recentFilms(limit: 3)
+        if !recents.isEmpty {
+            let header = NSMenuItem(title: "Quick Resume", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            for film in recents {
+                let name = library.info[film.id]?.title ?? library.info[film.id]?.name ?? film.title
+                let prog = Int((library.progress[film.id] ?? 0).rounded())
+                let suffix = prog >= 95 ? " · Watched" : (prog > 0 ? " · \(prog)%" : "")
+                let item = NSMenuItem(title: "\(name)\(suffix)", action: #selector(resumeRecent(_:)), keyEquivalent: "")
+                item.representedObject = film.id
+                item.target = self
+                menu.addItem(item)
+            }
+        }
+        return menu.items.isEmpty ? nil : menu
+    }
+
+    @objc private func toggleActivePlayback() {
+        Self.sharedLibrary?.playback?.togglePlayPause()
+    }
+
+    @objc private func resumeRecent(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let library = Self.sharedLibrary,
+              let film = library.films.first(where: { $0.id == id }) else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        if let current = library.playback, current.film != film {
+            current.close()
+        }
+        if !library.playing {
+            library.play(film)
+        }
     }
 }
 
 @main
 struct Mavlo: App {
+    @NSApplicationDelegateAdaptor(MavloAppDelegate.self) private var appDelegate
     @StateObject private var library = Library()
     @State private var splashVisible = true
     @Environment(\.scenePhase) private var scenePhase
@@ -2952,6 +3268,7 @@ struct Mavlo: App {
             .frame(minWidth: 800, minHeight: 500)
             .preferredColorScheme(.dark)
             .task {
+                MavloAppDelegate.sharedLibrary = library
                 try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
                 if !library.initialScanDone { library.scan() }
             }

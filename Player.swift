@@ -192,6 +192,74 @@ final class Library: ObservableObject {
     @Published var rating = 0
     @Published var hardwareSummary = ""
     @Published var cloudSyncStatus = ""
+    @Published var profiles: [ViewerProfile] = ViewerProfile.loadAll()
+    @Published var activeProfileID: String = defaults.string(forKey: "activeProfileID") ?? "default"
+    @Published var upNextQueue = [Film]()
+
+    var activeProfile: ViewerProfile {
+        profiles.first(where: { $0.id == activeProfileID }) ?? .primary
+    }
+
+    var isGuestProfile: Bool { activeProfile.isGuest }
+
+    private func pKey(_ base: String, _ filmKey: String) -> String {
+        activeProfileID == "default" ? (base + filmKey) : ("prof.\(activeProfileID)." + base + filmKey)
+    }
+
+    func switchProfile(to id: String) {
+        guard profiles.contains(where: { $0.id == id }), id != activeProfileID else { return }
+        activeProfileID = id
+        defaults.set(id, forKey: "activeProfileID")
+        progress = Dictionary(uniqueKeysWithValues: films.map { ($0.id, defaults.double(forKey: pKey("resume.", $0.key))) })
+        rating = selected.map { defaults.integer(forKey: pKey("rating.", $0.key)) } ?? 0
+        if activeProfileID == "default" {
+            let currentFilms = films
+            Task {
+                await syncFromCloud(library: currentFilms)
+                await syncFromTrakt(library: currentFilms)
+            }
+        }
+    }
+
+    func addProfile(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let prof = ViewerProfile(id: UUID().uuidString.prefix(8).lowercased(), name: trimmed, isGuest: false)
+        profiles.insert(prof, at: max(1, profiles.count - 1))
+        ViewerProfile.saveAll(profiles)
+        switchProfile(to: prof.id)
+    }
+
+    func removeProfile(_ id: String) {
+        guard id != "default" && id != "guest" else { return }
+        profiles.removeAll { $0.id == id }
+        ViewerProfile.saveAll(profiles)
+        if activeProfileID == id { switchProfile(to: "default") }
+    }
+
+    func enqueueNext(_ film: Film) {
+        upNextQueue.removeAll { $0 == film }
+        upNextQueue.insert(film, at: 0)
+    }
+
+    func enqueueBack(_ film: Film) {
+        guard !upNextQueue.contains(film) else { return }
+        upNextQueue.append(film)
+    }
+
+    func enqueueCollection(_ list: [Film]) {
+        for f in list where !upNextQueue.contains(f) {
+            upNextQueue.append(f)
+        }
+    }
+
+    func removeFromQueue(_ film: Film) {
+        upNextQueue.removeAll { $0 == film }
+    }
+
+    func clearQueue() {
+        upNextQueue.removeAll()
+    }
     let trakt = Trakt()
     @Published var generation = 0
     @Published private(set) var roots = defaults.stringArray(forKey: "roots") ?? []
@@ -347,7 +415,7 @@ final class Library: ObservableObject {
     }
 
     private func pushCloudState(for film: Film) {
-        guard defaults.object(forKey: "enableCloudSync") as? Bool ?? true else { return }
+        guard activeProfileID == "default", defaults.object(forKey: "enableCloudSync") as? Bool ?? true else { return }
         let rec = CloudFilmRecord(
             progress: progress[film.id] ?? defaults.double(forKey: "resume." + film.key),
             watched: isWatched(film),
@@ -365,7 +433,7 @@ final class Library: ObservableObject {
 
     private func syncFromCloud(library: [Film]) async {
         cloudSyncStatus = await CloudSyncManager.shared.statusLabel()
-        guard defaults.object(forKey: "enableCloudSync") as? Bool ?? true, !library.isEmpty else { return }
+        guard activeProfileID == "default", defaults.object(forKey: "enableCloudSync") as? Bool ?? true, !library.isEmpty else { return }
         let remote = await CloudSyncManager.shared.pullAll(filmKeys: library.map(\.key))
         guard !Task.isCancelled else { return }
         for film in library {
@@ -460,7 +528,7 @@ final class Library: ObservableObject {
     }
 
     private func syncFromTrakt(library: [Film]) async {
-        guard trakt.connected, !library.isEmpty else { return }
+        guard activeProfileID == "default", trakt.connected, !library.isEmpty else { return }
         let clientID = defaults.string(forKey: "client") ?? ""
         let rawOAuth = Vault.read("oauth")
         guard !clientID.isEmpty, !rawOAuth.isEmpty else { return }
@@ -524,7 +592,7 @@ final class Library: ObservableObject {
             guard !Task.isCancelled else { return }
             let previous = selected
             films = library
-            progress = Dictionary(uniqueKeysWithValues: films.map { ($0.id, defaults.double(forKey: "resume." + $0.key)) })
+            progress = Dictionary(uniqueKeysWithValues: films.map { ($0.id, defaults.double(forKey: pKey("resume.", $0.key))) })
             if let previous, library.contains(previous) {
                 select(previous)
             } else {
@@ -553,7 +621,7 @@ final class Library: ObservableObject {
         for key in keySet {
             for prefix in ["resume.", "duration.", "rating.", "watched.", "lastWatched.", "cloudUpdated.",
                            "audio.", "sub.", "subdelay.", "subdelaymap.", "subsynced.", "audiodelay.",
-                           "subMode.", "subSize.", "subPosScreen.", "subPosPicture.", "subBackdrop."] {
+                           "subMode.", "subSize.", "subPosScreen.", "subPosPicture.", "subBackdrop.", "bookmarks."] {
                 defaults.removeObject(forKey: prefix + key)
             }
             try? fm.removeItem(at: cache.appendingPathComponent(key + ".jpg"))
@@ -658,9 +726,9 @@ final class Library: ObservableObject {
 
     func resetProgress(for film: Film) {
         progress[film.id] = 0
-        defaults.removeObject(forKey: "resume." + film.key)
-        defaults.removeObject(forKey: "watched." + film.key)
-        defaults.removeObject(forKey: "lastWatched." + film.key)
+        defaults.removeObject(forKey: pKey("resume.", film.key))
+        defaults.removeObject(forKey: pKey("watched.", film.key))
+        defaults.removeObject(forKey: pKey("lastWatched.", film.key))
         pushCloudState(for: film)
     }
 
@@ -669,10 +737,10 @@ final class Library: ObservableObject {
             resetProgress(for: film)
         } else {
             progress[film.id] = 100
-            defaults.set(100.0, forKey: "resume." + film.key)
-            defaults.set(true, forKey: "watched." + film.key)
-            defaults.set(Date().timeIntervalSinceReferenceDate, forKey: "lastWatched." + film.key)
-            if trakt.connected {
+            defaults.set(100.0, forKey: pKey("resume.", film.key))
+            defaults.set(true, forKey: pKey("watched.", film.key))
+            defaults.set(Date().timeIntervalSinceReferenceDate, forKey: pKey("lastWatched.", film.key))
+            if activeProfileID == "default", trakt.connected {
                 trakt.send(film, info[film.id], event: "stop", progress: 100)
             }
             pushCloudState(for: film)
@@ -680,7 +748,30 @@ final class Library: ObservableObject {
     }
 
     func lastWatchedDate(for film: Film) -> Double {
-        defaults.double(forKey: "lastWatched." + film.key)
+        defaults.double(forKey: pKey("lastWatched.", film.key))
+    }
+
+    func recentFilms(limit: Int = 3) -> [Film] {
+        films
+            .filter { lastWatchedDate(for: $0) > 0 }
+            .sorted { lastWatchedDate(for: $0) > lastWatchedDate(for: $1) }
+            .prefix(limit)
+            .map { $0 }
+    }
+
+    func applyCustomArtwork(for film: Film, poster: String? = nil, backdrop: String? = nil, logo: String? = nil) {
+        guard var hit = info[film.id] else { return }
+        if let poster { hit.poster_path = poster }
+        if let backdrop { hit.backdrop_path = backdrop }
+        if let logo {
+            hit.logo_path = logo
+            hit.logo_checked = true
+            hit.logo_version = 2
+        }
+        info[film.id] = hit
+        let file = cache.appendingPathComponent(film.key + "-ratings.json")
+        try? JSONEncoder().encode(hit).write(to: file, options: .atomic)
+        generation += 1
     }
 
     func refreshMetadata(for film: Film) {
@@ -747,11 +838,11 @@ final class Library: ObservableObject {
 
     func select(_ film: Film?) {
         selected = film
-        rating = film.map { defaults.integer(forKey: "rating." + $0.key) } ?? 0
+        rating = film.map { defaults.integer(forKey: pKey("rating.", $0.key)) } ?? 0
     }
 
     func isWatched(_ film: Film) -> Bool {
-        defaults.bool(forKey: "watched." + film.key) || (progress[film.id] ?? 0) >= 80
+        defaults.bool(forKey: pKey("watched.", film.key)) || (progress[film.id] ?? 0) >= 80
     }
 
     func metadata(_ film: Film) async {
@@ -773,14 +864,14 @@ final class Library: ObservableObject {
     func rate(_ film: Film, _ value: Int) {
         rating = value
         if value <= 0 {
-            defaults.removeObject(forKey: "rating." + film.key)
+            defaults.removeObject(forKey: pKey("rating.", film.key))
             pushCloudState(for: film)
             return
         }
-        defaults.set(value, forKey: "rating." + film.key)
-        if trakt.connected {
+        defaults.set(value, forKey: pKey("rating.", film.key))
+        if activeProfileID == "default", trakt.connected {
             if !isWatched(film) {
-                defaults.set(true, forKey: "watched." + film.key)
+                defaults.set(true, forKey: pKey("watched.", film.key))
                 trakt.send(film, info[film.id], event: "stop", progress: 100)
             }
             trakt.send(film, info[film.id], event: "rating", rating: value)
@@ -812,8 +903,14 @@ final class Library: ObservableObject {
         message = ""
         select(film)
         defaults.set(film.id, forKey: "last")
+        if upNextQueue.first == film {
+            upNextQueue.removeFirst()
+        }
         let offset = restart ? 0 : progress[film.id] ?? 0
-        let upNext = nextEpisode(after: film)
+        let lastTS = lastWatchedDate(for: film)
+        let resumeRewind: Double = (!restart && offset > 0 && offset < 95 && lastTS > 0
+            && (Date().timeIntervalSinceReferenceDate - lastTS) >= 120) ? 3.0 : 0.0
+        let upNext = upNextQueue.first(where: { $0 != film }) ?? nextEpisode(after: film)
         let shouldAutoplayNext = defaults.object(forKey: "autoplayNextEpisode") as? Bool ?? true
         var creditsCompleted = false
         playback = Playback(
@@ -821,6 +918,7 @@ final class Library: ObservableObject {
             match: info[film.id],
             nextEpisode: upNext,
             offset: offset,
+            resumeRewindSeconds: resumeRewind,
             subtitle: subtitle,
             bluRayTitle: bluRayTitle,
             onPlayNext: { [weak self] next in
@@ -836,26 +934,30 @@ final class Library: ObservableObject {
             if event == "credits" {
                 creditsCompleted = true
                 progress[film.id] = 100
-                defaults.set(100.0, forKey: "resume." + film.key)
-                defaults.set(true, forKey: "watched." + film.key)
-                defaults.set(Date().timeIntervalSinceReferenceDate, forKey: "lastWatched." + film.key)
-                trakt.send(film, info[film.id], event: "stop", progress: 100)
-                self.pushCloudState(for: film)
+                defaults.set(100.0, forKey: pKey("resume.", film.key))
+                defaults.set(true, forKey: pKey("watched.", film.key))
+                defaults.set(Date().timeIntervalSinceReferenceDate, forKey: pKey("lastWatched.", film.key))
+                if activeProfileID == "default" {
+                    trakt.send(film, info[film.id], event: "stop", progress: 100)
+                    self.pushCloudState(for: film)
+                }
                 return
             }
             if event != "error" && event != "cancel" {
                 let effectiveValue = (creditsCompleted && event == "stop") ? 100.0 : value
                 progress[film.id] = effectiveValue
-                defaults.set(effectiveValue, forKey: "resume." + film.key)
-                defaults.set(Date().timeIntervalSinceReferenceDate, forKey: "lastWatched." + film.key)
+                defaults.set(effectiveValue, forKey: pKey("resume.", film.key))
+                defaults.set(Date().timeIntervalSinceReferenceDate, forKey: pKey("lastWatched.", film.key))
                 if effectiveValue >= 80 {
-                    defaults.set(true, forKey: "watched." + film.key)
+                    defaults.set(true, forKey: pKey("watched.", film.key))
                 }
                 if event != "progress" {
-                    if !(creditsCompleted && event == "stop") {
-                        trakt.send(film, info[film.id], event: event, progress: effectiveValue)
+                    if activeProfileID == "default" {
+                        if !(creditsCompleted && event == "stop") {
+                            trakt.send(film, info[film.id], event: event, progress: effectiveValue)
+                        }
+                        self.pushCloudState(for: film)
                     }
-                    self.pushCloudState(for: film)
                 }
             }
             if ["stop", "error", "cancel"].contains(event) {

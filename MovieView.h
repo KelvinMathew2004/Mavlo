@@ -87,6 +87,15 @@ enableBitstream:(BOOL)enableBitstream
    useGpuNext:(BOOL)useGpuNext
    completion:(void (^)(BOOL ok, BOOL usingGpuNext))completion;
 
+/// Returns the live measured display refresh rate (Hz) from CADisplayLink, or 0 if unavailable.
+- (double)measuredDisplayFPS;
+
+/// Returns the live smoothed active-picture average luminance (0.0 dark .. 1.0 bright), or -1 if unavailable.
+- (double)currentFrameAverageLuma;
+
+/// Applies a localized bottom 0..14% shadow-toe lift (0.0 off .. 0.06 max) for bright-room SDR projectors.
+- (void)setShadowToeLift:(double)lift;
+
 /// Tears down the Metal/IOSurface bridge, render context, and mpv handle cleanly.
 - (void)shutdown;
 

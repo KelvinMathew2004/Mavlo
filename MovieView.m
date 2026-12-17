@@ -49,6 +49,18 @@ static void *lookupGLProc(void *ctx, const char *name) {
 - (void)destroyIOSurfaceBridge;
 - (BOOL)ensureIOSurfaceWidth:(int)w height:(int)h;
 - (BOOL)ensureSnapshotTexture;
+- (void)handleDisplayLinkTick:(CADisplayLink *)link API_AVAILABLE(macos(14.0));
+- (void)stopDisplayLink;
+@end
+
+@interface MovieDisplayLinkProxy : NSObject
+@property (nonatomic, weak) MovieView *target;
+@end
+
+@implementation MovieDisplayLinkProxy
+- (void)tick:(CADisplayLink *)link API_AVAILABLE(macos(14.0)) {
+    [self.target handleDisplayLinkTick:link];
+}
 @end
 
 static void mpvRedrawCallback(void *ctx) {
@@ -66,7 +78,8 @@ typedef struct {
     float isHDR;         // 1.0 when outputting PQ/HLG HDR EDR, 0.0 for SDR
     float dynamicGain;   // subtle HDR10+ / DV RPU dynamic scene exposure shaping (1.0 neutral)
     float temporalAlpha; // exponential smoothing factor for flicker-free ambient glow
-    float _pad[3];
+    float shadowToeLift; // localized bright-room SDR/projector shadow-toe lift (0.0 neutral)
+    float _pad[2];
 } AmbientUniforms;
 
 static NSString *const kMetalShadersSource =
@@ -87,7 +100,7 @@ static NSString *const kMetalShadersSource =
  "    float isHDR;\n"
  "    float dynamicGain;\n"
  "    float temporalAlpha;\n"
- "    float _pad0;\n"
+ "    float shadowToeLift;\n"
  "    float _pad1;\n"
  "    float _pad2;\n"
  "};\n"
@@ -109,12 +122,21 @@ static NSString *const kMetalShadersSource =
  "    return clamp(mix(scaled, soft, smoothstep(0.80, 1.05, c)), float3(0.0), float3(1.0));\n"
  "}\n"
  "\n"
+ "static inline float3 applyShadowToeLift(float3 rgb, float lift, float isHDR) {\n"
+ "    if (isHDR > 0.5 || lift <= 0.0005) return rgb;\n"
+ "    float3 c = max(rgb, float3(0.0));\n"
+ "    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));\n"
+ "    float toe = smoothstep(0.0, 0.015, luma) * (1.0 - smoothstep(0.02, 0.16, luma));\n"
+ "    return clamp(c + float3(lift * toe), float3(0.0), float3(1.0));\n"
+ "}\n"
+ "\n"
  "fragment half4 fragPassthrough(VertexOut in [[stage_in]],\n"
  "                               texture2d<half> videoTex [[texture(0)]],\n"
  "                               sampler linearSamp [[sampler(0)]],\n"
  "                               constant AmbientUniforms &u [[buffer(0)]]) {\n"
  "    float3 rgb = float3(videoTex.sample(linearSamp, in.uv).rgb);\n"
  "    rgb = applyDynamicSceneTrim(rgb, u.dynamicGain, u.isHDR);\n"
+ "    rgb = applyShadowToeLift(rgb, u.shadowToeLift, u.isHDR);\n"
  "    return half4(half3(rgb), half(1.0));\n"
  "}\n"
  "\n"
@@ -173,6 +195,7 @@ static NSString *const kMetalShadersSource =
  "        float2 safeUV = clamp(in.uv, rectMin + px, rectMax - px);\n"
  "        float3 rgb = float3(videoTex.sample(linearSamp, safeUV).rgb);\n"
  "        rgb = applyDynamicSceneTrim(rgb, u.dynamicGain, u.isHDR);\n"
+ "        rgb = applyShadowToeLift(rgb, u.shadowToeLift, u.isHDR);\n"
  "        return half4(half3(rgb), half(1.0));\n"
  "    }\n"
  "    float leftPad = rectMin.x;\n"
@@ -240,6 +263,11 @@ static NSString *const kMetalShadersSource =
     BOOL ambientHistoryValid;
     double lastAmbientUpdateTime;
     id<MTLTexture> snapshotTex;
+    id<MTLTexture> lumaSampleTex;
+    atomic_bool lumaSampleInFlight;
+    double lastLumaSampleTime;
+    os_unfair_lock lumaLock;
+    double smoothedFrameLuma;
 
     BOOL metalFXAvailable;
     BOOL metalFXEnabled;
@@ -257,6 +285,7 @@ static NSString *const kMetalShadersSource =
     float ambientBrightness;
     float ambientSpread;
     float dynamicSceneGain;
+    float shadowToeLift;
 
     BOOL edrEnabled;
     BOOL colorSpacePQ;
@@ -270,6 +299,14 @@ static NSString *const kMetalShadersSource =
     dispatch_queue_t renderQueue;
     atomic_bool renderPending;
     atomic_bool shuttingDown;
+    atomic_bool hasActiveDisplayLink;
+    atomic_bool frameRequested;
+    CADisplayLink *displayLink;
+    MovieDisplayLinkProxy *displayLinkProxy;
+    os_unfair_lock fpsLock;
+    double lastVSyncTimestamp;
+    double lastVSyncWall;
+    double smoothedDisplayFPS;
     atomic_bool speakerTrackingEnabled;
     atomic_bool snapshotInFlight;
     double lastSnapshotTime;
@@ -300,16 +337,27 @@ static NSString *const kMetalShadersSource =
     ambientBrightness = 0.75f;
     ambientSpread = 0.95f;
     dynamicSceneGain = 1.0f;
+    shadowToeLift = 0.0f;
     hdrMinLuma = 0.005;
     hdrMaxLuma = 1000.0;
 
     renderQueue = dispatch_queue_create("com.mavlo.metal.render", DISPATCH_QUEUE_SERIAL);
     atomic_init(&renderPending, false);
     atomic_init(&shuttingDown, false);
+    atomic_init(&hasActiveDisplayLink, false);
+    atomic_init(&frameRequested, false);
+    fpsLock = OS_UNFAIR_LOCK_INIT;
+    lastVSyncTimestamp = 0.0;
+    lastVSyncWall = 0.0;
+    smoothedDisplayFPS = 0.0;
     atomic_init(&speakerTrackingEnabled, false);
     atomic_init(&snapshotInFlight, false);
+    atomic_init(&lumaSampleInFlight, false);
     lastSnapshotTime = 0.0;
+    lastLumaSampleTime = 0.0;
     snapshotLock = OS_UNFAIR_LOCK_INIT;
+    lumaLock = OS_UNFAIR_LOCK_INIT;
+    smoothedFrameLuma = -1.0;
     cachedDrawableWidth = 0;
     cachedDrawableHeight = 0;
 
@@ -338,8 +386,68 @@ static NSString *const kMetalShadersSource =
     return YES;
 }
 
+- (void)stopDisplayLink {
+    atomic_store(&hasActiveDisplayLink, false);
+    CADisplayLink *old = displayLink;
+    displayLink = nil;
+    if (old) {
+        if ([NSThread isMainThread]) { [old invalidate]; }
+        else { dispatch_async(dispatch_get_main_queue(), ^{ [old invalidate]; }); }
+    }
+}
+
+- (double)measuredDisplayFPS {
+    os_unfair_lock_lock(&fpsLock);
+    double fps = smoothedDisplayFPS;
+    os_unfair_lock_unlock(&fpsLock);
+    return fps;
+}
+
+- (void)handleDisplayLinkTick:(CADisplayLink *)link API_AVAILABLE(macos(14.0)) {
+    if (atomic_load(&shuttingDown)) return;
+    double now = CACurrentMediaTime();
+    double dt = link.targetTimestamp - link.timestamp;
+    if ((dt <= 0.002 || dt >= 0.06) && lastVSyncTimestamp > 0.0) {
+        dt = link.timestamp - lastVSyncTimestamp;
+    }
+    lastVSyncTimestamp = link.timestamp;
+    os_unfair_lock_lock(&fpsLock);
+    lastVSyncWall = now;
+    if (dt > 0.002 && dt < 0.06) {
+        double instFPS = 1.0 / dt;
+        smoothedDisplayFPS = (smoothedDisplayFPS > 1.0) ? (smoothedDisplayFPS * 0.85 + instFPS * 0.15) : instFPS;
+    }
+    os_unfair_lock_unlock(&fpsLock);
+
+    if (!gpuNextActive && atomic_exchange(&frameRequested, false)) {
+        bool expected = false;
+        if (atomic_compare_exchange_strong(&renderPending, &expected, true)) {
+            dispatch_async(renderQueue, ^{
+                atomic_store(&self->renderPending, false);
+                [self renderFrameOnRenderQueue];
+            });
+        }
+    }
+}
+
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
+    [self stopDisplayLink];
+    if (self.window && !atomic_load(&shuttingDown)) {
+        if (@available(macOS 14.0, *)) {
+            if (!displayLinkProxy) {
+                displayLinkProxy = [[MovieDisplayLinkProxy alloc] init];
+                displayLinkProxy.target = self;
+            }
+            os_unfair_lock_lock(&fpsLock);
+            lastVSyncTimestamp = 0.0;
+            lastVSyncWall = CACurrentMediaTime();
+            os_unfair_lock_unlock(&fpsLock);
+            displayLink = [self displayLinkWithTarget:displayLinkProxy selector:@selector(tick:)];
+            [displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+            atomic_store(&hasActiveDisplayLink, true);
+        }
+    }
     [self syncLayerMetrics];
     [self scheduleRender];
 }
@@ -562,6 +670,14 @@ static NSString *const kMetalShadersSource =
     }
 }
 
+- (void)setShadowToeLift:(double)lift {
+    float clamped = (float)fmax(0.0, fmin(0.06, lift));
+    dispatch_async(renderQueue, ^{
+        self->shadowToeLift = clamped;
+    });
+    [self scheduleRender];
+}
+
 - (void)setAmbientEnabled:(BOOL)enabled brightness:(double)brightness spread:(double)spread {
     float b = (float)fmax(0.0, fmin(2.0, brightness));
     float s = (float)fmax(0.15, fmin(2.0, spread));
@@ -658,6 +774,26 @@ static NSString *const kMetalShadersSource =
     } else {
         [self scheduleRender];
     }
+}
+
+- (BOOL)ensureLumaSampleTexture {
+    if (!metalDevice) return NO;
+    if (lumaSampleTex) return YES;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                    width:16
+                                                                                   height:9
+                                                                                mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModeShared;
+    lumaSampleTex = [metalDevice newTextureWithDescriptor:desc];
+    return lumaSampleTex != nil;
+}
+
+- (double)currentFrameAverageLuma {
+    os_unfair_lock_lock(&lumaLock);
+    double v = smoothedFrameLuma;
+    os_unfair_lock_unlock(&lumaLock);
+    return v;
 }
 
 - (BOOL)ensureSnapshotTexture {
@@ -916,6 +1052,7 @@ enableBitstream:(BOOL)enableBitstream {
     mpv_set_option_string(player, "vo", "gpu-next");
     mpv_set_option_string(player, "gpu-api", "vulkan");
     mpv_set_option_string(player, "gpu-context", "macvk");
+    mpv_set_option_string(player, "target-colorspace-hint", "yes");
     int64_t widVal = (int64_t)(intptr_t)((__bridge void *)vkTarget);
     mpv_set_option(player, "wid", MPV_FORMAT_INT64, &widVal);
 
@@ -1088,7 +1225,16 @@ enableBitstream:(BOOL)enableBitstream
 }
 
 - (void)scheduleRender {
-    if (atomic_load(&shuttingDown)) return;
+    if (atomic_load(&shuttingDown) || gpuNextActive) return;
+    if (atomic_load(&hasActiveDisplayLink)) {
+        os_unfair_lock_lock(&fpsLock);
+        double age = CACurrentMediaTime() - lastVSyncWall;
+        os_unfair_lock_unlock(&fpsLock);
+        if (age < 0.15) {
+            atomic_store(&frameRequested, true);
+            return;
+        }
+    }
     bool expected = false;
     if (!atomic_compare_exchange_strong(&renderPending, &expected, true)) {
         return;
@@ -1214,6 +1360,7 @@ enableBitstream:(BOOL)enableBitstream
         u.spread = ambientSpread;
         u.isHDR = isHDRFrame ? 1.0f : 0.0f;
         u.dynamicGain = dynamicSceneGain;
+        u.shadowToeLift = shadowToeLift;
 
         if (!useAmbient) {
             [self encodePassWithCommandBuffer:cmdBuf
@@ -1319,6 +1466,46 @@ enableBitstream:(BOOL)enableBitstream
             }];
         }
 
+        if (pipeSnapshot &&
+            !atomic_load(&lumaSampleInFlight) &&
+            (now - lastLumaSampleTime >= 0.33) &&
+            [self ensureLumaSampleTexture]) {
+            [self encodePassWithCommandBuffer:cmdBuf
+                                       target:lumaSampleTex
+                                     pipeline:pipeSnapshot
+                                         tex0:sourceTex
+                                         tex1:nil
+                                         tex2:nil
+                                     uniforms:&u];
+            lastLumaSampleTime = now;
+            atomic_store(&lumaSampleInFlight, true);
+            id<MTLTexture> lTex = lumaSampleTex;
+            MovieView * __weak weakLuma = self;
+            [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
+                (void)cb;
+                MovieView *strongSelf = weakLuma;
+                if (!strongSelf) return;
+                if (!atomic_load(&strongSelf->shuttingDown)) {
+                    uint8_t bytes[16 * 9 * 4];
+                    [lTex getBytes:bytes bytesPerRow:16 * 4 fromRegion:MTLRegionMake2D(0, 0, 16, 9) mipmapLevel:0];
+                    double sum = 0.0;
+                    for (int p = 0; p < 16 * 9; ++p) {
+                        double b = bytes[p * 4] / 255.0;
+                        double g = bytes[p * 4 + 1] / 255.0;
+                        double r = bytes[p * 4 + 2] / 255.0;
+                        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    }
+                    double avg = sum / (16.0 * 9.0);
+                    os_unfair_lock_lock(&strongSelf->lumaLock);
+                    strongSelf->smoothedFrameLuma = (strongSelf->smoothedFrameLuma < 0.0)
+                        ? avg
+                        : (strongSelf->smoothedFrameLuma * 0.75 + avg * 0.25);
+                    os_unfair_lock_unlock(&strongSelf->lumaLock);
+                }
+                atomic_store(&strongSelf->lumaSampleInFlight, false);
+            }];
+        }
+
         [cmdBuf presentDrawable:drawable];
         [cmdBuf commit];
         if (renderer) {
@@ -1359,6 +1546,7 @@ enableBitstream:(BOOL)enableBitstream
 
 - (void)shutdown {
     atomic_store(&shuttingDown, true);
+    [self stopDisplayLink];
     atomic_store(&speakerTrackingEnabled, false);
     os_unfair_lock_lock(&snapshotLock);
     latestSnapshotData = nil;
@@ -1375,6 +1563,7 @@ enableBitstream:(BOOL)enableBitstream
                 CGLSetCurrentContext(NULL);
             }
             self->snapshotTex = nil;
+            self->lumaSampleTex = nil;
             self->ambientHistA = nil;
             self->ambientHistB = nil;
             self->ambientHistoryValid = NO;
