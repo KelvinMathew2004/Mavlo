@@ -1099,11 +1099,58 @@ actor Artwork {
         return hit
     }
 
+    static func manualMatchID(for film: Film) -> Int? {
+        let id = defaults.integer(forKey: "tmdbMatch." + film.key)
+        return id > 0 ? id : nil
+    }
+
+    func searchMatches(query: String, movie: Bool, token: String) async throws -> [Match] {
+        struct Results: Decodable { let results: [Match] }
+        let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { throw APIError(message: "Add a TMDB read token in Settings → Accounts.") }
+        guard var components = URLComponents(string: "https://api.themoviedb.org/3/search/\(movie ? "movie" : "tv")") else {
+            throw URLError(.badURL)
+        }
+        components.queryItems = [URLQueryItem(name: "query", value: query), URLQueryItem(name: "include_adult", value: "false")]
+        guard let url = components.url else { throw URLError(.badURL) }
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw APIError(message: "TMDB search failed. Check your read token and try again.")
+        }
+        return try JSONDecoder().decode(Results.self, from: data).results.filter { $0.id > 0 }
+    }
+
+    func pinMatch(_ match: Match, for film: Film) throws {
+        guard match.id > 0 else { throw URLError(.cannotParseResponse) }
+        let file = cache.appendingPathComponent(film.key + "-ratings.json")
+        try JSONEncoder().encode(match).write(to: file, options: .atomic)
+        defaults.set(match.id, forKey: "tmdbMatch." + film.key)
+    }
+
+    func resetPinnedMatch(for film: Film) {
+        defaults.removeObject(forKey: "tmdbMatch." + film.key)
+        try? FileManager.default.removeItem(at: cache.appendingPathComponent(film.key + "-ratings.json"))
+    }
+
+    static func decodeMatchDetails(_ data: Data) throws -> Match {
+        // Detail responses use genre objects. Cached matches use their display names.
+        guard var item = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw URLError(.cannotParseResponse)
+        }
+        if let genres = item["genres"] as? [[String: Any]] {
+            item["genres"] = genres.compactMap { $0["name"] as? String }
+        }
+        return try JSONDecoder().decode(Match.self, from: JSONSerialization.data(withJSONObject: item))
+    }
+
     func match(_ film: Film, token: String) async throws -> Match? {
         let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let movie = film.episode == nil
+        let pinnedID = Self.manualMatchID(for: film)
         let file = cache.appendingPathComponent(film.key + "-ratings.json")
-        if let data = try? Data(contentsOf: file), var hit = try? JSONDecoder().decode(Match.self, from: data) {
+        if let data = try? Data(contentsOf: file), var hit = try? JSONDecoder().decode(Match.self, from: data), pinnedID == nil || pinnedID == hit.id {
             var changed = false
             if hit.logo_version != 2, !token.isEmpty {
                 let result = await logo(id: hit.id, movie: movie, token: token)
@@ -1144,6 +1191,7 @@ actor Artwork {
                     changed = true
                 }
             }
+            guard pinnedID == Self.manualMatchID(for: film) else { throw CancellationError() }
             if changed {
                 try? JSONEncoder().encode(hit).write(to: file, options: .atomic)
             }
@@ -1151,15 +1199,16 @@ actor Artwork {
         }
         guard !token.isEmpty else { return LocalSidecarLoader.load(for: film) }
         var hit: Match?
-        if let tmdbID = film.remoteTMDBID, movie,
-           let directURL = URL(string: "https://api.themoviedb.org/3/movie/\(tmdbID)") {
+        if let tmdbID = pinnedID ?? (movie ? film.remoteTMDBID : nil),
+           let directURL = URL(string: "https://api.themoviedb.org/3/\(movie ? "movie" : "tv")/\(tmdbID)") {
             var directReq = URLRequest(url: directURL)
             directReq.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
             if let (data, resp) = try? await URLSession.shared.data(for: directReq),
                (resp as? HTTPURLResponse)?.statusCode == 200 {
-                hit = try? JSONDecoder().decode(Match.self, from: data)
+                hit = try? Self.decodeMatchDetails(data)
             }
         }
+        if hit == nil, pinnedID != nil { throw APIError(message: "Couldn’t load the pinned TMDB match. Try refreshing later.") }
         if hit == nil {
             var url = URLComponents(string: "https://api.themoviedb.org/3/search/" + (movie ? "movie" : "tv"))!
             var items = [URLQueryItem(name: "query", value: film.title)]
@@ -1206,6 +1255,7 @@ actor Artwork {
             hit.recommendation_ids = details.recommendationIDs
             hit.rich_version = 3
         }
+        guard pinnedID == Self.manualMatchID(for: film) else { throw CancellationError() }
         try JSONEncoder().encode(hit).write(to: file, options: .atomic)
         return overlayLocalSidecar(hit, film: film)
     }

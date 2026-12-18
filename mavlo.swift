@@ -1619,6 +1619,134 @@ private struct LibraryGroup: Identifiable {
     }
 }
 
+private struct MetadataMatchSheet: View {
+    @ObservedObject var library: Library
+    let film: Film
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var results: [Match] = []
+    @State private var searching = false
+    @State private var saving = false
+    @State private var didSearch = false
+    @State private var issue: String?
+    @State private var operation: Task<Void, Never>?
+
+    private var pinnedID: Int? { Artwork.manualMatchID(for: film) }
+    private var currentID: Int? { library.info[film.id]?.id }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Match Metadata").font(.title2.bold())
+                    Text(film.title).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            HStack {
+                TextField(film.episode == nil ? "Movie title" : "TV show title", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(search)
+                Button("Search", action: search)
+                    .disabled(saving || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if searching || saving {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let issue {
+                ContentUnavailableView("Couldn’t Complete the Match", systemImage: "exclamationmark.circle", description: Text(issue))
+            } else if results.isEmpty {
+                ContentUnavailableView(didSearch ? "No Matches Found" : "Find the Right Title",
+                                       systemImage: "magnifyingglass",
+                                       description: Text(didSearch ? "Try a shorter title or another spelling." : "Search TMDB and select the result for this file."))
+            } else {
+                List(results, id: \.id) { result in
+                    Button {
+                        apply(result)
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 5).fill(.quaternary)
+                                if let poster = result.poster_path, !poster.isEmpty,
+                                   let request = ArtworkRequests.request(poster, size: "w185") {
+                                    AsyncImage(request: request) { phase in
+                                        phase.image?.resizable().scaledToFit()
+                                    }
+                                }
+                            }
+                            .frame(width: 38, height: 56)
+                            .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(result.title ?? result.name ?? "Untitled").font(.headline)
+                                let year = String((result.release_date ?? result.first_air_date ?? "").prefix(4))
+                                if !year.isEmpty { Text(year).foregroundStyle(.secondary) }
+                            }
+                            Spacer()
+                            if result.id == currentID || result.id == pinnedID {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.orange)
+                                    .accessibilityLabel("Current match")
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .listStyle(.plain)
+            }
+            if pinnedID != nil {
+                Button("Use Automatic Match") {
+                    operation?.cancel()
+                    operation = Task {
+                        await library.resetMetadataMatch(for: film)
+                        dismiss()
+                    }
+                }
+                .disabled(saving)
+            }
+        }
+        .padding(20)
+        .frame(width: 510, height: 420)
+        .onAppear {
+            query = film.title
+            search()
+        }
+        .onDisappear { operation?.cancel() }
+    }
+
+    private func search() {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty, !saving else { return }
+        operation?.cancel()
+        searching = true
+        issue = nil
+        operation = Task {
+            do {
+                let matches = try await Artwork.shared.searchMatches(query: term, movie: film.episode == nil, token: Vault.read("tmdb"))
+                guard !Task.isCancelled else { return }
+                results = matches
+                didSearch = true
+            } catch {
+                guard !Task.isCancelled else { return }
+                issue = error.localizedDescription
+            }
+            searching = false
+        }
+    }
+
+    private func apply(_ match: Match) {
+        saving = true
+        operation = Task {
+            do {
+                try await library.setMetadataMatch(match, for: film)
+                dismiss()
+            } catch {
+                issue = error.localizedDescription
+                saving = false
+            }
+        }
+    }
+}
+
 private struct ArtworkPickerSheet: View {
     @ObservedObject var library: Library
     let film: Film
@@ -2126,8 +2254,10 @@ private struct MediaDetailPage: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var ratingOpen = false
     @State private var artworkPickerOpen = false
+    @State private var metadataMatchOpen = false
     @State private var durationSeconds: Double?
     @State private var techInfo: MediaTechInfo?
+    @State private var versionInfo = [String: MediaTechInfo]()
     @State private var loadingTech = true
     @State private var selectedSeason: Int = 1
     @State private var seasonDetails = [Int: EpisodeDetails]()
@@ -2180,10 +2310,18 @@ private struct MediaDetailPage: View {
         guard !isShow else { return [] }
         let tid = match?.id ?? 0
         return library.films.filter { other in
-            guard other.episode == nil else { return false }
+            guard other.episode == nil, library.isAllowedForActiveProfile(other) else { return false }
             if tid > 0, let otid = library.info[other.id]?.id, otid > 0 { return otid == tid }
             return other.title.lowercased() == film.title.lowercased() && other.year == film.year
         }
+    }
+
+    private func versionMenuTitle(_ version: Film) -> String {
+        let name = version.isRemote ? version.label : version.url.deletingPathExtension().lastPathComponent
+        let info = version.id == film.id ? techInfo : versionInfo[version.id]
+        guard let info else { return name }
+        return ([name, info.resolution, info.hdrBadge, info.audioSummary, info.formattedSize])
+            .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private var collectionMovies: [Film] {
@@ -2453,8 +2591,14 @@ private struct MediaDetailPage: View {
                                     if versions.count > 1 {
                                         Menu {
                                             ForEach(versions) { ver in
-                                                Button(ver.url.deletingPathExtension().lastPathComponent) {
+                                                Button {
                                                     onOpenFilm(ver)
+                                                } label: {
+                                                    if ver.id == film.id {
+                                                        Label(versionMenuTitle(ver), systemImage: "checkmark")
+                                                    } else {
+                                                        Text(versionMenuTitle(ver))
+                                                    }
                                                 }
                                             }
                                         } label: {
@@ -2518,6 +2662,9 @@ private struct MediaDetailPage: View {
                                             })
                                         }
                                         items.append(.item("Refresh Artwork & Info", symbol: "arrow.clockwise") { library.refreshMetadata(for: film) })
+                                        if library.canChangeMetadataMatch {
+                                            items.append(.item("Match Metadata…", symbol: "magnifyingglass") { metadataMatchOpen = true })
+                                        }
                                         if (match?.id ?? 0) > 0 {
                                             items.append(.item("Choose Artwork…", symbol: "photo.on.rectangle.angled") { artworkPickerOpen = true })
                                         }
@@ -2904,6 +3051,9 @@ private struct MediaDetailPage: View {
         .ignoresSafeArea(.container, edges: .top)
         .onExitCommand(perform: onBack)
         .background(SwipeBackGestureMonitor(onBack: onBack).allowsHitTesting(false))
+        .sheet(isPresented: $metadataMatchOpen) {
+            MetadataMatchSheet(library: library, film: film)
+        }
         .sheet(isPresented: $artworkPickerOpen) {
             ArtworkPickerSheet(library: library, film: film)
         }
@@ -2941,6 +3091,15 @@ private struct MediaDetailPage: View {
             techInfo = await MediaTechProbe.shared.probe(target)
             loadingTech = false
         }
+        .task(id: versions.map(\.id)) {
+            guard versions.count > 1 else { versionInfo.removeAll(); return }
+            for version in versions where version.id != film.id && !version.isRemote {
+                guard !Task.isCancelled else { return }
+                let details = await MediaTechProbe.shared.probe(version)
+                guard !Task.isCancelled else { return }
+                versionInfo[version.id] = details
+            }
+        }
         .task(id: "\(film.id)-\(selectedSeason)-\(match?.id ?? 0)") {
             guard isShow, let showID = match?.id, showID > 0 else { return }
             loadingSeason = true
@@ -2960,6 +3119,7 @@ struct Home: View {
 
     @State private var ratingOpen = false
     @State private var artworkPickerFilm: Film?
+    @State private var metadataMatchFilm: Film?
     @State private var queueOpen = false
     @State private var addProfileOpen = false
     @State private var statsOpen = false
@@ -3525,6 +3685,11 @@ struct Home: View {
         Button { library.refreshMetadata(for: film) } label: {
             Label("Refresh Artwork & Info", systemImage: "arrow.clockwise")
         }
+        if library.canChangeMetadataMatch {
+            Button { metadataMatchFilm = film } label: {
+                Label("Match Metadata…", systemImage: "magnifyingglass")
+            }
+        }
         if (library.info[film.id]?.id ?? 0) > 0 {
             Button { artworkPickerFilm = film } label: {
                 Label("Choose Artwork…", systemImage: "photo.on.rectangle.angled")
@@ -3632,6 +3797,9 @@ struct Home: View {
                         })
                     }
                     items.append(.item("Refresh Artwork & Info", symbol: "arrow.clockwise") { library.refreshMetadata(for: film) })
+                    if library.canChangeMetadataMatch {
+                        items.append(.item("Match Metadata…", symbol: "magnifyingglass") { metadataMatchFilm = film })
+                    }
                     if (match?.id ?? 0) > 0 {
                         items.append(.item("Choose Artwork…", symbol: "photo.on.rectangle.angled") { artworkPickerFilm = film })
                     }
@@ -4608,6 +4776,9 @@ struct Home: View {
                 if detailFilm != nil { detailFilm = nil }
                 if filter == "Home" { filter = "Library" }
             }
+        }
+        .sheet(item: $metadataMatchFilm) { target in
+            MetadataMatchSheet(library: library, film: target)
         }
         .sheet(item: $artworkPickerFilm) { target in
             ArtworkPickerSheet(library: library, film: target)

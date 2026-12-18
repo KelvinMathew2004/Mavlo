@@ -99,13 +99,17 @@ Automatic HDR-to-SDR tone mapping uses the connected display and its HDR headroo
 | `[` / `]` | Playback Speed |
 | `,` / `.` | Frame Step Backward / Forward |
 | `L` | A-B Scene Loop |
-| `I` | Toggle Stream & Hardware Specs Overlay |
+| `I` | Toggle Playback Info |
 | `C` / `⇧C` | Save Tone-Mapped Screenshot / Copy On-Screen Text |
 | `M` | Identify Song (Shazam) |
 | `T` | Float Window on Top |
 | `Esc` / `Q` | Return to Library |
 
 ---
+
+Press **I** while watching to check the source video, decoder, display refresh rate, audio output, and dropped frames. For encoded passthrough, Mavlo shows the carrier it sends. The receiver reports the decoded format. **Copy Playback Info** copies the on-screen details without the media path.
+
+Use **Match Metadata** from a library item’s menu to search TMDB, choose the correct result, or return to automatic matching. Choices are saved per file, so artwork refreshes keep the selected TMDB ID.
 
 ## Optional Services
 
@@ -155,6 +159,8 @@ Install FFmpeg, then run the letterbox checks from the repository root.
 mkdir -p .build
 swiftc Letterbox.swift Tests/LetterboxTests.swift -o .build/LetterboxTests
 .build/LetterboxTests
+swiftc PlaybackDiagnostics.swift Tests/PlaybackDiagnosticsTests.swift -o .build/PlaybackDiagnosticsTests
+.build/PlaybackDiagnosticsTests
 ```
 
 ## Credits

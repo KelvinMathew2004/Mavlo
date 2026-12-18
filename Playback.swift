@@ -3664,7 +3664,7 @@ final class Playback: ObservableObject {
     @Published var searchingOnlineSubs = false
     @Published var onlineSubMessage = ""
     @Published var showSpecs = false
-    @Published var streamSpecs = ""
+    @Published private(set) var playbackDiagnostics: PlaybackDiagnostics?
     @Published var audio = ""
     @Published var captions = ""
     @Published var secondaryCaptions = "no"
@@ -6382,75 +6382,14 @@ final class Playback: ObservableObject {
     }
 
     private func refreshSpecs() {
-        if inAirPlayVideo {
-            streamSpecs = airPlayModeLabel.isEmpty ? "AirPlay 2 Video" : airPlayModeLabel
-            return
-        }
-        if inChromecast {
-            streamSpecs = "Chromecast · \(chromecastDeviceName)"
-            return
-        }
-        if inDLNA {
-            streamSpecs = "DLNA · \(dlnaDeviceName)"
-            return
-        }
-        let w = Int(surface.read("video-params/w")) ?? 0
-        let h = Int(surface.read("video-params/h")) ?? 0
-        let res = w >= 3800 ? "4K" : (w >= 1900 ? "1080p" : (h > 0 ? "\(h)p" : ""))
-        let matrix = surface.read("video-params/colormatrix").lowercased()
-        let gamma = surface.read("video-params/gamma").lowercased()
-        let primaries = surface.read("video-params/primaries").lowercased()
-        let hdr: String = {
-            if let dyn = dynamicHDRProfile?.badgeLabel { return dyn }
-            if matrix == "dolbyvision" || surface.read("video-params/dolby-vision") == "yes" { return "DV" }
-            if gamma == "pq" { return "HDR10" }
-            if gamma == "hlg" { return "HLG" }
-            if primaries.contains("2020") { return "HDR" }
-            return "SDR"
-        }()
-        let videoBadge = [res, hdr].filter { !$0.isEmpty }.joined(separator: " ")
-        let codec = surface.read("video-codec-name").uppercased()
-        let fps = Double(surface.read("container-fps")) ?? Double(surface.read("estimated-vf-fps")) ?? 0
-        let fpsStr = fps > 0 ? String(format: "%.3g fps", fps) : ""
-
-        let audioFormat: String = {
-            let full = tracks.first { $0.kind == "audio" && $0.id == audio }?.title ?? ""
-            let parts = full.components(separatedBy: " · ")
-            return parts.count >= 2 ? parts[1] : full
-        }()
-
-        let outMode: String = {
-            if bitstream { return "HDMI Bitstream" }
-            if spatialAudioMode != .none { return spatialAudioMode.rawValue }
-            if !dacStatus.isEmpty { return dacStatus }
-            if let dev = resolvedAudioDevice {
-                return dev.channelLabel.isEmpty ? "PCM" : "\(dev.channelLabel) PCM"
-            }
-            return "PCM"
-        }()
-
-        let audioBadge = [audioFormat, outMode].filter { !$0.isEmpty }.joined(separator: " → ")
-        let vBits = Double(surface.read("video-bitrate")) ?? 0
-        let aBits = Double(surface.read("audio-bitrate")) ?? 0
-        let totalMbps = (vBits + aBits) / 1_000_000.0
-        let bitrateTag = totalMbps >= 0.4 ? String(format: "%.1f Mbps", totalMbps) : ""
-
-        let rawDropped = Int(surface.read("frame-drop-count")) ?? 0
-        let dropped = max(0, rawDropped - droppedFramesBaseline)
-        let dropTag = dropped > 0 ? "Drop: \(dropped)" : ""
-        let engineTag: String = {
-            if gpuNextActive { return "gpu-next" }
-            if nativeAppleHDRActive { return "Apple HDR" }
-            if activePQEDR || activeHLGEDR { return String(format: "EDR %.1f×", activeEDRMultiplier) }
-            if lowBatteryCinemaMode { return "Battery Saver" }
-            return ""
-        }()
-        let partyTag = watchParty.isActive ? watchParty.statusLabel : ""
-
-        streamSpecs = [videoBadge, codec, fpsStr, audioBadge, bitrateTag, engineTag, partyTag, dropTag]
-            .filter { !$0.isEmpty }
-            .joined(separator: "  ·  ")
         writeLiveStatusSnapshot()
+    }
+
+    private var castDiagnosticsRoute: String? {
+        if inAirPlayVideo { return airPlayModeLabel.isEmpty ? "AirPlay 2 Video" : airPlayModeLabel }
+        if inChromecast { return "Chromecast · \(chromecastDeviceName)" }
+        if inDLNA { return "DLNA · \(dlnaDeviceName)" }
+        return nil
     }
 
     private func writeLiveStatusSnapshot() {
@@ -6542,6 +6481,19 @@ final class Playback: ObservableObject {
                 "source": pipController.debugWindowSource
             ]
         ]
+        if showSpecs {
+            let updated: PlaybackDiagnostics?
+            if let castDiagnosticsRoute {
+                updated = PlaybackDiagnostics(castRoute: castDiagnosticsRoute)
+            } else if let display = payload["display"] as? [String: Any],
+                      let video = payload["video"] as? [String: Any],
+                      let audio = payload["audio"] as? [String: Any] {
+                updated = PlaybackDiagnostics(display: display, video: video, audio: audio)
+            } else {
+                updated = nil
+            }
+            if playbackDiagnostics != updated { playbackDiagnostics = updated }
+        }
         if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: cache.appendingPathComponent("live_status.json"), options: .atomic)
         }
@@ -8943,6 +8895,56 @@ private struct PinnedSpeakerPlacement: Equatable {
     let speakerCenter: CGPoint
 }
 
+private struct PlaybackDiagnosticsCard: View {
+    let diagnostics: PlaybackDiagnostics
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Label("Playback Info", systemImage: "info.circle")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(diagnostics.report, forType: .string)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .help("Copy playback info")
+                .accessibilityLabel("Copy playback info")
+                Button(action: close) {
+                    Image(systemName: "xmark")
+                }
+                .help("Close playback info")
+                .accessibilityLabel("Close playback info")
+            }
+            .buttonStyle(.borderless)
+            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 8) {
+                ForEach(diagnostics.rows, id: \.label) { row in
+                    GridRow {
+                        Text(row.label).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(row.detail)
+                            .monospacedDigit()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .font(.callout)
+            if let note = diagnostics.footnote {
+                Text(note).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: 520)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18))
+        .environment(\.colorScheme, .dark)
+    }
+}
+
 struct Screening: View {
     @ObservedObject var player: Playback
     private var subSize: Int { player.subtitleFontSize }
@@ -10615,20 +10617,13 @@ struct Screening: View {
                 Spacer()
             }
             .transition(.move(edge: .top).combined(with: .opacity))
-        } else if player.showSpecs && !player.streamSpecs.isEmpty {
+        } else if player.showSpecs, let diagnostics = player.playbackDiagnostics, !player.inPiP {
             VStack {
-                Text(player.streamSpecs)
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .foregroundStyle(.white.opacity(0.92))
-                    .padding(.horizontal, 14).padding(.vertical, 7)
-                    .glassEffect(.regular, in: Capsule())
-                    .frame(maxWidth: 540)
-                    .padding(.top, 26)
-                Spacer()
+                PlaybackDiagnosticsCard(diagnostics: diagnostics, close: player.toggleSpecs)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 24)
+                Spacer(minLength: 0)
             }
-            .allowsHitTesting(false)
         } else if !player.syncStatus.isEmpty || player.syncing {
             VStack {
                 HStack(spacing: 8) {

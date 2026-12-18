@@ -1,0 +1,56 @@
+# Mavlo roadmap
+
+Prioritize dependable Mac playback, projector and receiver setups, and fast library maintenance. Hardware-dependent claims move to the README once verified on the relevant equipment.
+
+## Competitor benchmarks
+
+| Player | Useful benchmark | Mavlo priority |
+| --- | --- | --- |
+| [Infuse](https://firecore.com/infuse) | Unified library, iCloud continuity, cloud sources, and Apple TV and mobile clients | Make Mac library corrections and recovery dependable. Expand to other Apple devices after validating the Mac pipeline. |
+| [IINA](https://www.iina.io/) | Customizable Mac controls, shortcuts, native interactions, and extensions | Add shortcut and gesture editing before opening a plugin API. Keep the default controls simple. |
+| [Plex](https://support.plex.tv/articles/multiple-editions/) | Distinct editions and playback versions, plus [offline downloads](https://support.plex.tv/articles/downloads-overview/) | Improve the existing Versions picker, then add durable downloads for supported server sources. |
+| [Jellyfin](https://jellyfin.org/docs/general/clients/index.html) | Direct play, remuxing, and transcoding based on client support | Explain why a stream transcodes and make network recovery predictable. |
+
+## P0 · Release and playback confidence
+
+- [ ] Test auto and manual PiP resize, return, and close on Retina and non-Retina screens.
+- [ ] Verify DD+ Atmos and TrueHD Atmos on a receiver. Record the source metadata, transport, and receiver indication separately.
+- [ ] Test the Epson playback path with SDR and HDR sources, 23.976/24 fps, display sleep, HDMI reconnect, and dark- and bright-room tone mapping.
+- [ ] Test SDR, HDR10, HLG, and Dolby Vision profile 5, 7, and 8 fixtures. Document any profile-specific fallback.
+- [ ] Add an automated fixture suite for seek, pause, resume, subtitles, variable aspect ratio, and repeated PiP entry.
+- [ ] Run the Developer ID release with the provisioning profile and notarization enabled. Install the final DMG on a clean Mac without Homebrew.
+- [ ] Verify SharePlay start, late join, resync, and missing titles on two Apple Accounts. Verify Shazam catalog matching in the same release build.
+- [ ] Record exact bundled dependency versions, license notices, and source links.
+- [ ] Add a user-initiated diagnostic export for failures. Redact file paths and credentials by default.
+
+## P1 · Library and theater usability
+
+- [x] Expand Stream Info into a panel with separate source, rendering, display, output, and dropped-frame details.
+- [x] Add a TMDB search and manual match picker with a way to restore automatic matching.
+- [x] Show resolution, HDR mode, audio format, and file size for inspected local files in the existing Versions picker.
+- [ ] Let users name distinct cuts, choose a preferred version, and keep progress separate for different edits of a movie.
+- [ ] Add preview and confirmation for applying a corrected TV match to an entire show.
+- [ ] Add library backup and restore for source locations, settings, pinned matches, and local watch state. Keep login credentials in Keychain and prompt for access to missing folders.
+- [ ] Add custom collections, smart filters, and optional Home section ordering.
+- [ ] Add a setup assistant using the existing calibration pattern, audio routing, and diagnostics.
+- [ ] Save per-display cinema presets for SDR projection, OLED, and laptop playback.
+- [ ] Add keyboard and gesture editing with conflict detection and a reset action.
+- [ ] Audit keyboard focus, VoiceOver, high contrast, and projector viewing distance across the library and player.
+- [ ] Add a signed update path for GitHub builds with an opt-in update check.
+
+## P2 · Media server and offline reliability
+
+- [ ] Show Direct Play, Direct Stream, or Transcode when the server reports its decision.
+- [ ] Recover interrupted playback at the last stable position, with manual retry and source status.
+- [ ] Add resumable downloads for supported Plex, Jellyfin, and Emby items. Preserve available audio and subtitle tracks and offer storage controls.
+- [ ] Queue server watch-state updates while offline. Merge by timestamp and account after reconnecting.
+- [ ] Add a per-server compatibility suite for authentication, token expiry, watch state, subtitles, estimates, and alternate source IDs.
+- [ ] Display unreachable sources without emptying their cached library views.
+- [ ] Evaluate cloud storage sources after offline mode is stable, beginning with the services users request.
+
+## P3 · Companion experiences
+
+- [ ] Improve continuity across Macs, including watch progress and explicit conflict resolution.
+- [ ] Refine the existing couch remote with clearer session status and accessible controls.
+- [ ] Prototype an Apple TV client, then evaluate iPad and iPhone.
+- [ ] Explore an extension interface for subtitle and metadata providers after core APIs stabilize.

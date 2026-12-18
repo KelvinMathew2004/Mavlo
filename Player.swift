@@ -1037,14 +1037,36 @@ final class Library: ObservableObject {
         generation += 1
     }
 
-    func refreshMetadata(for film: Film) {
-        let fm = FileManager.default
-        try? fm.removeItem(at: cache.appendingPathComponent(film.key + "-ratings.json"))
-        try? fm.removeItem(at: film.frame)
+    var canChangeMetadataMatch: Bool {
+        !isGuestProfile && activeProfile.effectiveMaturity == .all
+    }
+
+    func setMetadataMatch(_ match: Match, for film: Film) async throws {
+        guard canChangeMetadataMatch, privateFoldersUnlocked || !isPrivate(film) else {
+            throw APIError(message: "The active profile can’t edit this match.")
+        }
+        try await Artwork.shared.pinMatch(match, for: film)
+        refreshMetadataView(for: film)
+    }
+
+    func resetMetadataMatch(for film: Film) async {
+        guard canChangeMetadataMatch, privateFoldersUnlocked || !isPrivate(film) else { return }
+        await Artwork.shared.resetPinnedMatch(for: film)
+        refreshMetadataView(for: film)
+    }
+
+    private func refreshMetadataView(for film: Film) {
         info.removeValue(forKey: film.id)
         unmatchedIDs.remove(film.id)
         generation += 1
         Task { await metadata(film) }
+    }
+
+    func refreshMetadata(for film: Film) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: cache.appendingPathComponent(film.key + "-ratings.json"))
+        try? fm.removeItem(at: film.frame)
+        refreshMetadataView(for: film)
     }
 
     func openFromSpotlight(id: String) {
@@ -1129,7 +1151,7 @@ final class Library: ObservableObject {
                 unmatchedIDs.insert(film.id)
             }
         } catch {
-            if !Task.isCancelled { message = "TMDB lookup failed. Check your read token and network." }
+            if !(error is CancellationError), !Task.isCancelled { message = "TMDB lookup failed. Check your read token and network." }
         }
     }
 
