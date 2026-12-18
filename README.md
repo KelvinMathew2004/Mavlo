@@ -81,6 +81,8 @@ Automatic HDR-to-SDR tone mapping uses the connected display and its HDR headroo
 
 ## Playback Controls
 
+These are the defaults. Change or clear playback shortcuts in **Settings → Controls**. Escape and disc navigation stay available, and holding the assigned Play or Pause key still plays at 2×.
+
 | Shortcut | Action |
 | --- | --- |
 | `Space` (hold: 2×) | Play / Pause (hold for 2× speed) |
@@ -174,6 +176,8 @@ swiftc PlaybackDiagnostics.swift Tests/PlaybackDiagnosticsTests.swift -o .build/
 swiftc LibraryBackup.swift Tests/LibraryBackupTests.swift -o .build/LibraryBackupTests
 .build/LibraryBackupTests
 bash Tests/run-offline-checks.sh
+swiftc PlaybackShortcuts.swift Tests/PlaybackShortcutsTests.swift -o .build/PlaybackShortcutsTests
+.build/PlaybackShortcutsTests
 ```
 
 ## Credits

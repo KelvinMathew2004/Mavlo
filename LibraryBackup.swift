@@ -23,6 +23,7 @@ struct LibraryBackup: Codable {
         case flag(Bool)
         case number(Double)
         case text(String)
+        case bytes(Data)
 
         init?(stored: Any) {
             if let value = stored as? NSNumber {
@@ -30,6 +31,8 @@ struct LibraryBackup: Codable {
                 else { self = .number(value.doubleValue) }
             } else if let value = stored as? String {
                 self = .text(value)
+            } else if let value = stored as? Data {
+                self = .bytes(value)
             } else {
                 return nil
             }
@@ -40,6 +43,7 @@ struct LibraryBackup: Codable {
             case .flag(let value): return value
             case .number(let value): return value
             case .text(let value): return value
+            case .bytes(let value): return value
             }
         }
     }
@@ -103,6 +107,7 @@ struct LibraryBackup: Codable {
         switch value {
         case .flag: return flags.contains(key)
         case .text(let value): return texts.contains(key) && value.count <= 120
+        case .bytes(let value): return key == "playbackShortcutOverrides" && value.count <= 16 * 1024
         case .number(let value):
             if key.range(of: #"^tmdbMatch\.[0-9a-f]{64}$"#, options: .regularExpression) != nil {
                 return (1...Double(Int32.max)).contains(value) && value.rounded() == value

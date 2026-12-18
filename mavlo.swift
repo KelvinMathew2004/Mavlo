@@ -5897,31 +5897,6 @@ struct Preferences: View {
                 Text("Media Servers, SMB Shares & Playlists")
             }
 
-            Section("Playback Shortcuts") {
-                LabeledContent("Play / Pause (Hold: 2× Speed)", value: "Space")
-                LabeledContent("Seek ±10 s / ±5 s", value: "← → / ⇧← ⇧→")
-                LabeledContent("Scrub / Volume", value: "Trackpad Swipe / ↑ ↓")
-                LabeledContent("Chapters", value: "K")
-                LabeledContent("What Did They Say? (-10s)", value: "W")
-                LabeledContent("Frame Step", value: ", / .")
-                LabeledContent("A-B Scene Loop", value: "L")
-                LabeledContent("Skip Intro / Credits", value: "Tab")
-                LabeledContent("Next Episode", value: "N")
-                LabeledContent("Picture in Picture", value: "P")
-                LabeledContent("Float Window on Top", value: "T")
-                LabeledContent("Zoom to Fill", value: "E")
-                LabeledContent("Screenshot / Copy Text", value: "C / ⇧C")
-                LabeledContent("Identify Song (Shazam)", value: "M")
-                LabeledContent("Playback Speed", value: "[ / ]")
-                LabeledContent("Stream Info", value: "I")
-                LabeledContent("Full Screen", value: "F / Double-Click")
-                LabeledContent("Ambient Glow", value: "B")
-                LabeledContent("Cycle Audio / Subtitles", value: "A / S")
-                LabeledContent("Toggle Subtitles", value: "V")
-                LabeledContent("Subtitle Delay ±0.1 s", value: "Z / X")
-                LabeledContent("Close Player", value: "Esc / Q")
-            }
-            .font(.subheadline)
         }
         .formStyle(.grouped)
     }
@@ -5932,6 +5907,9 @@ struct Preferences: View {
             Tab("Audio & Subs", systemImage: "waveform") { audioSubtitlesTab }
             Tab("Accounts", systemImage: "person.crop.circle") { accountsTab }
             Tab("Library", systemImage: "folder") { libraryTab }
+            Tab("Controls", systemImage: "keyboard") {
+                PlaybackShortcutsSettings()
+            }
         }
         .frame(width: 530, height: 500)
         .tint(.orange)

@@ -9002,6 +9002,7 @@ private struct PlaybackDiagnosticsCard: View {
 }
 
 struct Screening: View {
+    @AppStorage(PlaybackShortcuts.storageKey) private var playbackShortcutData = Data()
     @ObservedObject var player: Playback
     private var subSize: Int { player.subtitleFontSize }
     private var subPlacementMode: String { player.subPlacementMode }
@@ -9050,7 +9051,7 @@ struct Screening: View {
     @State private var scrollMonitor: Any?
     @State private var keyMonitor: Any?
     @State private var spaceHoldTask: Task<Void, Never>?
-    @State private var spaceDown = false
+    @State private var heldPlaybackKeyCode: UInt16?
     @State private var spaceHoldSpeedActive = false
     @State private var preHoldSpeed = 1.0
     @State private var horizontalScrubActive = false
@@ -9965,11 +9966,11 @@ struct Screening: View {
                         Image(systemName: player.inPiP ? "pip.exit" : "pip.enter")
                             .frame(width: 28, height: 28)
                     }
-                    .help("Picture in Picture (P)")
+                    .help(shortcutHelp("Picture in Picture", for: .pictureInPicture))
                     Button { player.surface.window?.toggleFullScreen(nil) } label: {
                         Image(systemName: "rectangle.inset.filled").frame(width: 28, height: 28)
                     }
-                    .help("Full Screen (F)")
+                    .help(shortcutHelp("Full Screen", for: .fullScreen))
                 }
             }
             .buttonStyle(.plain)
@@ -9992,7 +9993,7 @@ struct Screening: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("Chapters & Bookmarks (K)")
+                        .help(shortcutHelp("Chapters & Bookmarks", for: .chapters))
                     } else {
                         Text(clock(displayTime))
                             .font(.caption.monospacedDigit())
@@ -10225,6 +10226,115 @@ struct Screening: View {
             speaker: speaker,
             preferredSlot: preferredSlot
         )
+    }
+
+    private func shortcutHelp(_ title: String, for action: PlaybackAction) -> String {
+        guard let key = PlaybackShortcuts(data: playbackShortcutData).key(for: action) else { return title }
+        return "\(title) (\(key.displayName))"
+    }
+
+    private func handlePlaybackKey(_ event: NSEvent) -> Bool {
+        guard let window = player.mainWindow, event.windowNumber == window.windowNumber,
+              window.isKeyWindow, window.sheets.isEmpty else { return false }
+        if event.type == .keyUp {
+            guard heldPlaybackKeyCode == event.keyCode else { return false }
+            endPlayPauseHold(toggleOnTap: true)
+            return true
+        }
+        guard let key = PlaybackKey(event: event) else { return false }
+
+        if key == PlaybackKey("escape") {
+            if dialogueSearchOpen { dialogueSearchOpen = false }
+            else if joinPartyOpen || window.firstResponder is NSTextView { return false }
+            else if player.discMenuActive { player.toggleDiscMenu() }
+            else { player.close() }
+            return true
+        }
+        let bindings = PlaybackShortcuts(data: defaults.data(forKey: PlaybackShortcuts.storageKey) ?? Data())
+        let action = bindings.action(for: key)
+        if dialogueSearchOpen || dialogueFieldFocused || joinPartyOpen || window.firstResponder is NSTextView {
+            guard dialogueSearchOpen, action == .searchDialogue else { return false }
+            dialogueSearchOpen = false
+            return true
+        }
+        if player.discMenuActive, !key.command, !key.control, !key.option {
+            if ["left", "right", "up", "down", "return"].contains(key.key) {
+                player.sendDiscNav(key.key == "return" ? "select" : key.key)
+                return true
+            }
+        }
+        guard let action else { return false }
+        if action == .playPause {
+            if !event.isARepeat && heldPlaybackKeyCode == nil {
+                heldPlaybackKeyCode = event.keyCode
+                spaceHoldTask = Task {
+                    try? await Task.sleep(for: .milliseconds(260))
+                    guard !Task.isCancelled, heldPlaybackKeyCode != nil else { return }
+                    spaceHoldSpeedActive = true
+                    preHoldSpeed = player.speed
+                    if player.paused { player.setPausedState(false) }
+                    player.setSpeed(2.0)
+                }
+            }
+            return true
+        }
+        if !event.isARepeat || action.repeatsOnHold { performPlaybackAction(action) }
+        return true
+    }
+
+    private func endPlayPauseHold(toggleOnTap: Bool) {
+        guard heldPlaybackKeyCode != nil else { return }
+        heldPlaybackKeyCode = nil
+        spaceHoldTask?.cancel()
+        spaceHoldTask = nil
+        if spaceHoldSpeedActive {
+            spaceHoldSpeedActive = false
+            player.setSpeed(preHoldSpeed)
+        } else if toggleOnTap {
+            showHUD()
+            player.togglePlayPause()
+        }
+    }
+
+    private func performPlaybackAction(_ action: PlaybackAction) {
+        showHUD()
+        switch action {
+        case .playPause: player.togglePlayPause()
+        case .seekBack: player.nudgeSeek(by: -10)
+        case .seekForward: player.nudgeSeek(by: 10)
+        case .seekBackFine: player.nudgeSeek(by: -5)
+        case .seekForwardFine: player.nudgeSeek(by: 5)
+        case .volumeUp: player.adjustVolume(by: 5)
+        case .volumeDown: player.adjustVolume(by: -5)
+        case .skipSegment: player.skipActiveSegment()
+        case .nextEpisode: if let next = player.nextEpisode { player.playNextEpisode(next) }
+        case .frameForward: player.surface.send(["frame-step"])
+        case .frameBack: player.surface.send(["frame-back-step"])
+        case .slowDown: player.setSpeed(player.speed - 0.25)
+        case .speedUp: player.setSpeed(player.speed + 0.25)
+        case .fullScreen: player.surface.window?.toggleFullScreen(nil)
+        case .pictureInPicture: player.togglePiP()
+        case .floatOnTop: player.toggleAlwaysOnTop()
+        case .fillFrame: player.toggleFillFrame()
+        case .ambient: player.toggleAmbient(brightness: ambientBrightness, spread: ambientSpread)
+        case .streamInfo: player.toggleSpecs()
+        case .cycleAudio: player.cycleAudioTrack()
+        case .cycleSubtitles: player.cycleSubtitleTrack()
+        case .toggleSubtitles: player.toggleSubtitleVisibility()
+        case .subtitleEarlier: player.adjustSubDelay(by: -0.1)
+        case .subtitleLater: player.adjustSubDelay(by: 0.1)
+        case .replayDialogue: player.whatDidTheySay()
+        case .chapters: if player.chapters || !player.bookmarks.isEmpty { chaptersOpen.toggle() }
+        case .bookmark: player.addBookmark()
+        case .searchDialogue: openDialogueSearch()
+        case .repeatScene: player.cycleABLoop()
+        case .discMenu: if player.hasDiscMenu { player.toggleDiscMenu() }
+        case .screenshot: player.takeScreenshot()
+        case .copyText: player.copyOnScreenText()
+        case .exportClip: player.exportClip()
+        case .identifySong: player.identifySong()
+        case .close: player.close()
+        }
     }
 
     private func evaluateAutoPiP() {
@@ -10723,7 +10833,7 @@ struct Screening: View {
                                 .frame(width: 24, height: 24)
                         }
                         .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
-                        .help("Float Window on Top (T)")
+                        .help(shortcutHelp("Float Window on Top", for: .floatOnTop))
                         .onHover { hovering in
                             controlsHovered = hovering
                             if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
@@ -10737,7 +10847,7 @@ struct Screening: View {
                                 .frame(width: 24, height: 24)
                         }
                         .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
-                        .help("Find a Scene by Dialogue (⌘F)")
+                        .help(shortcutHelp("Find a Scene by Dialogue", for: .searchDialogue))
                         .onHover { hovering in
                             controlsHovered = hovering
                             if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
@@ -10758,7 +10868,7 @@ struct Screening: View {
                                 .frame(width: 24, height: 24)
                         }
                         .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
-                        .help("Stream Info (I)")
+                        .help(shortcutHelp("Stream Info", for: .streamInfo))
                         .onHover { hovering in
                             controlsHovered = hovering
                             if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
@@ -10775,7 +10885,7 @@ struct Screening: View {
                         }
                         .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
                         .disabled(player.shazamBusy)
-                        .help("Identify Song with Shazam (M)")
+                        .help(shortcutHelp("Identify Song with Shazam", for: .identifySong))
                         .onHover { hovering in
                             controlsHovered = hovering
                             if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
@@ -11256,72 +11366,8 @@ struct Screening: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { _ in
             evaluateAutoPiP()
         }
-        .onKeyPress { key in
-            if dialogueSearchOpen || dialogueFieldFocused || joinPartyOpen {
-                if key.key == .escape {
-                    dialogueSearchOpen = false
-                    return .handled
-                }
-                return .ignored
-            }
-            showHUD()
-            switch key.key {
-            case .space: return .handled // Handled by keyMonitor for Tap = Play/Pause & Hold = 2× Speed
-            case .tab: player.skipActiveSegment()
-            case .escape:
-                if dialogueSearchOpen { dialogueSearchOpen = false }
-                else if player.discMenuActive { player.toggleDiscMenu() }
-                else { player.close() }
-            case "q": player.close()
-            case .return:
-                if player.discMenuActive { player.sendDiscNav("select") }
-                else { return .ignored }
-            case .leftArrow:
-                if player.discMenuActive { player.sendDiscNav("left") }
-                else { player.nudgeSeek(by: key.modifiers.contains(.shift) ? -5 : -10) }
-            case .rightArrow:
-                if player.discMenuActive { player.sendDiscNav("right") }
-                else { player.nudgeSeek(by: key.modifiers.contains(.shift) ? 5 : 10) }
-            case .upArrow:
-                if player.discMenuActive { player.sendDiscNav("up") }
-                else { player.adjustVolume(by: 5) }
-            case .downArrow:
-                if player.discMenuActive { player.sendDiscNav("down") }
-                else { player.adjustVolume(by: -5) }
-            case ".": player.surface.send(["frame-step"])
-            case ",": player.surface.send(["frame-back-step"])
-            case "f": player.surface.window?.toggleFullScreen(nil)
-            case "p": player.togglePiP()
-            case "t": player.toggleAlwaysOnTop()
-            case "w": player.whatDidTheySay()
-            case "e": player.toggleFillFrame()
-            case "l": player.cycleABLoop()
-            case "k": if player.chapters || !player.bookmarks.isEmpty { chaptersOpen.toggle() }
-            case "c":
-                if key.modifiers.contains(.shift) {
-                    player.copyOnScreenText()
-                } else {
-                    player.takeScreenshot()
-                }
-            case "m": player.identifySong()
-            case "b": player.toggleAmbient(brightness: ambientBrightness, spread: ambientSpread)
-            case "a": player.cycleAudioTrack()
-            case "s":
-                if key.modifiers.contains(.shift) { player.exportClip() }
-                else { player.cycleSubtitleTrack() }
-            case "d":
-                if key.modifiers.contains(.shift) && player.hasDiscMenu { player.toggleDiscMenu() }
-                else { return .ignored }
-            case "v": player.toggleSubtitleVisibility()
-            case "i": player.toggleSpecs()
-            case "n": if let next = player.nextEpisode { player.playNextEpisode(next) }
-            case "[": player.setSpeed(player.speed - 0.25)
-            case "]": player.setSpeed(player.speed + 0.25)
-            case "z": player.adjustSubDelay(by: -0.1)
-            case "x": player.adjustSubDelay(by: 0.1)
-            default: return .ignored
-            }
-            return .handled
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if note.object as? NSWindow === player.mainWindow { endPlayPauseHold(toggleOnTap: false) }
         }
         .task {
             focused = true
@@ -11340,60 +11386,7 @@ struct Screening: View {
             }
             if keyMonitor == nil {
                 keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
-                    let mods = event.modifierFlags.intersection([.command, .option, .control])
-                    if event.type == .keyDown && mods == .command && (event.keyCode == 3 || event.keyCode == 11) {
-                        let winNum = event.windowNumber
-                        let isBookmark = (event.keyCode == 11)
-                        let handled = MainActor.assumeIsolated { () -> Bool in
-                            guard let targetWin = player.mainWindow, winNum == targetWin.windowNumber else { return false }
-                            if isBookmark { player.addBookmark() }
-                            else if dialogueSearchOpen { dialogueSearchOpen = false }
-                            else { openDialogueSearch() }
-                            return true
-                        }
-                        if handled { return nil }
-                    }
-                    guard event.keyCode == 49, mods.isEmpty else {
-                        return event
-                    }
-                    let isDown = event.type == .keyDown
-                    let isRepeat = event.isARepeat
-                    let winNum = event.windowNumber
-                    let consumed = MainActor.assumeIsolated { () -> Bool in
-                        guard !dialogueSearchOpen, !dialogueFieldFocused, !joinPartyOpen,
-                              let targetWin = player.mainWindow,
-                              winNum == targetWin.windowNumber,
-                              !(targetWin.firstResponder is NSTextView) else { return false }
-                        if isDown {
-                            if !isRepeat && !spaceDown {
-                                spaceDown = true
-                                spaceHoldSpeedActive = false
-                                spaceHoldTask?.cancel()
-                                spaceHoldTask = Task {
-                                    try? await Task.sleep(for: .milliseconds(260))
-                                    guard !Task.isCancelled, spaceDown else { return }
-                                    spaceHoldSpeedActive = true
-                                    preHoldSpeed = player.speed
-                                    if player.paused { player.setPausedState(false) }
-                                    player.setSpeed(2.0)
-                                }
-                            }
-                            return true
-                        } else {
-                            guard spaceDown else { return false }
-                            spaceDown = false
-                            spaceHoldTask?.cancel()
-                            spaceHoldTask = nil
-                            if spaceHoldSpeedActive {
-                                spaceHoldSpeedActive = false
-                                player.setSpeed(preHoldSpeed)
-                            } else {
-                                showHUD()
-                                player.togglePlayPause()
-                            }
-                            return true
-                        }
-                    }
+                    let consumed = MainActor.assumeIsolated { handlePlaybackKey(event) }
                     return consumed ? nil : event
                 }
             }
@@ -11452,8 +11445,7 @@ struct Screening: View {
                 NSEvent.removeMonitor(monitor)
                 keyMonitor = nil
             }
-            spaceHoldTask?.cancel()
-            spaceHoldTask = nil
+            endPlayPauseHold(toggleOnTap: false)
             if let monitor = scrollMonitor {
                 NSEvent.removeMonitor(monitor)
                 scrollMonitor = nil
