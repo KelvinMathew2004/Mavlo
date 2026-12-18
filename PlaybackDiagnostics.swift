@@ -88,6 +88,7 @@ struct PlaybackDiagnostics: Equatable {
             Row(label: "Video source", detail: join(dimensions, codec, sourceRange, sourceFPS)),
             Row(label: "Rendering", detail: join(engine, decoderNote, conversion)),
             Row(label: "Display", detail: refreshDetail),
+            Row(label: "Cinema preset", detail: text(display, "cinemaPreset")),
             Row(label: "Audio source", detail: sourceAudio),
             Row(label: "Audio output", detail: join(output, device)),
             Row(label: "Dropped frames", detail: frameDrops)

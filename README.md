@@ -81,7 +81,7 @@ Automatic HDR-to-SDR tone mapping uses the connected display and its HDR headroo
 
 ## Home Theater Setup
 
-In **Settings → Picture → Set Up Home Theater**, inspect the connected display, refresh rate, HDR headroom, and CoreAudio formats. The assistant recommends a picture mode and can apply matching frame-rate and motion settings. Open the calibration pattern on the display you are adjusting. Select an HDMI receiver to enable capability-based automatic audio routing. Check Playback Info and the receiver’s own Atmos indication using a known Atmos soundtrack.
+In **Settings → Picture → Set Up Home Theater**, inspect the connected display, refresh rate, HDR headroom, and CoreAudio formats. The assistant recommends a picture mode and saves frame-rate matching, motion smoothing, blackout, native HDR, and upscaling per connected display. Select an SDR projector mode to force HDR-to-SDR BT.709, including when macOS reports a mirrored XDR screen. Other displays use their own presets or global settings. Use Global Picture Settings removes the selected display’s override. Open the calibration pattern on the display you are adjusting. Select an HDMI receiver to enable capability-based automatic audio routing. Check Playback Info and the receiver’s own Atmos indication using a known Atmos soundtrack.
 
 ## Playback Controls
 
@@ -204,6 +204,10 @@ swiftc SmartLibraryFilters.swift LibraryCollections.swift LibraryBackup.swift Te
 .build/SmartLibraryFiltersTests
 swiftc HomeLayout.swift LibraryBackup.swift Tests/HomeLayoutTests.swift -o .build/HomeLayoutTests
 .build/HomeLayoutTests
+swiftc TheaterSetup.swift Tests/TheaterSetupTests.swift -o .build/TheaterSetupTests
+.build/TheaterSetupTests
+swiftc TheaterSetup.swift CinemaPresets.swift Tests/CinemaPresetsTests.swift -o .build/CinemaPresetsTests
+.build/CinemaPresetsTests
 ```
 
 ## Credits

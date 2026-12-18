@@ -1772,7 +1772,8 @@ final class DisplaySync {
             }
         }
 
-        let matchedScreen = NSScreen.screens.first { displayID(for: $0) == targetID } ?? fallbackScreen
+        let matchedScreen = NSScreen.screens.first { displayID(for: $0) == targetID }
+            ?? (targetID == primaryID ? fallbackScreen : nil)
         let isExternal = CGDisplayIsBuiltin(targetID) == 0
         let activeMode = CGDisplayCopyDisplayMode(targetID)
         let pixelWidth = activeMode?.pixelWidth ?? Int(CGDisplayPixelsWide(targetID))
@@ -1816,6 +1817,7 @@ final class DisplaySync {
     func match(fps: Double, on screen: NSScreen?, fullScreen: Bool) -> Bool {
         let profile = Self.resolveOutput(for: screen)
         let id = profile.displayID
+        if let previous = originalDisplay, previous != id { restore() }
         guard let current = CGDisplayCopyDisplayMode(id) else { return false }
         let currentHz = current.refreshRate
         if currentHz > 0, isGoodMultiple(displayHz: currentHz, videoFPS: fps) { return true }
@@ -4216,6 +4218,7 @@ final class Playback: ObservableObject {
     /// Only applies a gentle contrast floor when tone-mapping HDR -> SDR onto a projector.
     private func targetContrastValue(for output: DisplaySync.OutputProfile, isHDR: Bool = false) -> String {
         guard isHDR else { return "inf" }
+        if CinemaDisplayIdentity.preset(for: output.displayID)?.mode.forcesSDR == true { return "2000" }
         switch output.displayClass {
         case .projector: return "2000"
         default: return "inf"
@@ -4225,23 +4228,39 @@ final class Playback: ObservableObject {
     /// Computes optimal HDR->SDR `target-peak` for the active display class and selected room preset.
     /// In mpv's bt.2390/spline tone mapper, a lower `target-peak` lifts midtones brighter (Bright Room)
     /// and a higher `target-peak` preserves deeper cinema contrast (Dark Room).
+    private var currentCinemaPreset: CinemaPreset? {
+        let output = DisplaySync.resolveOutput(for: surface.window?.screen ?? NSApp.mainWindow?.screen)
+        return CinemaDisplayIdentity.preset(for: output.displayID)
+    }
+
+    private var cinemaSettings: CinemaPreset {
+        currentCinemaPreset ?? CinemaPreset.global(from: defaults)
+    }
+
+    private func effectiveRoomBrightness(for output: DisplaySync.OutputProfile) -> String {
+        CinemaDisplayIdentity.preset(for: output.displayID)?.mode.roomBrightness
+            ?? defaults.string(forKey: "hdrBrightness") ?? "auto"
+    }
+
     private func resolvedSDRTargetPeak(for output: DisplaySync.OutputProfile) -> (peak: Int, maxBoost: String) {
-        let mode = defaults.string(forKey: "hdrBrightness") ?? "auto"
+        let mode = effectiveRoomBrightness(for: output)
+        let projector = CinemaDisplayIdentity.preset(for: output.displayID)?.mode.forcesSDR == true
+        let displayClass: DisplayClass = projector ? .projector : output.displayClass
         switch mode {
         case "dim":
-            switch output.displayClass {
+            switch displayClass {
             case .projector: return (175, "1.25")
             case .sdrExternal: return (185, "1.25")
             default: return (203, "1.15")
             }
         case "bright":
-            switch output.displayClass {
+            switch displayClass {
             case .projector: return (85, "1.55")
             case .sdrExternal: return (95, "1.50")
             default: return (100, "1.45")
             }
         default:
-            if output.displayClass == .projector { return (115, "1.38") }
+            if displayClass == .projector { return (115, "1.38") }
             if output.isExternal { return (output.potentialEDRHeadroom >= 1.5 ? 203 : 125, "1.35") }
             return (output.potentialEDRHeadroom >= 1.5 ? 400 : 160, "1.30")
         }
@@ -4302,7 +4321,7 @@ final class Playback: ObservableObject {
             surface.send(["set", "audio-buffer", isAirPlayAudio ? "1.0" : "0.2"])
             surface.send(["set", "audio-stream-silence", (route.bitstream || isAirPlayAudio) ? "yes" : "no"])
             surface.send(["set", "audio-wait-open", route.bitstream ? "0.35" : (isAirPlayAudio ? "0.25" : "0")])
-            let motionSmoothing = defaults.bool(forKey: "motionSmoothing")
+            let motionSmoothing = cinemaSettings.smoothingEnabled(bitstream: route.bitstream)
             surface.send(["set", "video-sync", ((!route.bitstream && !isAirPlayAudio) || motionSmoothing) ? "display-resample" : "audio"])
             surface.send(["set", "interpolation", (motionSmoothing || (autoCadencePacingActive && !route.bitstream)) ? "yes" : "no"])
 
@@ -4617,7 +4636,7 @@ final class Playback: ObservableObject {
         let winScreen = surface.window?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
         let output = DisplaySync.resolveOutput(for: winScreen)
         surface.setEDREnabled(false)
-        surface.setColorSpacePQ(false, wideGamut: output.supportsP3)
+        surface.setColorSpacePQ(false, wideGamut: output.supportsP3 && !cinemaSettings.mode.forcesSDR)
 
         // Probe CoreAudio off the main thread so MavloLoader animates smoothly without a single dropped frame.
         let storedAudioMode = defaults.string(forKey: "audioMode") ?? (defaults.bool(forKey: "pcm") ? "pcm" : "auto")
@@ -4637,9 +4656,9 @@ final class Playback: ObservableObject {
             lastContourBucket = volume < 40.0 ? Int((volume / 5.0).rounded()) : 8
         }
         configureHDMIChannelLayout()
-        let initialTargetPrim = output.supportsP3 ? "display-p3" : "bt.709" 
+        let initialTargetPrim = output.supportsP3 && !cinemaSettings.mode.forcesSDR ? "display-p3" : "bt.709"
 
-        let motionSmoothing = defaults.bool(forKey: "motionSmoothing")
+        let motionSmoothing = cinemaSettings.smoothingEnabled(bitstream: route.bitstream)
         let isAnimation = (match?.genreNames ?? []).contains { $0.caseInsensitiveCompare("Animation") == .orderedSame }
         let subSize = subtitleFontSize
         let subMode = subPlacementMode
@@ -6424,6 +6443,7 @@ final class Playback: ObservableObject {
             "display": [
                 "name": out.displayName,
                 "class": out.displayClass.rawValue,
+                "cinemaPreset": CinemaDisplayIdentity.preset(for: out.displayID)?.mode.title ?? "",
                 "isExternal": out.isExternal,
                 "isMirrored": out.isMirroredToExternal,
                 "width": out.pixelWidth,
@@ -6546,8 +6566,11 @@ final class Playback: ObservableObject {
         let winScreen = surface.window?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
         let output = DisplaySync.resolveOutput(for: winScreen)
 
-        let canEDR = hdrActive && (output.potentialEDRHeadroom >= 1.4 || output.edrHeadroom >= 1.4)
-        let effectiveHeadroom = max(output.edrHeadroom, canEDR ? min(output.potentialEDRHeadroom, 2.0) : 1.0)
+        let preset = CinemaDisplayIdentity.preset(for: output.displayID)
+        let settings = preset ?? CinemaPreset.global(from: defaults)
+        let wideGamut = output.supportsP3 && !settings.mode.forcesSDR
+        let canEDR = hdrActive && settings.allowsEDR(potential: output.potentialEDRHeadroom, current: output.edrHeadroom)
+        let effectiveHeadroom = canEDR ? max(output.edrHeadroom, min(output.potentialEDRHeadroom, 2.0)) : 1.0
         let useHLGEDR = canEDR && isHLGStream
         let usePQEDR = canEDR && !isHLGStream
 
@@ -6557,7 +6580,7 @@ final class Playback: ObservableObject {
         let maxLuma = max(100.0, min(10000.0, rawMaxLuma))
 
         let sdrTone = resolvedSDRTargetPeak(for: output)
-        let targetPrim = (usePQEDR || useHLGEDR) ? "bt.2020" : (output.supportsP3 ? "display-p3" : "bt.709")
+        let targetPrim = (usePQEDR || useHLGEDR) ? "bt.2020" : (wideGamut ? "display-p3" : "bt.709")
         let targetTRC = useHLGEDR ? "hlg" : (usePQEDR ? "pq" : "srgb")
         let targetPeakStr: String = {
             if usePQEDR { return "10000" }     // Pass-through PQ 1:1 to macOS CAEDRMetadata System Tone Mapper (zero double tone-mapping)
@@ -6569,7 +6592,7 @@ final class Playback: ObservableObject {
         let contrastVal = targetContrastValue(for: output, isHDR: hdrActive && !canEDR)
         let maxBoostVal = (hdrActive && !canEDR) ? sdrTone.maxBoost : "1.0"
         let computePeakVal = (hdrActive && !canEDR && !gpuNextActive) ? "yes" : "no"
-        let colorSig = "\(canEDR)|\(usePQEDR)|\(useHLGEDR)|\(targetPrim)|\(targetTRC)|\(targetPeakStr)|\(toneMapMode)|\(contrastVal)|\(maxBoostVal)|\(computePeakVal)|\(output.supportsP3)"
+        let colorSig = "\(canEDR)|\(usePQEDR)|\(useHLGEDR)|\(targetPrim)|\(targetTRC)|\(targetPeakStr)|\(toneMapMode)|\(contrastVal)|\(maxBoostVal)|\(computePeakVal)|\(wideGamut)"
 
         if forceMasteringUpdate || hdrActive != isHDR || usePQEDR != activePQEDR || useHLGEDR != activeHLGEDR || colorSig != lastAppliedColorSignature {
             isHDR = hdrActive
@@ -6579,7 +6602,7 @@ final class Playback: ObservableObject {
             surface.configureHDR(
                 withEDR: canEDR,
                 pq: usePQEDR,
-                wideGamut: output.supportsP3,
+                wideGamut: wideGamut,
                 displayInfo: dynamicHDRProfile?.displayInfo,
                 contentInfo: dynamicHDRProfile?.contentInfo,
                 minLuma: dynamicHDRProfile?.minLuma ?? minLuma,
@@ -6616,9 +6639,9 @@ final class Playback: ObservableObject {
 
             let toeLift: Double = {
                 guard !usePQEDR && !useHLGEDR, hdrActive,
-                      (output.displayClass == .projector || output.displayClass == .sdrExternal) else { return 0.0 }
-                let roomMode = defaults.string(forKey: "hdrBrightness") ?? "auto"
-                if roomMode == "bright" { return output.displayClass == .projector ? 0.028 : 0.022 }
+                      (settings.usesProjectorToneMapping(detectedProjector: output.displayClass == .projector) || output.displayClass == .sdrExternal) else { return 0.0 }
+                let roomMode = effectiveRoomBrightness(for: output)
+                if roomMode == "bright" { return settings.usesProjectorToneMapping(detectedProjector: output.displayClass == .projector) ? 0.028 : 0.022 }
                 return 0.0
             }()
             surface.setShadowToeLift(toeLift)
@@ -6658,7 +6681,7 @@ final class Playback: ObservableObject {
             if width > 0 && width <= 1920 { return vMbps >= 3.5 }
             return true
         }()
-        let wantUpscale = !lowBatteryCinemaMode && defaults.bool(forKey: "enableCinemaUpscaling") && cleanEnoughForUpscale
+        let wantUpscale = !lowBatteryCinemaMode && cinemaSettings.upscale && cleanEnoughForUpscale
         var paths = [String]()
         if !gpuNextActive, dv5ShaderActive, let shader = Self.dvProfile5ShaderPath() {
             paths.append(shader)
@@ -6711,7 +6734,7 @@ final class Playback: ObservableObject {
         let isDirectMP4 = ["mp4", "m4v", "mov"].contains(extLower)
         // Direct MP4/M4V/MOV uses zero-overhead AVAssetReader; MKV DV/HDR10+ uses libmpv + libplacebo PQ EDR
         // directly on CAMetalLayer to avoid FFmpeg fragmented-pipe stutter on mid-movie display switches.
-        let shouldUse = (defaults.object(forKey: "enableNativeAppleHDR") as? Bool ?? true)
+        let shouldUse = cinemaSettings.nativeHDR
             && dynamic
             && isDirectMP4
             && !isDVP7
@@ -7162,7 +7185,7 @@ final class Playback: ObservableObject {
             lastEDRCheckAt = Date()
             let winScreen = mainWindow?.screen ?? NSScreen.main
             let out = DisplaySync.resolveOutput(for: winScreen)
-            let canEDRNow = out.potentialEDRHeadroom >= 1.4 || out.edrHeadroom >= 1.4
+            let canEDRNow = (CinemaDisplayIdentity.preset(for: out.displayID) ?? CinemaPreset.global(from: defaults)).allowsEDR(potential: out.potentialEDRHeadroom, current: out.edrHeadroom)
             let currentlyEDR = activePQEDR || activeHLGEDR
             // Only re-configure if display EDR capability actually toggled (e.g., dragged between XDR MacBook and SDR projector).
             if canEDRNow != currentlyEDR {
@@ -7380,7 +7403,7 @@ final class Playback: ObservableObject {
     }
 
     private func checkRefreshRate() {
-        guard defaults.object(forKey: "matchRefreshRate") as? Bool ?? true else {
+        guard cinemaSettings.matchFrameRate else {
             refreshSynced = true
             applySmartCadencePacing(exactRefreshMatched: true)
             return
@@ -7429,8 +7452,8 @@ final class Playback: ObservableObject {
             surface.send(["set", "interpolation", "no"])
             return
         }
-        let userSmoothing = defaults.bool(forKey: "motionSmoothing")
-        let matchEnabled = defaults.object(forKey: "matchRefreshRate") as? Bool ?? true
+        let userSmoothing = cinemaSettings.smoothingEnabled(bitstream: bitstream)
+        let matchEnabled = cinemaSettings.matchFrameRate
         let needOversample = matchEnabled && !exactRefreshMatched && !userSmoothing && !bitstream
         autoCadencePacingActive = needOversample
         if userSmoothing {
@@ -7450,9 +7473,9 @@ final class Playback: ObservableObject {
     func updateDisplayEffects() {
         guard started, !finished else { return }
         let win = surface.window ?? NSApp.mainWindow
-        let blackout = defaults.object(forKey: "blackoutOtherScreens") as? Bool ?? true
+        let blackout = cinemaSettings.blackoutOtherScreens
         screenBlackout.update(enabled: blackout, activeWindow: win)
-        if defaults.object(forKey: "matchRefreshRate") as? Bool ?? true {
+        if cinemaSettings.matchFrameRate {
             let fps = Double(surface.read("container-fps")) ?? Double(surface.read("estimated-vf-fps")) ?? 0
             if fps >= 20 {
                 let fullScreen = win?.styleMask.contains(.fullScreen) ?? false
@@ -7468,6 +7491,8 @@ final class Playback: ObservableObject {
         loadDisplayPictureAdjustments()
         updateWindowAspectHug()
         checkDolbyVisionProfile5(forceMasteringUpdate: true)
+        applyVideoShaderChain()
+        updateNativeAppleHDREngine()
         if showSpecs { refreshSpecs() }
     }
 
@@ -9032,6 +9057,7 @@ struct Screening: View {
     @AppStorage("enableLoudnessNorm") private var enableLoudnessNorm = false
     @AppStorage("lpcmLfeBoost") private var lpcmLfeBoost = 0
     @AppStorage("hdrBrightness") private var hdrBrightness = "auto"
+    @AppStorage(CinemaPresetStore.storageKey) private var displayPresets = Data()
     @AppStorage("matchRefreshRate") private var matchRefreshRate = true
     @AppStorage("motionSmoothing") private var motionSmoothing = false
     @AppStorage("enableNativeAppleHDR") private var enableNativeAppleHDR = true
@@ -11389,6 +11415,14 @@ struct Screening: View {
         }
         .onChange(of: liveDisplayKey) { _, _ in
             player.updateDisplayEffects()
+        }
+        .onChange(of: displayPresets) { _, _ in
+            player.updateDisplayEffects()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification)) { note in
+            if note.object as? NSWindow === player.mainWindow {
+                player.updateDisplayEffects()
+            }
         }
         .onChange(of: disableAmbient) { _, off in
             player.ambientEnabled = !off

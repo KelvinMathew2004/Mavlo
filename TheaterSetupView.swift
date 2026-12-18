@@ -19,12 +19,26 @@ private struct TheaterSetupView: View {
     @State private var devices: [CoreAudioDevice] = []
     @State private var selectedAudio = "auto"
     @State private var mode = TheaterPictureMode.automatic
+    @State private var settingMatch = true
+    @State private var settingSmoothing = false
+    @State private var settingBlackout = true
+    @State private var settingNativeHDR = true
+    @State private var settingUpscale = false
+    @AppStorage(CinemaPresetStore.storageKey) private var savedPresets = Data()
     @State private var checking = true
     @State private var calibration = false
     @State private var applied = false
 
     private var display: DisplaySync.OutputProfile? {
         displays.first { $0.displayID == selectedDisplay }
+    }
+
+    private var displayKey: String? {
+        selectedDisplay.flatMap { CinemaDisplayIdentity.key(for: $0) }
+    }
+
+    private var storedPreset: CinemaPreset? {
+        CinemaPresetStore(data: savedPresets).preset(for: displayKey)
     }
 
     private var audio: CoreAudioDevice? {
@@ -55,8 +69,25 @@ private struct TheaterSetupView: View {
                     Picker("Picture Recommendation", selection: $mode) {
                         ForEach(TheaterPictureMode.allCases) { item in Text(item.title).tag(item) }
                     }
-                    Text("Match the movie frame rate when the display supports it, with motion smoothing off. For an SDR projector, choose a room brightness preset.")
+                    Toggle("Match Movie Frame Rate", isOn: $settingMatch)
+                    Toggle("Motion Smoothing", isOn: $settingSmoothing)
+                    Toggle("Dim Other Screens", isOn: $settingBlackout)
+                    Toggle("Native HDR When Supported", isOn: $settingNativeHDR)
+                        .disabled(mode.forcesSDR)
+                    Toggle("Upscale HD Video", isOn: $settingUpscale)
+                    Text(mode.forcesSDR
+                         ? "HDR content is tone-mapped to SDR BT.709 for this display. Frame-rate matching uses modes reported by macOS."
+                         : "HDR is enabled when the display reports sufficient headroom. Choose a projector mode to force SDR.")
                         .font(.caption).foregroundStyle(.secondary)
+                    if storedPreset != nil {
+                        Button("Use Global Picture Settings", role: .destructive) {
+                            guard let key = displayKey else { return }
+                            var store = CinemaPresetStore(data: savedPresets)
+                            store.remove(for: key)
+                            savedPresets = store.data
+                            loadPicture()
+                        }
+                    }
                     Button("Open Calibration Pattern…") { calibration = true }
                     Text("Move this window to the display you want to calibrate, then adjust the projector’s brightness, contrast and overscan.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -82,8 +113,13 @@ private struct TheaterSetupView: View {
             HStack {
                 if applied { Label("Settings Applied", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
                 Spacer()
-                Button("Apply Recommendation") {
-                    mode.applyDefaults(to: .standard)
+                Button("Save for This Display") {
+                    guard let key = displayKey else { return }
+                    var store = CinemaPresetStore(data: savedPresets)
+                    store.save(CinemaPreset(mode: mode, matchFrameRate: settingMatch,
+                                           motionSmoothing: settingSmoothing, blackoutOtherScreens: settingBlackout,
+                                           nativeHDR: settingNativeHDR, upscale: settingUpscale), for: key)
+                    savedPresets = store.data
                     if let audio {
                         UserDefaults.standard.set(audio.uid, forKey: "preferredAudioDevice")
                         // Automatic selects encoded output only for an advertised capable HDMI route.
@@ -92,19 +128,33 @@ private struct TheaterSetupView: View {
                     applied = true
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(checking || display == nil)
+                .disabled(checking || display == nil || displayKey == nil)
             }
         }
         .padding(20)
         .frame(width: 570, height: 540)
         .task { await refresh() }
-        .onChange(of: selectedDisplay) { _, _ in
-            mode = TheaterPictureMode.recommended(displayClass: display?.displayClass.rawValue ?? "")
-            applied = false
-        }
+        .onChange(of: selectedDisplay) { _, _ in loadPicture() }
         .onChange(of: mode) { _, _ in applied = false }
+        .onChange(of: settingMatch) { _, _ in applied = false }
+        .onChange(of: settingSmoothing) { _, _ in applied = false }
+        .onChange(of: settingBlackout) { _, _ in applied = false }
+        .onChange(of: settingNativeHDR) { _, _ in applied = false }
+        .onChange(of: settingUpscale) { _, _ in applied = false }
         .onChange(of: selectedAudio) { _, _ in applied = false }
         .sheet(isPresented: $calibration) { SMPTECalibrationView() }
+    }
+
+    private func loadPicture() {
+        let recommendation = CinemaPreset.recommended(TheaterPictureMode.recommended(displayClass: display?.displayClass.rawValue ?? ""))
+        let preset = storedPreset ?? recommendation
+        mode = preset.mode
+        settingMatch = preset.matchFrameRate
+        settingSmoothing = preset.motionSmoothing
+        settingBlackout = preset.blackoutOtherScreens
+        settingNativeHDR = preset.nativeHDR
+        settingUpscale = preset.upscale
+        applied = false
     }
 
     private func refresh() async {
@@ -117,6 +167,7 @@ private struct TheaterSetupView: View {
         }
         devices = await Task.detached(priority: .utility) { CoreAudioProbe.allOutputDevices() }.value
         if selectedAudio != "auto", !devices.contains(where: { $0.uid == selectedAudio }) { selectedAudio = "auto" }
+        loadPicture()
         checking = false
     }
 }

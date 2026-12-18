@@ -35,7 +35,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Save and reapply live Library filters per viewer.
 - [x] Add optional Home shelves with viewer-specific order, visibility, and a reset to the original layout.
 - [x] Add a setup assistant using the existing calibration pattern, audio routing, and diagnostics.
-- [ ] Save per-display cinema presets for SDR projection, OLED, and laptop playback.
+- [x] Save per-display cinema presets for SDR projection, OLED, and laptop playback.
 - [x] Add playback shortcut editing with conflict detection and a reset action.
 - [x] Add customizable playback gestures with a reset action.
 - [ ] Audit keyboard focus, VoiceOver, high contrast, and projector viewing distance across the library and player.
