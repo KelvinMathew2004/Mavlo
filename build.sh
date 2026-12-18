@@ -80,4 +80,5 @@ codesign --force --sign "$identity" "$stage/Mavlo.app"
 if [ -d Mavlo.app ]; then
     mv Mavlo.app "$stage/previous.app"
 fi
-ditto "$stage/Mavlo.app" Mavlo.app
+ditto --noextattr --norsrc "$stage/Mavlo.app" Mavlo.app
+codesign --verify --deep --strict Mavlo.app

@@ -4273,7 +4273,10 @@ final class Playback: ObservableObject {
     }
 
     private static let hasRubberband: Bool = {
-        FileManager.default.fileExists(atPath: "/opt/homebrew/opt/rubberband/lib/librubberband.dylib")
+        let frameworks = Bundle.main.privateFrameworksURL
+        let bundled = (try? FileManager.default.contentsOfDirectory(atPath: frameworks?.path ?? "")) ?? []
+        return bundled.contains { $0.hasPrefix("librubberband") && $0.hasSuffix(".dylib") }
+            || FileManager.default.fileExists(atPath: "/opt/homebrew/opt/rubberband/lib/librubberband.dylib")
             || FileManager.default.fileExists(atPath: "/opt/homebrew/lib/librubberband.dylib")
     }()
 
@@ -4778,21 +4781,6 @@ final class Playback: ObservableObject {
                     initialVideoCrop = "\(cached.width)x\(cached.height - 2 * cached.inset)+0+\(cached.inset)"
                     cropped = true
                 }
-            } else {
-                preparingMessage = "Analyzing aspect ratio…"
-                if let quick = await Letterbox.shared.quickPrepare(for: film) {
-                    letterboxVerified = quick.verified
-                    if quick.inset > 0 && quick.inset <= quick.height / 4 {
-                        preCroppedWidth = quick.width
-                        preCroppedHeight = quick.height
-                        preCroppedInset = quick.inset
-                        cropHeight = quick.height
-                        cropInset = quick.inset
-                        initialVideoCrop = "\(quick.width)x\(quick.height - 2 * quick.inset)+0+\(quick.inset)"
-                        cropped = true
-                    }
-                }
-                preparingMessage = nil
             }
         }
         guard !Task.isCancelled && !finished else { return }

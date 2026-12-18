@@ -211,18 +211,27 @@ final class Library: ObservableObject {
     @Published var upNextQueue = [Film]()
     @Published var privateFolders: Set<String> = Set(defaults.stringArray(forKey: "privateFolders") ?? [])
     @Published var privateFoldersUnlocked = false
-    @Published var traktWatchlistTMDB = Set<Int>()
+    @Published var traktWatchlistTMDB = Set<Trakt.WatchlistID>()
     @Published var unmatchedIDs = Set<String>()
+
+    private func isPrivate(_ film: Film) -> Bool {
+        isProtectedLibraryURL(film.bdmvRoot ?? film.url, roots: privateFolders)
+    }
 
     func togglePrivateFolder(_ path: String) {
         if privateFolders.contains(path) {
-            privateFolders.remove(path)
+            let profile = activeProfileID
+            Task {
+                guard await PrivateFolderAuth.authenticate(reason: "Remove private folder protection in Mavlo"),
+                      activeProfileID == profile, privateFolders.remove(path) != nil else { return }
+                defaults.set(Array(privateFolders).sorted(), forKey: "privateFolders")
+                scan()
+            }
         } else {
             privateFolders.insert(path)
-            privateFoldersUnlocked = false
+            defaults.set(Array(privateFolders).sorted(), forKey: "privateFolders")
+            panicLockPrivateFolders()
         }
-        defaults.set(Array(privateFolders).sorted(), forKey: "privateFolders")
-        scan()
     }
 
     func togglePrivateFoldersLock() {
@@ -230,9 +239,10 @@ final class Library: ObservableObject {
             lockPrivateFolders()
             return
         }
-        Task { @MainActor in
-            let ok = await PrivateFolderAuth.authenticate(reason: "Unlock private folders in Mavlo")
-            if ok {
+        let profile = activeProfileID
+        Task {
+            if await PrivateFolderAuth.authenticate(reason: "Unlock private folders in Mavlo"),
+               activeProfileID == profile {
                 privateFoldersUnlocked = true
                 scan()
             }
@@ -241,19 +251,16 @@ final class Library: ObservableObject {
 
     func lockPrivateFolders() {
         guard privateFoldersUnlocked else { return }
-        privateFoldersUnlocked = false
-        scan()
+        panicLockPrivateFolders()
     }
 
     func panicLockPrivateFolders() {
         guard !privateFolders.isEmpty else { return }
-        if let active = playback {
-            let p = active.film.id
-            if privateFolders.contains(where: { p.hasPrefix($0) }) {
-                active.close()
-            }
-        }
         privateFoldersUnlocked = false
+        if let active = playback, isPrivate(active.film) { active.close() }
+        SpotlightIndexer.remove(ids: films.filter(isPrivate).map(\.id))
+        films.removeAll(where: isPrivate)
+        if let selected, isPrivate(selected) { select(nil) }
         scan()
     }
 
@@ -346,12 +353,16 @@ final class Library: ObservableObject {
 
     func switchProfile(to id: String) {
         guard profiles.contains(where: { $0.id == id }), id != activeProfileID else { return }
+        playback?.close()
+        upNextQueue.removeAll()
         savePerProfilePreferences(for: activeProfileID)
         activeProfileID = id
         defaults.set(id, forKey: "activeProfileID")
         restorePerProfilePreferences(for: id)
         WatchStatsStore.shared.switchProfile(to: id)
         trakt.setProfile(id)
+        if privateFoldersUnlocked { panicLockPrivateFolders() }
+        if let selected, !isAllowedForActiveProfile(selected) { select(nil) }
         traktSnapshot = nil
         traktWatchlistTMDB = []
         progress = Dictionary(uniqueKeysWithValues: films.map { ($0.id, defaults.double(forKey: pKey("resume.", $0.key))) })
@@ -537,6 +548,7 @@ final class Library: ObservableObject {
                     if !titles.isEmpty {
                         let discRoot = url.lastPathComponent.uppercased() == "BDMV" ? url.deletingLastPathComponent() : url
                         let film = Film(bluRayRoot: discRoot, titles: titles)
+                        guard privateFoldersUnlocked || !isPrivate(film) else { return }
                         if !films.contains(film) { films.insert(film, at: 0) }
                         if playback != nil { playback?.close() }
                         play(film)
@@ -557,6 +569,7 @@ final class Library: ObservableObject {
             }
             if extensions.contains(ext) {
                 let film = Film(url)
+                guard privateFoldersUnlocked || !isPrivate(film) else { return }
                 if !films.contains(film) { films.insert(film, at: 0) }
                 if playback != nil { playback?.close() }
                 play(film)
@@ -750,12 +763,13 @@ final class Library: ObservableObject {
     private func syncFromTrakt(library: [Film]) async {
         guard !isGuestProfile, trakt.connected, !library.isEmpty else { return }
         let clientID = defaults.string(forKey: "client") ?? ""
-        let rawOAuth = trakt.currentOAuthRaw
-        guard !clientID.isEmpty, !rawOAuth.isEmpty else { return }
-        async let histTask = TraktHistorySync.shared.fetch(clientID: clientID, rawOAuth: rawOAuth)
-        async let wlTask = trakt.fetchWatchlistTMDBIDs()
+        let session = trakt.sessionID
+        guard !clientID.isEmpty, let token = try? await trakt.access(),
+              session == trakt.sessionID, !Task.isCancelled else { return }
+        async let histTask = TraktHistorySync.shared.fetch(clientID: clientID, rawOAuth: token)
+        async let wlTask = trakt.fetchWatchlistTMDBIDs(token: token)
         let (snap, wl) = await (histTask, wlTask)
-        guard !Task.isCancelled else { return }
+        guard session == trakt.sessionID, !Task.isCancelled else { return }
         traktWatchlistTMDB = wl
         if let snap {
             traktSnapshot = snap
@@ -804,15 +818,18 @@ final class Library: ObservableObject {
                 self.scan()
             }
         }
+        let protectedRoots = privateFoldersUnlocked ? [] : privateFolders
         let configuredServers = servers
         scanner = Task {
-            let local = await Task.detached { Film.scan(activePaths) }.value
+            let local = await Task.detached { Film.scan(activePaths, excluding: protectedRoots) }.value
             var remote = [Film]()
             for server in configuredServers {
                 if let fetched = try? await MediaServerClient.shared.fetchFilms(from: server) {
                     remote.append(contentsOf: fetched)
                 }
             }
+            let hidden = Set(defaults.stringArray(forKey: "hiddenServerTitles") ?? [])
+            remote.removeAll { hidden.contains($0.id) }
             var seenIDs = Set<String>()
             let library = (local + remote).filter { seenIDs.insert($0.id).inserted }
             guard !Task.isCancelled else { return }
@@ -832,7 +849,7 @@ final class Library: ObservableObject {
             await syncFromCloud(library: library)
             await syncFromTrakt(library: library)
             cleanupRemovedMedia(keeping: library, scannedPaths: paths)
-            SpotlightIndexer.index(films: library, info: info)
+            SpotlightIndexer.index(films: library.filter { !isPrivate($0) }, info: info)
             precomputeLetterbox()
         }
     }
@@ -921,13 +938,23 @@ final class Library: ObservableObject {
     }
 
     /// Moves one or more local movies/episodes/BDMV folders to macOS Trash and wipes all associated Mavlo data.
+    func restoreHiddenServerTitles() {
+        defaults.removeObject(forKey: "hiddenServerTitles")
+        scan()
+    }
+
     func deleteFilms(_ targets: [Film]) {
         guard !targets.isEmpty else { return }
         let fm = FileManager.default
         var trashed = [Film]()
+        var hidden = Set(defaults.stringArray(forKey: "hiddenServerTitles") ?? [])
 
         for film in targets {
             if playback?.film == film { playback?.close() }
+            if film.isRemote {
+                hidden.insert(film.id)
+                continue
+            }
             let targetURL = film.bdmvRoot ?? film.url
             if targetURL.isFileURL && fm.fileExists(atPath: targetURL.path) {
                 do {
@@ -941,6 +968,9 @@ final class Library: ObservableObject {
             }
         }
 
+        defaults.set(hidden.sorted(), forKey: "hiddenServerTitles")
+        films.removeAll { hidden.contains($0.id) }
+        if let selected, hidden.contains(selected.id) { select(films.first) }
         guard !trashed.isEmpty else { return }
         let removedIDs = Set(trashed.map(\.id))
         purgeData(for: trashed.map(\.key), filmIDs: Array(removedIDs))
@@ -1018,7 +1048,8 @@ final class Library: ObservableObject {
     }
 
     func openFromSpotlight(id: String) {
-        guard let film = films.first(where: { $0.id == id }) else { return }
+        guard let film = films.first(where: { $0.id == id }), isAllowedForActiveProfile(film),
+              privateFoldersUnlocked || !isPrivate(film) else { return }
         select(film)
         if !playing { play(film) }
     }
@@ -1071,6 +1102,7 @@ final class Library: ObservableObject {
     }
 
     func select(_ film: Film?) {
+        if let film, !isAllowedForActiveProfile(film) || (!privateFoldersUnlocked && isPrivate(film)) { return }
         selected = film
         rating = film.map { defaults.integer(forKey: pKey("rating.", $0.key)) } ?? 0
     }
@@ -1092,7 +1124,7 @@ final class Library: ObservableObject {
                 if let snap = traktSnapshot {
                     applyTraktSnapshot(snap, to: film)
                 }
-                SpotlightIndexer.index(films: [film], info: info)
+                if !isPrivate(film) { SpotlightIndexer.index(films: [film], info: info) }
             } else {
                 unmatchedIDs.insert(film.id)
             }
@@ -1139,6 +1171,10 @@ final class Library: ObservableObject {
 
     func play(_ film: Film, restart: Bool = false, subtitle: URL? = nil, bluRayTitle: BluRayTitle? = nil) {
         guard !playing else { return }
+        guard isAllowedForActiveProfile(film), privateFoldersUnlocked || !isPrivate(film) else {
+            message = "This title is restricted for the current viewer."
+            return
+        }
         barPreloader?.cancel()
         refreshHardwareSummary()
         message = ""
@@ -1154,6 +1190,7 @@ final class Library: ObservableObject {
         let upNext = upNextQueue.first(where: { $0 != film }) ?? nextEpisode(after: film)
         let shouldAutoplayNext = defaults.object(forKey: "autoplayNextEpisode") as? Bool ?? true
         var creditsCompleted = false
+        let viewerID = activeProfileID
         playback = Playback(
             film: film,
             match: info[film.id],
@@ -1166,12 +1203,13 @@ final class Library: ObservableObject {
             onPlayNext: { [weak self] next in
                 guard let self else { return }
                 Task { @MainActor in
+                    guard self.activeProfileID == viewerID else { return }
                     self.playback?.close(completed: true)
                     self.play(next)
                 }
             }
         ) { [weak self] event, value in
-            guard let self else { return }
+            guard let self, activeProfileID == viewerID else { return }
             if event == "error" { message = "Playback failed. See playback.log in ~/Library/Caches/Mavlo." }
             if event == "credits" {
                 creditsCompleted = true
@@ -1227,7 +1265,10 @@ final class Library: ObservableObject {
                 let completedNaturally = (event == "stop" && value >= 99.5)
                 playback = nil
                 if completedNaturally, shouldAutoplayNext, let upNext {
-                    Task { @MainActor in self.play(upNext) }
+                    Task { @MainActor in
+                        guard self.activeProfileID == viewerID else { return }
+                        self.play(upNext)
+                    }
                 } else {
                     precomputeLetterbox()
                 }

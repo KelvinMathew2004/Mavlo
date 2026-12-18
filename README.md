@@ -140,10 +140,20 @@ xcrun notarytool store-credentials "mavlo-notary" \
   --apple-id "YOUR_APPLE_ID" --team-id "YOUR_TEAM_ID" --password "APP_SPECIFIC_PASSWORD"
 
 # Build, bundle all dylibs + ffmpeg/ffprobe, sign, notarize, and staple:
-./release_dmg.sh 1.0.0
+MAVLO_NOTARY_PROFILE=mavlo-notary ./release_dmg.sh 1.0.0
 ```
 
 ---
+
+## Regression checks
+
+Install FFmpeg, then run the letterbox checks from the repository root.
+
+```sh
+mkdir -p .build
+swiftc Letterbox.swift Tests/LetterboxTests.swift -o .build/LetterboxTests
+.build/LetterboxTests
+```
 
 ## Credits
 

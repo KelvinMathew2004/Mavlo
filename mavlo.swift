@@ -1331,7 +1331,7 @@ private struct EpisodeDrawer: View {
                                 pendingDelete = [ep]
                                 deletePromptOpen = true
                             } label: {
-                                Label(ep.isRemote ? "Remove from Library" : "Move Episode to Trash…", systemImage: "trash")
+                                Label(ep.isRemote ? "Hide from Library" : "Move Episode to Trash…", systemImage: "trash")
                             }
                         }
                     }
@@ -1342,13 +1342,15 @@ private struct EpisodeDrawer: View {
         .frame(width: 560, height: 460)
         .tint(.orange)
         .confirmationDialog(
-            pendingDelete.count > 1
+            pendingDelete.contains(where: \.isRemote)
+                ? "Hide selected server episodes from Mavlo? Local files in the selection will move to Trash."
+                : pendingDelete.count > 1
                 ? "Move all \(pendingDelete.count) episodes of \"\(showTitle)\" to Trash?"
                 : "Move \(pendingDelete.first?.label ?? "this episode") to Trash?",
             isPresented: $deletePromptOpen,
             titleVisibility: .visible
         ) {
-            Button(pendingDelete.count > 1 ? "Move Show to Trash" : "Move to Trash", role: .destructive) {
+            Button(pendingDelete.contains(where: \.isRemote) ? "Confirm" : (pendingDelete.count > 1 ? "Move Show to Trash" : "Move to Trash"), role: .destructive) {
                 let deletingAll = pendingDelete.count >= episodes.count
                 library.deleteFilms(pendingDelete)
                 pendingDelete = []
@@ -2523,7 +2525,7 @@ private struct MediaDetailPage: View {
                                             items.append(.item("Reset Watch Progress", symbol: "arrow.counterclockwise") { library.resetProgress(for: target) })
                                         }
                                         items.append(.separator)
-                                        items.append(.item(target.isRemote ? "Remove from Library" : "Move to Trash…", symbol: "trash", destructive: true) {
+                                        items.append(.item(target.isRemote ? "Hide from Library" : "Move to Trash…", symbol: "trash", destructive: true) {
                                             pendingDelete = isShow ? showEpisodes : [film]
                                             deletePromptOpen = true
                                         })
@@ -2906,11 +2908,12 @@ private struct MediaDetailPage: View {
             ArtworkPickerSheet(library: library, film: film)
         }
         .confirmationDialog(
-            "Move \"\(match?.title ?? match?.name ?? film.title)\" to Trash?",
+            film.isRemote ? "Hide \"\(film.title)\" from Mavlo?"
+                : "Move \"\(match?.title ?? match?.name ?? film.title)\" to Trash?",
             isPresented: $deletePromptOpen,
             titleVisibility: .visible
         ) {
-            Button("Move to Trash", role: .destructive) {
+            Button(film.isRemote ? "Hide" : "Move to Trash", role: .destructive) {
                 library.deleteFilms(pendingDelete)
                 pendingDelete = []
                 onBack()
@@ -3276,7 +3279,7 @@ struct Home: View {
             let m = library.info[f.id]
             var score = 0.0
             if !library.isWatched(f) { score += 20.0 }
-            if let id = m?.id, library.traktWatchlistTMDB.contains(id) { score += 14.0 }
+            if let id = m?.id, library.traktWatchlistTMDB.contains(.init(tmdb: id, isMovie: f.episode == nil)) { score += 14.0 }
             if let m {
                 score += (m.vote_average ?? 0) * 1.4
                 for gName in m.genreNames { score += (genreWeight[gName] ?? 0) * 2.2 }
@@ -3534,7 +3537,7 @@ struct Home: View {
             pendingDeleteTitle = group.isShow && group.episodes.count > 1 ? "\(name) (\(group.episodes.count) episodes)" : name
             deletePromptOpen = true
         } label: {
-            Label(film.isRemote ? "Remove from Library" : "Move to Trash…", systemImage: "trash")
+            Label(film.isRemote ? "Hide from Library" : "Move to Trash…", systemImage: "trash")
         }
     }
 
@@ -3633,7 +3636,7 @@ struct Home: View {
                         items.append(.item("Choose Artwork…", symbol: "photo.on.rectangle.angled") { artworkPickerFilm = film })
                     }
                     items.append(.separator)
-                    items.append(.item(film.isRemote ? "Remove from Library" : "Move to Trash…", symbol: "trash", destructive: true) {
+                    items.append(.item(film.isRemote ? "Hide from Library" : "Move to Trash…", symbol: "trash", destructive: true) {
                         pendingDelete = [film]
                         pendingDeleteTitle = match?.title ?? match?.name ?? film.title
                         deletePromptOpen = true
@@ -4621,19 +4624,19 @@ struct Home: View {
         }
         .confirmationDialog(
             pendingDelete.first?.isRemote == true
-                ? "Remove \"\(pendingDeleteTitle)\" from Mavlo?"
+                ? "Hide \"\(pendingDeleteTitle)\" from Mavlo?"
                 : "Move \"\(pendingDeleteTitle)\" to Trash?",
             isPresented: $deletePromptOpen,
             titleVisibility: .visible
         ) {
-            Button(pendingDelete.first?.isRemote == true ? "Remove" : "Move to Trash", role: .destructive) {
+            Button(pendingDelete.first?.isRemote == true ? "Hide" : "Move to Trash", role: .destructive) {
                 library.deleteFilms(pendingDelete)
                 pendingDelete = []
             }
             Button("Cancel", role: .cancel) { pendingDelete = [] }
         } message: {
             Text(pendingDelete.first?.isRemote == true
-                 ? "All cached artwork, progress, and settings for this title will be removed."
+                 ? "Your server file and watch progress are preserved. Restore hidden titles in Settings."
                  : "The file will be moved to your Mac's Trash and all cached posters, progress, and settings will be removed.")
         }
     }
@@ -5412,6 +5415,9 @@ struct Preferences: View {
     private var libraryTab: some View {
         let needsKey = newServerKind == .jellyfin || newServerKind == .emby || newServerKind == .plex
         return Form {
+            if !(defaults.stringArray(forKey: "hiddenServerTitles") ?? []).isEmpty {
+                Button("Restore Hidden Server Titles", action: library.restoreHiddenServerTitles)
+            }
             Section("Watched Folders & Blu-ray Discs") {
                 if library.roots.isEmpty {
                     Text("No folders added yet. Local movies, TV shows, and Blu-ray BDMV folders are supported.").foregroundStyle(.secondary)

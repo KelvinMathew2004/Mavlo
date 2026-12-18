@@ -6,7 +6,7 @@ VERSION="${1:-1.0.0}"
 OUT_DIR="$PWD/dist"
 DMG_NAME="Mavlo-${VERSION}-AppleSilicon.dmg"
 DMG_OUT="$OUT_DIR/$DMG_NAME"
-SIGN_ID="${MAVLO_RELEASE_IDENTITY:--}"
+SIGN_ID="${MAVLO_RELEASE_IDENTITY:-Developer ID Application}"
 
 if [ "$SIGN_ID" = "-" ]; then
     LIB_SIGN_FLAGS=(--force --sign "-")
@@ -27,16 +27,18 @@ MAVLO_VERSION="$VERSION" MAVLO_SIGNING_IDENTITY="$SIGN_ID" bash build.sh
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 APP="$STAGE/Mavlo.app"
-ditto Mavlo.app "$APP"
+ditto --noextattr --norsrc Mavlo.app "$APP"
 
 # 2. Bundle ffmpeg & ffprobe so end users need zero Homebrew dependencies
 mkdir -p "$APP/Contents/Helpers"
 for tool in ffmpeg ffprobe; do
     TOOL_SRC="$(command -v "$tool" || echo "/opt/homebrew/bin/$tool")"
-    if [ -x "$TOOL_SRC" ]; then
-        cp -L "$TOOL_SRC" "$APP/Contents/Helpers/$tool"
-        chmod 755 "$APP/Contents/Helpers/$tool"
+    if [ ! -x "$TOOL_SRC" ]; then
+        echo "Missing required helper: $tool" >&2
+        exit 1
     fi
+    cp -L "$TOOL_SRC" "$APP/Contents/Helpers/$tool"
+    chmod 755 "$APP/Contents/Helpers/$tool"
 done
 
 # 3. Recursively bundle all non-system dylibs & rewrite Mach-O load paths
@@ -172,11 +174,25 @@ codesign -dv --verbose=2 "$APP" 2>&1 | grep -E "Identifier|Signature|Authority" 
 mkdir -p "$OUT_DIR"
 DMG_ROOT="$STAGE/dmg_root"
 mkdir -p "$DMG_ROOT"
-ditto "$APP" "$DMG_ROOT/Mavlo.app"
+ditto --noextattr --norsrc "$APP" "$DMG_ROOT/Mavlo.app"
+codesign --verify --deep --strict "$DMG_ROOT/Mavlo.app"
 ln -s /Applications "$DMG_ROOT/Applications"
 
 rm -f "$DMG_OUT"
 hdiutil create -volname "Mavlo" -srcfolder "$DMG_ROOT" -ov -format UDZO -imagekey zlib-level=9 "$DMG_OUT"
+
+if [ "$SIGN_ID" != "-" ]; then
+    echo "==> Signing DMG container..."
+    codesign --force --timestamp --sign "$SIGN_ID" "$DMG_OUT"
+    codesign --verify --verbose=2 "$DMG_OUT"
+fi
+
+if [ -n "${MAVLO_NOTARY_PROFILE:-}" ] && [ "$SIGN_ID" != "-" ]; then
+    echo "==> Submitting DMG for Apple Notarization (profile: $MAVLO_NOTARY_PROFILE)..."
+    xcrun notarytool submit "$DMG_OUT" --keychain-profile "$MAVLO_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG_OUT"
+    xcrun stapler validate "$DMG_OUT"
+fi
 
 echo ""
 echo "==> Ready: $DMG_OUT ($(du -h "$DMG_OUT" | cut -f1))"

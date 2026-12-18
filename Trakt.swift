@@ -98,6 +98,17 @@ final class Trakt: ObservableObject {
     @Published var connected = false
 
     private var activeProfileID: String = defaults.string(forKey: "activeProfileID") ?? "default"
+    private(set) var sessionID = UUID()
+    private var refreshTask: Task<String, Error>?
+
+    private func invalidateSession() {
+        sessionID = UUID()
+        pending?.cancel()
+        pending = nil
+        refreshTask?.cancel()
+        refreshTask = nil
+    }
+
     private var pending: Task<Void, Never>?
     private var client: String { defaults.string(forKey: "client") ?? "" }
 
@@ -114,6 +125,7 @@ final class Trakt: ObservableObject {
     }
 
     func setProfile(_ id: String) {
+        invalidateSession()
         activeProfileID = id
         status = ""
         refreshConnectionState()
@@ -126,6 +138,7 @@ final class Trakt: ObservableObject {
     func disconnect() throws {
         guard activeProfileID != "guest" else { return }
         try Vault.save(oauthAccountKey, "")
+        invalidateSession()
         connected = false
         status = ""
     }
@@ -157,10 +170,11 @@ final class Trakt: ObservableObject {
     }
 
     func connect(_ browser: WebAuthenticationSession) async {
-        guard !connecting, !client.isEmpty else { return }
+        guard !connecting, !client.isEmpty, activeProfileID != "guest" else { return }
         connecting = true
         defer { connecting = false }
         status = ""
+        let session = sessionID
         let identifier = client
         let state = UUID().uuidString
         let verifier = UUID().uuidString + UUID().uuidString
@@ -179,6 +193,7 @@ final class Trakt: ObservableObject {
         ]
         do {
             let url = try await browser.authenticate(using: login.url!, callback: .customScheme("defuse"), additionalHeaderFields: [:])
+            guard sessionID == session, client == identifier else { return }
             guard let callback = URLComponents(url: url, resolvingAgainstBaseURL: false),
                   callback.host == "oauth", callback.path == "/trakt",
                   callback.queryItems?.first(where: { $0.name == "state" })?.value == state,
@@ -193,71 +208,97 @@ final class Trakt: ObservableObject {
                 "redirect_uri": Self.redirectURI,
                 "code_verifier": verifier
             ])
-            guard client == identifier else { return }
+            guard sessionID == session, client == identifier else { return }
             try store(result)
             status = "Connected to Trakt"
         } catch {
-            status = error.localizedDescription
+            if sessionID == session { status = error.localizedDescription }
         }
     }
 
-    private func access() async throws -> String {
-        var token = try JSONSerialization.jsonObject(with: Data(Vault.read(oauthAccountKey).utf8)) as? JSON ?? [:]
+    func access() async throws -> String {
+        guard connected, !client.isEmpty else { throw APIError(message: "Reconnect Trakt") }
+        if let refreshTask { return try await refreshTask.value }
+        let token = try JSONSerialization.jsonObject(with: Data(Vault.read(oauthAccountKey).utf8)) as? JSON ?? [:]
         let expiry = (token["created_at"] as? Double ?? 0) + (token["expires_in"] as? Double ?? 0)
-        if expiry < Date().timeIntervalSince1970 + 90 {
-            token = try await post("oauth/token", [
+        if expiry >= Date().timeIntervalSince1970 + 90, let value = token["access_token"] as? String {
+            return value
+        }
+
+        let session = sessionID
+        let identifier = client
+        let task = Task {
+            let refreshed = try await post("oauth/token", [
                 "grant_type": "refresh_token",
                 "refresh_token": token["refresh_token"] as? String ?? "",
-                "client_id": client,
+                "client_id": identifier,
                 "redirect_uri": Self.redirectURI
             ])
-            try store(token)
+            guard sessionID == session, client == identifier, !Task.isCancelled else { throw CancellationError() }
+            try store(refreshed)
+            guard let value = refreshed["access_token"] as? String else {
+                throw APIError(message: "Reconnect Trakt")
+            }
+            return value
         }
-        guard let value = token["access_token"] as? String else {
-            throw APIError(message: "Reconnect Trakt")
-        }
-        return value
+        refreshTask = task
+        defer { if sessionID == session { refreshTask = nil } }
+        return try await task.value
     }
 
-    func fetchWatchlistTMDBIDs() async -> Set<Int> {
-        guard connected, !client.isEmpty, activeProfileID != "guest" else { return [] }
-        guard let token = try? await access() else { return [] }
-        var ids = Set<Int>()
+    struct WatchlistID: Hashable {
+        let tmdb: Int
+        let isMovie: Bool
+    }
+
+    func fetchWatchlistTMDBIDs(token: String) async -> Set<WatchlistID> {
+        let session = sessionID
+        let identifier = client
+        var ids = Set<WatchlistID>()
         for kind in ["movies", "shows"] {
-            guard let url = URL(string: "https://api.trakt.tv/users/me/watchlist/\(kind)") else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 10)
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            req.setValue("2", forHTTPHeaderField: "trakt-api-version")
-            req.setValue(client, forHTTPHeaderField: "trakt-api-key")
-            req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-            guard let (data, resp) = try? await URLSession.shared.data(for: req),
-                  (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let arr = try? JSONSerialization.jsonObject(with: data) as? [JSON] else { continue }
-            let key = kind == "movies" ? "movie" : "show"
-            for entry in arr {
-                if let obj = entry[key] as? JSON,
-                   let idMap = obj["ids"] as? JSON,
-                   let tmdb = idMap["tmdb"] as? Int {
-                    ids.insert(tmdb)
+            var page = 1
+            while sessionID == session, client == identifier, !Task.isCancelled {
+                let url = URL(string: "https://api.trakt.tv/users/me/watchlist/\(kind)?page=\(page)&limit=100")!
+                var req = URLRequest(url: url, timeoutInterval: 10)
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                req.setValue("Mavlo/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+                req.setValue("2", forHTTPHeaderField: "trakt-api-version")
+                req.setValue(identifier, forHTTPHeaderField: "trakt-api-key")
+                req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+                guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                      let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                      let arr = try? JSONSerialization.jsonObject(with: data) as? [JSON] else { break }
+                let key = kind == "movies" ? "movie" : "show"
+                for entry in arr {
+                    if let obj = entry[key] as? JSON,
+                       let idMap = obj["ids"] as? JSON,
+                       let tmdb = idMap["tmdb"] as? Int {
+                        ids.insert(WatchlistID(tmdb: tmdb, isMovie: kind == "movies"))
+                    }
                 }
+                guard !arr.isEmpty, page < (Int(http.value(forHTTPHeaderField: "X-Pagination-Page-Count") ?? "") ?? 1) else { break }
+                page += 1
             }
         }
         return ids
     }
 
     func send(_ film: Film, _ match: Match?, event: String, progress: Double = 0, rating: Int? = nil) {
-        guard connected else { return }
+        guard connected, !client.isEmpty else { return }
+        let clampedProgress = progress.isFinite ? min(100.0, max(0.0, (progress * 100.0).rounded() / 100.0)) : 0.0
+        let session = sessionID
+        let identifier = client
         let previous = pending
         pending = Task {
             await previous?.value
-            guard connected else { return }
+            guard sessionID == session, client == identifier, connected, !Task.isCancelled else { return }
             var item: JSON = ["title": film.title]
             if let year = Int(film.year) { item["year"] = year }
             if let match { item["ids"] = ["tmdb": match.id] }
-            var body: JSON = ["movie": item, "progress": progress]
+            var body: JSON = ["movie": item, "progress": clampedProgress]
             if let season = film.season, let number = film.episode {
                 let episode: JSON = ["number": number, "season": season]
-                body = ["show": item, "episode": episode, "progress": progress]
+                body = ["show": item, "episode": episode, "progress": clampedProgress]
                 if let rating {
                     item["seasons"] = [["number": season, "episodes": [["number": number, "rating": rating]]]]
                     body = ["shows": [item]]
@@ -268,16 +309,19 @@ final class Trakt: ObservableObject {
             }
             do {
                 let token = try await access()
-                let response = try await post(rating == nil ? "scrobble/" + event : "sync/ratings", body, token: token)
+                guard sessionID == session, client == identifier, !Task.isCancelled else { return }
+                let endpoint = rating == nil ? "scrobble/" + event : "sync/ratings"
+                let response = try await post(endpoint, body, token: token)
                 if let missing = response["not_found"] as? JSON,
                    missing.values.contains(where: { ($0 as? [Any])?.isEmpty == false }) {
                     throw APIError(message: "Trakt couldn't match " + film.title)
                 }
-                status = rating == nil
+                let actionText = rating == nil
                     ? "Trakt · " + (response["action"] as? String ?? event)
                     : "Rating synced to Trakt"
+                if sessionID == session { status = actionText }
             } catch {
-                status = error.localizedDescription
+                if sessionID == session { status = error.localizedDescription }
             }
         }
     }

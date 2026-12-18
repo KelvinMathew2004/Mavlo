@@ -12,6 +12,16 @@ func bundledToolPath(_ name: String) -> String {
     return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/opt/homebrew/bin/\(name)"
 }
 
+/// Match full path components and resolve aliases expressed as symbolic links.
+func isProtectedLibraryURL(_ url: URL, roots: Set<String>) -> Bool {
+    guard url.isFileURL else { return false }
+    let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+    return roots.contains { root in
+        let protected = URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL.path
+        return path == protected || path.hasPrefix(protected.hasSuffix("/") ? protected : protected + "/")
+    }
+}
+
 let cache: URL = {
     let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
     let mavloDir = base.appendingPathComponent("Mavlo")
@@ -186,7 +196,7 @@ struct Film: Identifiable, Hashable, Sendable {
         return fm.fileExists(atPath: ifo.path) ? candidate : nil
     }
 
-    static func scan(_ paths: [String]) -> [Film] {
+    static func scan(_ paths: [String], excluding protectedRoots: Set<String> = []) -> [Film] {
         var regularFiles = Set<URL>()
         var extraFiles = [URL]()
         var discs = [Film]()
@@ -194,6 +204,7 @@ struct Film: Identifiable, Hashable, Sendable {
 
         for path in paths {
             let root = URL(fileURLWithPath: path)
+            guard !isProtectedLibraryURL(root, roots: protectedRoots) else { continue }
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDir) else { continue }
             if !isDir.boolValue {
@@ -222,6 +233,10 @@ struct Film: Identifiable, Hashable, Sendable {
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             )
             while let url = enumerator?.nextObject() as? URL {
+                if isProtectedLibraryURL(url, roots: protectedRoots) {
+                    enumerator?.skipDescendants()
+                    continue
+                }
                 let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
                 if vals?.isDirectory == true {
                     if BluRayParser.bdmvDirectory(in: url) != nil {

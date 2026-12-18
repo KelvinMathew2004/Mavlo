@@ -2,7 +2,7 @@ import Foundation
 
 /// Detects and caches constant hardcoded top/bottom black bars.
 /// Supports background pre-calculation right after library scan so playback starts cropped
-/// on frame 1, plus fast on-demand preparation when a brand-new movie is played immediately.
+/// on frame 1 once verification finishes. New movies start with their original framing.
 actor Letterbox {
     static let shared = Letterbox()
 
@@ -21,18 +21,13 @@ actor Letterbox {
         let duration: Double
     }
 
-    struct QuickResult: Sendable {
-        let inset: Int
-        let width: Int
-        let height: Int
-        let verified: Bool
-    }
+
 
     private var activeProbes = Set<String>()
 
-    // Bumped to bars9- so older conservative limit=18 crops that left a 2px DCT hairline recompute cleanly.
+    // Earlier caches can contain positive crops inferred from keyframes alone.
     static func cacheFile(for film: Film) -> URL {
-        cache.appendingPathComponent("bars9-\(film.key).json")
+        cache.appendingPathComponent("bars10-\(film.key).json")
     }
 
     private func fileSignature(_ url: URL) -> (size: Int, modified: Date)? {
@@ -120,20 +115,6 @@ actor Letterbox {
         }
     }
 
-    /// Fast on-demand preparation when a brand-new movie is played before background scan finishes.
-    func quickPrepare(for film: Film) async -> QuickResult? {
-        guard !film.isRemote else { return nil }
-        if let stored = cached(for: film) {
-            return QuickResult(inset: stored.inset, width: stored.width, height: stored.height, verified: true)
-        }
-        guard !Task.isCancelled,
-              let info = probeVideoInfo(film.url) else { return nil }
-        let file = Self.cacheFile(for: film)
-        guard let quick = quickInset(for: film.url, stream: info.stream, width: info.width, height: info.height,
-                                     duration: info.duration, cacheFile: file) else { return nil }
-        return QuickResult(inset: quick, width: info.width, height: info.height, verified: quick == 0)
-    }
-
     /// Fast ~1 s seek probe across 18 timestamps spanning the full movie.
     /// Returns 0 immediately (and caches it) if any probed frame opens up into the bars.
     func quickInset(for url: URL, stream: Int?, width: Int, height: Int, duration: Double, cacheFile: URL) -> Int? {
@@ -167,7 +148,7 @@ actor Letterbox {
         return inset - inset % 2
     }
 
-    /// Full-movie keyframe verification. Caches the verified result for instant reuse on future plays.
+    /// Full-movie frame verification. Caches the verified result for instant reuse on future plays.
     func verifyInset(for film: Film, stream: Int?, width: Int, height: Int, duration: Double) -> Int {
         guard !film.isRemote else { return 0 }
         if let stored = cached(for: film), stored.height == height {
@@ -218,14 +199,14 @@ actor Letterbox {
         return (y1, height - 1 - y2)
     }
 
-    private func scan(_ url: URL, stream: Int?, height: Int, duration: Double) -> Int? {
+    func scan(_ url: URL, stream: Int?, height: Int, duration: Double) -> Int? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
         task.qualityOfService = .background
         let map = stream.map { "0:\($0)" } ?? "0:v:0"
-        let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=24:round=2:skip=0:reset=1,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-:direct=1"
+        let filters = "format=yuv420p,bbox=min_val=24,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-:direct=1"
         task.arguments = ["-nostdin", "-v", "error", "-an", "-sn", "-dn", "-threads", "4", "-noautorotate",
-                          "-skip_frame", "nokey",
+                          "-xerror",
                           "-i", url.path, "-map", map, "-filter_threads", "2",
                           "-vf", filters, "-fps_mode", "passthrough", "-f", "null", "-"]
         let pipe = Pipe()
@@ -264,12 +245,12 @@ actor Letterbox {
                 y1 = nil
                 y2 = nil
                 cropH = nil
-            } else if line.hasPrefix("lavfi.cropdetect.y1=") {
-                y1 = Int(line.dropFirst("lavfi.cropdetect.y1=".count))
-            } else if line.hasPrefix("lavfi.cropdetect.y2=") {
-                y2 = Int(line.dropFirst("lavfi.cropdetect.y2=".count))
-            } else if line.hasPrefix("lavfi.cropdetect.h=") {
-                cropH = Int(line.dropFirst("lavfi.cropdetect.h=".count))
+            } else if line.hasPrefix("lavfi.bbox.y1=") {
+                y1 = Int(line.dropFirst("lavfi.bbox.y1=".count))
+            } else if line.hasPrefix("lavfi.bbox.y2=") {
+                y2 = Int(line.dropFirst("lavfi.bbox.y2=".count))
+            } else if line.hasPrefix("lavfi.bbox.h=") {
+                cropH = Int(line.dropFirst("lavfi.bbox.h=".count))
             } else if line == "defuse=1" {
                 guard let y1, let y2, let cropH, cropH > 0, y2 >= y1 else { continue }
                 let top = y1
@@ -281,15 +262,15 @@ actor Letterbox {
         }
         task.waitUntilExit()
         guard task.terminationStatus == 0, topValues.count >= 6 else { return nil }
-        if let first, duration > 120, last - first < duration * 0.80 { return nil }
+        guard let first, duration.isFinite, first >= -0.25, first <= 0.25,
+              last - first >= duration - 0.25 else { return nil }
         guard let topMin = topValues.min(), let bottomMin = bottomValues.min() else { return 0 }
         let inset = min(topMin, bottomMin)
         guard inset >= minimum, inset <= height / 4 else { return 0 }
         guard abs(topMin - bottomMin) <= max(8, height / 90) else { return 0 }
-        let tolerance = max(6, height / 150)
-        let topHits = topValues.filter { $0 <= topMin + tolerance }.count
-        let bottomHits = bottomValues.filter { $0 <= bottomMin + tolerance }.count
-        guard topHits >= 3, bottomHits >= 3 else { return nil }
+        let tolerance = max(4, height / 200)
+        guard topValues.allSatisfy({ $0 <= topMin + tolerance }),
+              bottomValues.allSatisfy({ $0 <= bottomMin + tolerance }) else { return 0 }
         return inset - inset % 2
     }
 }

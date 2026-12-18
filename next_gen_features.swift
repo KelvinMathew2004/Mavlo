@@ -1876,7 +1876,7 @@ final class CouchRemoteServer: ObservableObject {
 
     func start() {
         guard !isRunning else { return }
-        token = String(UUID().uuidString.filter(\.isHexDigit).prefix(8)).lowercased()
+        token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         guard let l = try? NWListener(using: params, on: .any) else { return }
@@ -1902,6 +1902,7 @@ final class CouchRemoteServer: ObservableObject {
     }
 
     func stop() {
+        token = ""
         listener?.cancel()
         listener = nil
         isRunning = false
@@ -1922,11 +1923,16 @@ final class CouchRemoteServer: ObservableObject {
             let target = String(parts[1])
             let comps = URLComponents(string: "http://localhost" + target)
             let path = comps?.path ?? "/"
-            let query = Dictionary(uniqueKeysWithValues: (comps?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+            let items = comps?.queryItems ?? []
+            let query = Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
 
             Task { @MainActor [weak self] in
                 guard let self else { conn.cancel(); return }
-                guard query["t"] == self.token else {
+                guard query.count == items.count else {
+                    self.sendResponse(status: "400 Bad Request", contentType: "text/plain", body: Data(), on: conn)
+                    return
+                }
+                guard !self.token.isEmpty, query["t"] == self.token else {
                     self.sendResponse(status: "403 Forbidden", contentType: "text/plain", body: Data("Scan the QR code in Mavlo to pair.".utf8), on: conn)
                     return
                 }
