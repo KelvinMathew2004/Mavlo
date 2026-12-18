@@ -8664,61 +8664,6 @@ private struct LiquidActionPill: View {
     }
 }
 
-/// Measures how much of a window is actually unobstructed on screen (0.0 = hidden/covered, 1.0 = whole window in view).
-@MainActor
-private enum WindowVisibilityHelper {
-    static func visibleFraction(of window: NSWindow) -> Double {
-        guard window.isVisible,
-              !window.isMiniaturized,
-              window.isOnActiveSpace,
-              window.windowNumber > 0,
-              window.occlusionState.contains(.visible) else { return 0.0 }
-        let frame = window.frame
-        guard frame.width > 20, frame.height > 20,
-              let primaryH = NSScreen.screens.first?.frame.height else { return 1.0 }
-        let winQ = CGRect(x: frame.minX, y: primaryH - frame.maxY, width: frame.width, height: frame.height)
-        guard let list = CGWindowListCopyWindowInfo(
-            [.optionOnScreenAboveWindow, .excludeDesktopElements],
-            CGWindowID(window.windowNumber)
-        ) as? [[String: Any]] else { return 1.0 }
-
-        let myPID = ProcessInfo.processInfo.processIdentifier
-        let ignoredOwners: Set<String> = ["Dock", "Window Server", "Control Center", "Notification Center"]
-        var occluders = [CGRect]()
-        for info in list {
-            let layer = info[kCGWindowLayer as String] as? Int ?? 0
-            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
-            let pid = info[kCGWindowOwnerPID as String] as? pid_t ?? 0
-            let owner = info[kCGWindowOwnerName as String] as? String ?? ""
-            guard layer == 0, alpha > 0.05, pid != myPID, !ignoredOwners.contains(owner),
-                  let bDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: bDict),
-                  rect.intersects(winQ) else { continue }
-            occluders.append(rect)
-        }
-
-        let screenRects = NSScreen.screens.map { sc -> CGRect in
-            let sf = sc.frame
-            return CGRect(x: sf.minX, y: primaryH - sf.maxY, width: sf.width, height: sf.height)
-        }
-        let inset = winQ.insetBy(dx: 6, dy: 6)
-        guard inset.width > 4, inset.height > 4 else { return 1.0 }
-        var visiblePts = 0
-        for row in 0..<5 {
-            let py = inset.minY + (CGFloat(row) + 0.5) / 5.0 * inset.height
-            for col in 0..<5 {
-                let px = inset.minX + (CGFloat(col) + 0.5) / 5.0 * inset.width
-                let pt = CGPoint(x: px, y: py)
-                let onScreen = screenRects.isEmpty || screenRects.contains(where: { $0.contains(pt) })
-                if onScreen && !occluders.contains(where: { $0.contains(pt) }) {
-                    visiblePts += 1
-                }
-            }
-        }
-        return Double(visiblePts) / 25.0
-    }
-}
-
 /// Lazy chapter thumbnail cell used in the Chapter Picker popover.
 private struct ChapterThumbView: View {
     let film: Film
@@ -9056,7 +9001,7 @@ struct Screening: View {
     @State private var lockedCueText = ""
     @State private var enteredViaAutoPiP = false
     @State private var outOfViewSince: Date?
-    @State private var wholeWindowVisibleSince: Date?
+    @State private var playbackWindowActiveSince: Date?
     @State private var fullScreenTransitioning = false
     @State private var suppressAutoPiPUntil: Date = .distantPast
     @State private var autoPiPTask: Task<Void, Never>?
@@ -10233,15 +10178,17 @@ struct Screening: View {
               Date() >= suppressAutoPiPUntil,
               let win = player.mainWindow else {
             outOfViewSince = nil
-            wholeWindowVisibleSince = nil
+            playbackWindowActiveSince = nil
             return
         }
 
-        let visibleFrac = WindowVisibilityHelper.visibleFraction(of: win)
+        let windowInView = win.isVisible && win.isOnActiveSpace && !win.isMiniaturized
+            && win.occlusionState.contains(.visible)
+        let shouldEnterPiP = !NSApp.isActive || !windowInView
+        let shouldReturnToWindow = NSApp.isActive && win.isKeyWindow && windowInView
         if !player.inPiP {
-            wholeWindowVisibleSince = nil
-            let leavingView = !NSApp.isActive || !win.isOnActiveSpace || win.isMiniaturized || !win.occlusionState.contains(.visible)
-            if !player.paused && leavingView && visibleFrac < 0.25 {
+            playbackWindowActiveSince = nil
+            if !player.paused && shouldEnterPiP {
                 if let since = outOfViewSince {
                     if Date().timeIntervalSince(since) >= 1.0 {
                         outOfViewSince = nil
@@ -10256,19 +10203,18 @@ struct Screening: View {
             }
         } else if enteredViaAutoPiP {
             outOfViewSince = nil
-            let wholeInView = visibleFrac >= 0.99
-            if wholeInView {
-                if let since = wholeWindowVisibleSince {
+            if shouldReturnToWindow {
+                if let since = playbackWindowActiveSince {
                     if Date().timeIntervalSince(since) >= 1.1 {
                         enteredViaAutoPiP = false
-                        wholeWindowVisibleSince = nil
+                        playbackWindowActiveSince = nil
                         player.togglePiP()
                     }
                 } else {
-                    wholeWindowVisibleSince = Date()
+                    playbackWindowActiveSince = Date()
                 }
             } else {
-                wholeWindowVisibleSince = nil
+                playbackWindowActiveSince = nil
             }
         }
     }
@@ -11181,7 +11127,7 @@ struct Screening: View {
             if !active {
                 enteredViaAutoPiP = false
                 outOfViewSince = nil
-                wholeWindowVisibleSince = nil
+                playbackWindowActiveSince = nil
                 suppressAutoPiPUntil = Date().addingTimeInterval(2.5)
             }
         }

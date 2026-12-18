@@ -4813,7 +4813,7 @@ struct Preferences: View {
                 Toggle("Auto-skip credits for next episode (Binge Mode)", isOn: $autoSkipCredits)
                 optionToggle(
                     "Automatic Picture in Picture",
-                    subtitle: "Switches to PiP when Mavlo leaves view and returns when the full window is back in view.",
+                    subtitle: "Keeps playing in PiP when you switch apps or hide the player. Returns when you refocus the playback window.",
                     isOn: $autoPiPOnBackground
                 )
             }
