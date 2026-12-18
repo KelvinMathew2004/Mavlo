@@ -5158,6 +5158,7 @@ struct Preferences: View {
     private var pictureTab: some View {
         let displaySnap = AutomaticDeviceEnvironment.currentDisplay(for: NSApp.mainWindow?.screen)
         return Form {
+            TheaterSetupSection()
             Section {
                 Picker("Room brightness", selection: $hdrBrightness) {
                     Text("Auto").tag("auto")
@@ -5327,7 +5328,12 @@ struct Preferences: View {
                 Picker("Output device", selection: $preferredAudioDevice) {
                     Text("Automatic (Follow Mac)").tag("auto")
                     ForEach(audioDevices) { dev in
-                        Text("\(dev.name) (\(dev.transport))").tag(dev.name)
+                        Text("\(dev.name) (\(dev.transport))")
+                            .tag(preferredAudioDevice == dev.name ? dev.name : dev.uid)
+                    }
+                    if preferredAudioDevice != "auto",
+                       !audioDevices.contains(where: { $0.uid == preferredAudioDevice || $0.name == preferredAudioDevice }) {
+                        Text("Previously Selected (Unavailable)").tag(preferredAudioDevice)
                     }
                 }
                 if let dev = activeRoute.device {

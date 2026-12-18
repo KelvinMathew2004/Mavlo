@@ -79,6 +79,10 @@ To confirm your soundbar is receiving real non-mixable Atmos bitstream (or AirPo
 
 Automatic HDR-to-SDR tone mapping uses the connected display and its HDR headroom. Choose **Dark Room** or **Bright Room** to match your room. For color-critical viewing, adjust Night Shift in macOS Displays settings.
 
+## Home Theater Setup
+
+In **Settings → Picture → Set Up Home Theater**, inspect the connected display, refresh rate, HDR headroom, and CoreAudio formats. The assistant recommends a picture mode and can apply matching frame-rate and motion settings. Open the calibration pattern on the display you are adjusting. Select an HDMI receiver to enable capability-based automatic audio routing. Check Playback Info and the receiver’s own Atmos indication using a known Atmos soundtrack.
+
 ## Playback Controls
 
 These are the defaults. Change or clear playback shortcuts in **Settings → Controls**. Escape and disc navigation stay available, and holding the assigned Play or Pause key still plays at 2×.
