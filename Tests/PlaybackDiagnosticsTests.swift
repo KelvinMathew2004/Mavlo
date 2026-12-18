@@ -32,6 +32,8 @@ struct PlaybackDiagnosticsTests {
         precondition(spatial.report.contains("Spatial Audio · 7.1"))
         precondition(!spatial.report.contains("PCM"))
 
+        let remote = PlaybackDiagnostics(display: [:], video: [:], audio: [:], serverDelivery: "Direct Stream")
+        precondition(remote.report.contains("Server stream — Direct Stream"))
         let silent = PlaybackDiagnostics(display: [:], video: [:], audio: [:])
         precondition(silent.report.contains("No active audio"))
         let cast = PlaybackDiagnostics(castRoute: "Chromecast · Theater")

@@ -37,8 +37,15 @@ let extensions = Set("mkv mp4 m4v mov avi ts mts m2ts webm mpg mpeg mpe m2v mp2 
 
 struct Film: Identifiable, Hashable, Sendable {
     let url: URL
-    var id: String { bdmvRoot?.path ?? dvdRoot?.path ?? (url.isFileURL ? url.path : url.absoluteString) }
+    private var legacyIdentity: String { bdmvRoot?.path ?? dvdRoot?.path ?? (url.isFileURL ? url.path : url.absoluteString) }
+    var id: String {
+        if let server = remoteServerID, let item = remoteItemID {
+            return ServerCatalogueTitle.identity(serverID: server, itemID: item)
+        }
+        return legacyIdentity
+    }
     var isRemote: Bool { !url.isFileURL }
+    var isCataloguePlaceholder: Bool { url.scheme == "mavlo-catalogue" }
     var isBluRayDisc: Bool { bdmvRoot != nil }
     var isDVDDisc: Bool { dvdRoot != nil }
     let title: String
@@ -63,7 +70,7 @@ struct Film: Identifiable, Hashable, Sendable {
         if let season, let episode { return "S\(season) E\(episode)" }
         return year
     }
-    var key: String { offlineKey ?? SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined() }
+    var key: String { offlineKey ?? ServerCatalogueTitle.hash(legacyIdentity) }
     var collectionKey: String {
         let identity: String
         if episode != nil {
@@ -202,6 +209,29 @@ struct Film: Identifiable, Hashable, Sendable {
         self.dvdRoot = nil
         self.bluRayTitles = []
         self.extras = []
+    }
+
+    init(catalogue: ServerCatalogueTitle, serverID: UUID) {
+        let placeholder = URL(string: "mavlo-catalogue://\(serverID.uuidString)/\(ServerCatalogueTitle.hash(catalogue.itemID))")!
+        self.init(remoteURL: placeholder, title: catalogue.title, year: catalogue.year,
+                  season: catalogue.season, episode: catalogue.episode, addedDate: catalogue.addedDate,
+                  tmdbID: catalogue.tmdbID, duration: catalogue.duration,
+                  serverID: serverID, itemID: catalogue.itemID, seriesID: catalogue.seriesID, sourceName: catalogue.sourceName)
+        offlineKey = catalogue.mediaKey
+    }
+
+    func preservingMediaKey(_ key: String) -> Film {
+        var film = self
+        film.offlineKey = key
+        return film
+    }
+
+    var catalogueTitle: ServerCatalogueTitle? {
+        guard let itemID = remoteItemID else { return nil }
+        return ServerCatalogueTitle(itemID: itemID, mediaKey: key, title: title, year: year,
+                                    season: season, episode: episode, tmdbID: remoteTMDBID,
+                                    duration: remoteDuration, seriesID: remoteSeriesID,
+                                    sourceName: sourceName ?? "Server", addedDate: addedDate)
     }
 
     static func videoTSDirectory(in root: URL) -> URL? {
@@ -392,10 +422,19 @@ enum RemoteStreamTranscoder {
     }
 
     static func streamURL(for film: Film, servers: [MediaServer], quality: RemoteStreamQuality) -> URL {
-        guard quality != .original,
-              let sid = film.remoteServerID,
+        guard let sid = film.remoteServerID,
               let itemID = film.remoteItemID, !itemID.isEmpty,
               let server = servers.first(where: { $0.id == sid }) else { return film.url }
+
+        if quality == .original {
+            guard var components = URLComponents(url: film.url, resolvingAgainstBaseURL: false) else { return film.url }
+            var query = components.queryItems ?? []
+            let name = server.kind == .plex ? "X-Plex-Client-Identifier" : "DeviceId"
+            query.removeAll { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+            query.append(URLQueryItem(name: name, value: ServerPlaybackIdentity.clientID))
+            components.queryItems = query
+            return components.url ?? film.url
+        }
 
         var base = server.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !base.contains("://") { base = "http://" + base }
@@ -416,6 +455,7 @@ enum RemoteStreamTranscoder {
                 URLQueryItem(name: "maxHeight", value: String(dims.h)),
                 URLQueryItem(name: "audioBitRate", value: "192000"),
                 URLQueryItem(name: "maxAudioChannels", value: "2"),
+                URLQueryItem(name: "DeviceId", value: ServerPlaybackIdentity.clientID),
                 URLQueryItem(name: "api_key", value: key)
             ]
             return comps.url ?? film.url
@@ -432,7 +472,7 @@ enum RemoteStreamTranscoder {
                 URLQueryItem(name: "videoQuality", value: "75"),
                 URLQueryItem(name: "maxVideoBitrate", value: String(quality.maxBitrateBps / 1000)),
                 URLQueryItem(name: "videoResolution", value: "\(dims.w)x\(dims.h)"),
-                URLQueryItem(name: "X-Plex-Client-Identifier", value: "mavlo-macos"),
+                URLQueryItem(name: "X-Plex-Client-Identifier", value: ServerPlaybackIdentity.clientID),
                 URLQueryItem(name: "X-Plex-Product", value: "Mavlo"),
                 URLQueryItem(name: "X-Plex-Platform", value: "macOS"),
                 URLQueryItem(name: "X-Plex-Token", value: key)
@@ -459,6 +499,9 @@ struct MediaServer: Identifiable, Codable, Hashable, Sendable {
     var name: String
     var baseURL: String
     var apiKey: String
+
+    var supportsOfflineCatalogue: Bool { [.plex, .jellyfin, .emby].contains(kind) }
+    var catalogueEndpointKey: String { ServerCatalogue.endpointKey(kind: kind.rawValue, address: baseURL) }
 }
 
 /// Imports movies and TV episodes from Jellyfin, Emby, Plex, SMB network shares, WebDAV, or M3U playlists
@@ -471,6 +514,58 @@ actor MediaServerClient {
         if !s.contains("://") { s = "http://" + s }
         while s.hasSuffix("/") { s.removeLast() }
         return s
+    }
+
+    func playbackDecision(for film: Film, servers: [MediaServer]) async -> ServerPlaybackDecision? {
+        guard let serverID = film.remoteServerID, let itemID = film.remoteItemID,
+              let server = servers.first(where: { $0.id == serverID }), server.supportsOfflineCatalogue,
+              !server.apiKey.isEmpty else { return nil }
+        let plex = server.kind == .plex
+        guard let url = URL(string: normalizedBase(server.baseURL) + (plex ? "/status/sessions" : "/Sessions")) else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(server.apiKey, forHTTPHeaderField: plex ? "X-Plex-Token" : "X-Emby-Token")
+        if plex { request.setValue(ServerPlaybackIdentity.clientID, forHTTPHeaderField: "X-Plex-Client-Identifier") }
+        else { request.setValue(ServerPlaybackIdentity.embyAuthorization, forHTTPHeaderField: "X-Emby-Authorization") }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return plex ? ServerPlaybackDecision.plex(data, deviceID: ServerPlaybackIdentity.clientID, itemID: itemID)
+            : ServerPlaybackDecision.jellyfin(data, deviceID: ServerPlaybackIdentity.clientID, itemID: itemID)
+    }
+
+    func originalDownloadRequest(itemID: String, server: MediaServer) async throws -> URLRequest {
+        guard server.supportsOfflineCatalogue, !server.apiKey.isEmpty,
+              itemID.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else { throw URLError(.userAuthenticationRequired) }
+        let base = normalizedBase(server.baseURL)
+        guard var endpoint = URLComponents(string: base + "/Videos/\(itemID)/stream") else { throw URLError(.badURL) }
+        if server.kind == .plex {
+            guard let url = URL(string: base + "/library/metadata/\(itemID)") else { throw URLError(.badURL) }
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.setValue(server.apiKey, forHTTPHeaderField: "X-Plex-Token")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let container = root["MediaContainer"] as? [String: Any],
+                  let metadata = (container["Metadata"] as? [[String: Any]])?.first,
+                  let media = (metadata["Media"] as? [[String: Any]])?.first,
+                  let part = (media["Part"] as? [[String: Any]])?.first,
+                  let path = part["key"] as? String, path.hasPrefix("/"), !path.hasPrefix("//"),
+                  let direct = URLComponents(string: base + path),
+                  direct.host == endpoint.host, direct.scheme == endpoint.scheme else { throw URLError(.cannotParseResponse) }
+            endpoint = direct
+            var query = endpoint.queryItems ?? []
+            query.removeAll { $0.name.lowercased() == "x-plex-token" }
+            query.append(URLQueryItem(name: "X-Plex-Token", value: server.apiKey))
+            endpoint.queryItems = query
+        } else {
+            endpoint.queryItems = [URLQueryItem(name: "static", value: "true"),
+                                   URLQueryItem(name: "api_key", value: server.apiKey)]
+        }
+        guard let url = endpoint.url else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        return request
     }
 
     func fetchFilms(from server: MediaServer) async throws -> [Film] {
@@ -1139,6 +1234,14 @@ actor Artwork {
         return hit
     }
 
+    static func cachedMatch(for film: Film) -> Match? {
+        let file = cache.appendingPathComponent(film.key + "-ratings.json")
+        guard let data = try? Data(contentsOf: file),
+              let hit = try? JSONDecoder().decode(Match.self, from: data),
+              manualMatchID(for: film).map({ $0 == hit.id }) ?? true else { return nil }
+        return hit
+    }
+
     static func manualMatchID(for film: Film) -> Int? {
         let id = defaults.integer(forKey: "tmdbMatch." + film.key)
         return id > 0 ? id : nil
@@ -1199,6 +1302,7 @@ actor Artwork {
     }
 
     func match(_ film: Film, token: String) async throws -> Match? {
+        if film.isCataloguePlaceholder { return Self.cachedMatch(for: film) }
         let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let movie = film.episode == nil
         let pinnedID = Self.manualMatchID(for: film)

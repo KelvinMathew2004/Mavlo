@@ -3659,6 +3659,10 @@ final class Playback: ObservableObject {
     @Published var inDLNA = false
     @Published var dlnaDeviceName = ""
     @Published var streamQuality: RemoteStreamQuality = RemoteStreamQuality(rawValue: defaults.string(forKey: "remoteStreamQuality") ?? "original") ?? .original
+    @Published private(set) var serverPlaybackDecision: ServerPlaybackDecision?
+    private var serverDecisionTask: Task<Void, Never>?
+    private var nextServerDecisionCheck = Date.distantFuture
+    private var serverDecisionGeneration = 0
     @Published var shazamBusy = false
     @Published var identifiedSong: IdentifiedSong?
     @Published var tracks: [Track] = []
@@ -3738,7 +3742,7 @@ final class Playback: ObservableObject {
         if let firstStream = activeBluRayTitle?.streamPaths.first {
             return firstStream
         }
-        return film.url.isFileURL ? film.url.path : film.id
+        return film.url.isFileURL ? film.url.path : film.url.absoluteString
     }
 
     var liveTextMediaPath: String { primaryMediaPath }
@@ -3779,11 +3783,44 @@ final class Playback: ObservableObject {
         if supportsServerTranscode {
             return RemoteStreamTranscoder.streamURL(for: film, servers: servers, quality: streamQuality).absoluteString
         }
-        return film.id
+        return film.url.isFileURL ? film.url.path : film.url.absoluteString
+    }
+
+    var serverDeliveryLabel: String? {
+        if film.remoteServerID != nil, !film.isRemote { return "Downloaded copy" }
+        guard supportsServerTranscode else { return nil }
+        return serverPlaybackDecision?.rawValue
+            ?? (streamQuality == .original ? "Direct Play requested" : "Transcode requested")
+    }
+
+    private func resetServerDecision() {
+        serverDecisionGeneration += 1
+        serverDecisionTask?.cancel()
+        serverDecisionTask = nil
+        serverPlaybackDecision = nil
+        nextServerDecisionCheck = .distantFuture
+    }
+
+    private func refreshServerDecisionIfNeeded() {
+        guard supportsServerTranscode, serverDecisionTask == nil, Date() >= nextServerDecisionCheck,
+              !finished, !reconnectingStream, castDiagnosticsRoute == nil else { return }
+        nextServerDecisionCheck = Date().addingTimeInterval(10)
+        let generation = serverDecisionGeneration
+        serverDecisionTask = Task { [weak self] in
+            guard let self else { return }
+            let decision = await MediaServerClient.shared.playbackDecision(for: film, servers: servers)
+            guard !Task.isCancelled, !finished, generation == serverDecisionGeneration else { return }
+            serverDecisionTask = nil
+            if serverPlaybackDecision != decision {
+                serverPlaybackDecision = decision
+                if showSpecs { refreshSpecs() }
+            }
+        }
     }
 
     func setStreamQuality(_ quality: RemoteStreamQuality) {
         guard supportsServerTranscode, !reconnectingStream, quality != streamQuality else { return }
+        resetServerDecision()
         streamQuality = quality
         defaults.set(quality.rawValue, forKey: "remoteStreamQuality")
         let newURL = RemoteStreamTranscoder.streamURL(for: film, servers: servers, quality: quality)
@@ -6436,7 +6473,8 @@ final class Playback: ObservableObject {
         let payload: [String: Any] = [
             "updatedAt": Date().timeIntervalSince1970,
             "title": match?.title ?? match?.name ?? film.title,
-            "mediaPath": primaryMediaPath,
+            "mediaPath": film.isRemote ? "Remote media" : primaryMediaPath,
+            "serverDelivery": serverDeliveryLabel ?? "",
             "time": time,
             "duration": duration,
             "paused": paused,
@@ -6517,7 +6555,7 @@ final class Playback: ObservableObject {
             } else if let display = payload["display"] as? [String: Any],
                       let video = payload["video"] as? [String: Any],
                       let audio = payload["audio"] as? [String: Any] {
-                updated = PlaybackDiagnostics(display: display, video: video, audio: audio)
+                updated = PlaybackDiagnostics(display: display, video: video, audio: audio, serverDelivery: serverDeliveryLabel)
             } else {
                 updated = nil
             }
@@ -6962,6 +7000,7 @@ final class Playback: ObservableObject {
     }
 
     private func tick() {
+        refreshServerDecisionIfNeeded()
         while true {
             let event = surface.poll()
             if event.isEmpty { break }
@@ -6969,6 +7008,8 @@ final class Playback: ObservableObject {
             case "file-loaded":
                 inspectMpvTier3Capabilities()
                 loadedAt = Date()
+                resetServerDecision()
+                nextServerDecisionCheck = Date().addingTimeInterval(2)
                 chapters = (Int(surface.read("chapters")) ?? 0) > 0
                 refreshChapters()
                 refreshEditions()
@@ -8380,6 +8421,7 @@ final class Playback: ObservableObject {
     func close(completed: Bool = false, error: Bool = false) {
         guard !finished else { return }
         finished = true
+        resetServerDecision()
         reconnectTask?.cancel()
         reconnectTask = nil
         routeMonitor.stop()
@@ -11089,7 +11131,7 @@ struct Screening: View {
                                         player.setStreamQuality(q)
                                     }
                                 }
-                                items.append(.submenu("Stream Quality (\(player.streamQuality.shortLabel))", symbol: "sparkles.tv", entries: qEntries))
+                                items.append(.submenu("Stream Quality · \(player.serverDeliveryLabel ?? player.streamQuality.shortLabel)", symbol: "sparkles.tv", entries: qEntries))
                             }
                             var partyEntries = [NativeMenuEntry]()
                             if player.watchParty.isActive {

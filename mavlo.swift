@@ -1655,6 +1655,7 @@ private struct LibraryGroup: Identifiable {
     let active: Film
 
     var badgeText: String? {
+        if active.isCataloguePlaceholder { return "Offline" }
         if isShow {
             return episodes.count > 1 ? "\(episodes.count) eps" : active.label
         }
@@ -1668,6 +1669,7 @@ private struct OfflineLibrarySheet: View {
     @ObservedObject var downloads: OfflineDownloads
     @Environment(\.dismiss) private var dismiss
     @State private var errorMessage = ""
+    @State private var reauthorizing = Set<UUID>()
 
     var body: some View {
         let visible = downloads.entries.filter { library.canViewOfflineTitle($0.title) }
@@ -1709,7 +1711,10 @@ private struct OfflineLibrarySheet: View {
         case .downloading(let fraction):
             if let fraction { ProgressView(value: fraction) }
             else { ProgressView().controlSize(.small) }
-        case .paused: Text("Paused").font(.caption).foregroundStyle(.secondary)
+        case .paused:
+            let bytes = downloads.partialBytes(entry.id)
+            Text(bytes > 0 ? "Paused · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) saved" : "Paused")
+                .font(.caption).foregroundStyle(.secondary)
         case .failed(let message): Text(message).font(.caption).foregroundStyle(.secondary)
         case .ready:
             Text(ByteCountFormatter.string(fromByteCount: entry.title.bytes, countStyle: .file))
@@ -1723,9 +1728,9 @@ private struct OfflineLibrarySheet: View {
         case .downloading:
             Button("Pause") { downloads.pause(entry.id) }
         case .paused:
-            Button("Resume") { downloads.retry(entry.id) }
+            Button("Resume") { authorizeRetry(entry) }.disabled(reauthorizing.contains(entry.id))
         case .failed:
-            Button("Retry") { downloads.retry(entry.id) }
+            Button("Retry") { authorizeRetry(entry) }.disabled(reauthorizing.contains(entry.id))
         case .ready:
             if let film = library.offlineFilm(entry.title) {
                 Button("Play") {
@@ -1743,6 +1748,31 @@ private struct OfflineLibrarySheet: View {
         .help("Remove download")
         .accessibilityLabel("Remove download")
         .disabled(library.playing)
+    }
+
+    private func authorizeRetry(_ entry: OfflineDownloads.Entry) {
+        guard reauthorizing.insert(entry.id).inserted else { return }
+        Task {
+            await library.retryOfflineDownload(entry.title)
+            reauthorizing.remove(entry.id)
+        }
+    }
+}
+
+private struct ServerAvailabilityLabel: View {
+    @ObservedObject var library: Library
+    @ObservedObject private var downloads = OfflineDownloads.shared
+    let film: Film
+
+    var body: some View {
+        if let entry = downloads.entry(serverID: film.remoteServerID, itemID: film.remoteItemID),
+           entry.phase == .ready, library.canViewOfflineTitle(entry.title) {
+            Label("Downloaded", systemImage: "arrow.down.circle.fill")
+                .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+        } else if library.isServerOffline(film) {
+            Label("Server offline", systemImage: "wifi.slash")
+                .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -2807,6 +2837,8 @@ private struct MediaDetailPage: View {
                                         .font(.subheadline)
                                         .foregroundStyle(.white.opacity(0.70))
                                 }
+
+                                ServerAvailabilityLabel(library: library, film: target)
 
                                 HStack(spacing: 12) {
                                     ResumeProgressButton(title: primaryLabel, mode: buttonMode) {
@@ -5153,6 +5185,15 @@ struct Home: View {
         }
         .sheet(isPresented: $statsOpen) {
             WatchStatsSheet(library: library)
+        }
+        .alert("Server Offline", isPresented: Binding(
+            get: { library.offlinePlaybackNotice != nil },
+            set: { if !$0 { library.offlinePlaybackNotice = nil } }
+        )) {
+            Button("Retry Sources") { library.scan() }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(library.offlinePlaybackNotice ?? "")
         }
         .alert("New Viewer Profile", isPresented: $addProfileOpen) {
             TextField("Name", text: $newProfileName)

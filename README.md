@@ -145,9 +145,11 @@ In **Settings → Library**, export a backup or merge an existing backup into th
 
 ## Offline Downloads
 
-Choose **Download for Offline** in a Plex, Jellyfin, or Emby title’s menu. Open **Library → Downloads** to pause, retry, remove, or play a completed copy. Downloads use the original direct-play file and include its embedded tracks. Completed copies survive a relaunch. In-progress transfers can resume within the current session when the server supports it.
+Choose **Download for Offline** in a Plex, Jellyfin, or Emby title’s menu. Open **Library → Downloads** to pause, retry, remove, or play a completed copy. Downloads use the original direct-play file and include its embedded tracks. Completed copies and partial transfers survive a relaunch. Resume reauthorizes against the configured server and continues the saved byte range when the server supplies a valid media validator. If the server cannot safely resume the range, the download restarts. Request URLs, tokens, and headers are kept out of the download index and transfer checkpoints.
 
-When a supported stream is interrupted, Mavlo retries the connection and can reopen the stream near the last playback position. **Retry Sources** in Library refreshes unavailable servers. Mavlo keeps the last successful listing in memory while a server is unavailable.
+When a supported stream is interrupted, Mavlo retries the connection and can reopen the stream near the last playback position. **Retry Sources** in Library refreshes unavailable servers. Mavlo keeps the last successful Plex, Jellyfin, and Emby listings on disk without stream URLs or credentials, so remote titles and cached artwork remain browsable after relaunch. Offline titles are marked in the library, and downloaded copies remain playable. Reconnecting refreshes the catalogue while preserving title identity and progress.
+
+**Server stream:** Open Stream Info or the Stream Quality menu during playback. Mavlo displays Direct Play, Direct Stream, or Transcode when the server reports a decision for this device and item. Until it can confirm the decision, it shows which delivery mode was requested. Downloaded copies are identified separately.
 
 ## Accessibility
 
@@ -208,6 +210,10 @@ swiftc MovieEditions.swift LibraryBackup.swift Tests/LibraryBackupTests.swift -o
 swiftc MovieEditions.swift LibraryBackup.swift Tests/MovieEditionsTests.swift -o .build/MovieEditionsTests
 .build/MovieEditionsTests
 bash Tests/run-offline-checks.sh
+swiftc ServerCatalogue.swift Tests/ServerCatalogueTests.swift -o .build/ServerCatalogueTests
+.build/ServerCatalogueTests
+swiftc ServerPlaybackDecision.swift Tests/ServerPlaybackDecisionTests.swift -o .build/ServerPlaybackDecisionTests
+.build/ServerPlaybackDecisionTests
 swiftc PlaybackShortcuts.swift Tests/PlaybackShortcutsTests.swift -o .build/PlaybackShortcutsTests
 .build/PlaybackShortcutsTests
 swiftc PlaybackGestures.swift Tests/PlaybackGesturesTests.swift -o .build/PlaybackGesturesTests

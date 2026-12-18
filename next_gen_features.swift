@@ -2866,6 +2866,7 @@ actor MediaServerScrobbler {
             var req = URLRequest(url: url, timeoutInterval: 6)
             req.httpMethod = "POST"
             req.setValue(key, forHTTPHeaderField: "X-Emby-Token")
+            req.setValue(ServerPlaybackIdentity.embyAuthorization, forHTTPHeaderField: "X-Emby-Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let body: [String: Any] = [
                 "ItemId": itemID,
@@ -2884,7 +2885,9 @@ actor MediaServerScrobbler {
                     _ = try? await URLSession.shared.data(from: url)
                 }
             } else if let url = URL(string: "\(base)/:/timeline?ratingKey=\(itemID)&key=/library/metadata/\(itemID)&state=\(state)&time=\(ms)&duration=\(durMs)&X-Plex-Token=\(key)") {
-                _ = try? await URLSession.shared.data(from: url)
+                var request = URLRequest(url: url)
+                request.setValue(ServerPlaybackIdentity.clientID, forHTTPHeaderField: "X-Plex-Client-Identifier")
+                _ = try? await URLSession.shared.data(for: request)
             }
 
         default:

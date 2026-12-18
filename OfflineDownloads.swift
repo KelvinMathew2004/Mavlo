@@ -45,12 +45,11 @@ final class OfflineDownloads: ObservableObject {
 
     @Published private(set) var entries: [Entry] = []
     private let directory: URL
-    private let session: URLSession
-    private var tasks: [UUID: URLSessionDownloadTask] = [:]
+    private let configuration: URLSessionConfiguration
+    private var transfers: [UUID: OfflineTransfer] = [:]
     private var attempts: [UUID: UUID] = [:]
-    private var resumeData: [UUID: Data] = [:]
     private var requests: [UUID: URLRequest] = [:]
-    private var refreshProgress: Task<Void, Never>?
+    private var restartAfterPause = Set<UUID>()
 
     init(directory: URL? = nil, configuration: URLSessionConfiguration = .ephemeral) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -58,15 +57,30 @@ final class OfflineDownloads: ObservableObject {
         configuration.timeoutIntervalForRequest = 35
         configuration.timeoutIntervalForResource = 24 * 3600
         configuration.urlCache = nil
-        self.session = URLSession(configuration: configuration)
+        self.configuration = configuration
         if let data = try? Data(contentsOf: self.directory.appendingPathComponent("index.json")),
            let saved = try? JSONDecoder().decode([OfflineTitle].self, from: data) {
-            entries = saved.filter { title in
-                let file = self.directory.appendingPathComponent(title.id.uuidString + ".media")
-                let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                return title.hasValidMediaKey && title.bytes > 0 && Int64(size) == title.bytes
-            }.map { Entry(title: $0, phase: .ready) }
+            var seen = Set<UUID>()
+            entries = saved.compactMap { title in
+                guard title.hasValidMediaKey, seen.insert(title.id).inserted else { return nil }
+                let size = (try? self.mediaURL(title.id).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if size > 0, title.bytes == 0 || title.bytes == Int64(size) {
+                    var recovered = title
+                    recovered.bytes = Int64(size)
+                    return Entry(title: recovered, phase: .ready)
+                }
+                guard title.bytes == 0 else { return nil }
+                return Entry(title: title, phase: .paused)
+            }
         }
+    }
+
+    private func mediaURL(_ id: UUID) -> URL { directory.appendingPathComponent(id.uuidString + ".media") }
+    private func partialURL(_ id: UUID) -> URL { directory.appendingPathComponent(id.uuidString + ".partial") }
+    private func checkpointURL(_ id: UUID) -> URL { directory.appendingPathComponent(id.uuidString + ".transfer.json") }
+
+    func partialBytes(_ id: UUID) -> Int64 {
+        Int64((try? partialURL(id).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
     }
 
     func entry(serverID: UUID?, itemID: String?) -> Entry? {
@@ -76,56 +90,78 @@ final class OfflineDownloads: ObservableObject {
 
     func file(for title: OfflineTitle) -> URL? {
         guard entries.contains(where: { $0.id == title.id && $0.phase == .ready }) else { return nil }
-        let file = directory.appendingPathComponent(title.id.uuidString + ".media")
+        let file = mediaURL(title.id)
         return FileManager.default.isReadableFile(atPath: file.path) ? file : nil
     }
 
+    private func valid(_ request: URLRequest) -> Bool {
+        request.url?.host != nil && ["http", "https"].contains(request.url?.scheme?.lowercased() ?? "")
+    }
+
     func enqueue(_ title: OfflineTitle, request: URLRequest) {
-        guard title.hasValidMediaKey, let scheme = request.url?.scheme?.lowercased(), ["http", "https"].contains(scheme),
-              entry(serverID: title.serverID, itemID: title.itemID) == nil else { return }
+        guard title.hasValidMediaKey, valid(request), entry(serverID: title.serverID, itemID: title.itemID) == nil else { return }
+        var title = title
+        title.bytes = 0
         requests[title.id] = request
-        entries.insert(Entry(title: title, phase: .downloading(nil)), at: 0)
-        begin(title.id)
+        entries.insert(Entry(title: title, phase: .paused), at: 0)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try save()
+            begin(title.id)
+        } catch {
+            update(title.id, .failed("Couldn’t create the downloads folder."))
+        }
     }
 
     func pause(_ id: UUID) {
-        guard let task = tasks.removeValue(forKey: id) else { return }
-        let pausedAttempt = UUID()
-        attempts[id] = pausedAttempt
+        guard let transfer = transfers[id] else { return }
+        restartAfterPause.remove(id)
         update(id, .paused)
-        task.cancel(byProducingResumeData: { [weak self] data in
-            Task { @MainActor in
-                guard let self, self.attempts[id] == pausedAttempt, let data else { return }
-                self.resumeData[id] = data
-            }
-        })
+        transfer.cancel()
     }
 
-    func retry(_ id: UUID) {
-        guard requests[id] != nil, tasks[id] == nil,
-              entries.contains(where: { $0.id == id && $0.phase != .ready }) else { return }
+    func retry(_ id: UUID, request: URLRequest? = nil) {
+        guard let entry = entries.first(where: { $0.id == id }), entry.phase != .ready else { return }
+        if let request, valid(request) { requests[id] = request }
+        guard requests[id] != nil else {
+            update(id, .failed("Reconnect to the server to resume this download."))
+            return
+        }
+        if transfers[id] != nil {
+            if entry.phase == .paused { restartAfterPause.insert(id) }
+            return
+        }
         begin(id)
+    }
+
+    func requestFailed(_ id: UUID, message: String) {
+        guard transfers[id] == nil else { return }
+        update(id, .failed(message))
     }
 
     func remove(_ id: UUID) throws {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
-        let entry = entries[index]
-        let file = directory.appendingPathComponent(id.uuidString + ".media")
-        if entry.phase == .ready, FileManager.default.fileExists(atPath: file.path) {
-            try FileManager.default.removeItem(at: file)
+        if FileManager.default.fileExists(atPath: mediaURL(id).path) {
+            try FileManager.default.removeItem(at: mediaURL(id))
         }
-        attempts.removeValue(forKey: id)
-        tasks.removeValue(forKey: id)?.cancel()
-        resumeData.removeValue(forKey: id)
+        restartAfterPause.remove(id)
         requests.removeValue(forKey: id)
         entries.remove(at: index)
-        if entry.phase == .ready { try save() }
+        if let transfer = transfers[id] { transfer.cancel() }
+        else { discardPartial(id) }
+        try save()
+    }
+
+    private func discardPartial(_ id: UUID) {
+        try? FileManager.default.removeItem(at: partialURL(id))
+        try? FileManager.default.removeItem(at: checkpointURL(id))
     }
 
     private func begin(_ id: UUID) {
-        guard let request = requests[id] else { return }
+        guard transfers[id] == nil, let request = requests[id] else { return }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try save()
         } catch {
             update(id, .failed("Couldn’t create the downloads folder."))
             return
@@ -133,67 +169,60 @@ final class OfflineDownloads: ObservableObject {
         update(id, .downloading(nil))
         let attempt = UUID()
         attempts[id] = attempt
-        let staging = directory.appendingPathComponent(attempt.uuidString + ".partial")
-
-        let completion: @Sendable (URL?, URLResponse?, (any Error)?) -> Void = { [weak self] url, response, error in
-            // URLSession removes its temporary file when this callback returns.
-            var failure: String?
-            var bytes: Int64 = 0
-            var resumable: Data?
-            if let error {
-                let nsError = error as NSError
-                resumable = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-                failure = "Download interrupted. Retry when the server is reachable."
-            } else if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                failure = "Server returned HTTP \(http.statusCode)."
-            } else if let mime = response?.mimeType?.lowercased(),
-                      mime.hasPrefix("text/") || mime.contains("json") || mime.contains("xml") || mime.contains("mpegurl") {
-                failure = "The server returned a page or playlist instead of a media file."
-            } else if let url {
-                do {
-                    bytes = Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
-                    guard bytes > 0 else { throw CocoaError(.fileReadCorruptFile) }
-                    try FileManager.default.moveItem(at: url, to: staging)
-                } catch {
-                    failure = "Couldn’t save the download. Check available disk space."
-                }
-            } else {
-                failure = "No media file was received."
-            }
+        let transfer = OfflineTransfer(request: request, configuration: configuration, partial: partialURL(id),
+                                       checkpoint: checkpointURL(id), progress: { [weak self] fraction in
             Task { @MainActor in
-                guard let self else { try? FileManager.default.removeItem(at: staging); return }
-                self.complete(id, attempt: attempt, staging: staging, bytes: bytes, failure: failure, resume: resumable)
+                guard let self, self.attempts[id] == attempt,
+                      case .downloading = self.entries.first(where: { $0.id == id })?.phase else { return }
+                self.update(id, .downloading(fraction))
             }
-        }
-        if let data = resumeData.removeValue(forKey: id) {
-            tasks[id] = session.downloadTask(withResumeData: data, completionHandler: completion)
-        } else {
-            tasks[id] = session.downloadTask(with: request, completionHandler: completion)
-        }
-        tasks[id]?.resume()
-        monitorProgress()
+        }, completion: { [weak self] result in
+            Task { @MainActor in self?.complete(id, attempt: attempt, result: result) }
+        })
+        transfers[id] = transfer
+        transfer.start()
     }
 
-    private func complete(_ id: UUID, attempt: UUID, staging: URL, bytes: Int64, failure: String?, resume: Data?) {
-        defer { try? FileManager.default.removeItem(at: staging) }
-        guard attempts[id] == attempt, let index = entries.firstIndex(where: { $0.id == id }) else { return }
-        tasks.removeValue(forKey: id)
+    private func complete(_ id: UUID, attempt: UUID, result: OfflineTransfer.Result) {
+        guard attempts[id] == attempt else { return }
         attempts.removeValue(forKey: id)
-        if let failure {
-            if let resume { resumeData[id] = resume }
-            update(id, .failed(failure))
+        transfers.removeValue(forKey: id)
+        guard let index = entries.firstIndex(where: { $0.id == id }) else {
+            discardPartial(id)
             return
         }
-        let file = directory.appendingPathComponent(id.uuidString + ".media")
-        do {
-            try FileManager.default.moveItem(at: staging, to: file)
-            entries[index].title.bytes = bytes
-            entries[index].phase = .ready
-            try save()
-            requests.removeValue(forKey: id)
-        } catch {
-            try? FileManager.default.removeItem(at: file)
-            update(id, .failed("Couldn’t save the download. Check available disk space."))
+        let wasPaused = entries[index].phase == .paused
+        let shouldRestart = restartAfterPause.remove(id) != nil
+        switch result {
+        case .complete(let bytes):
+            do {
+                try FileManager.default.moveItem(at: partialURL(id), to: mediaURL(id))
+                entries[index].title.bytes = bytes
+                entries[index].phase = .ready
+                try save()
+                discardPartial(id)
+                requests.removeValue(forKey: id)
+            } catch {
+                // A completed file can be recovered on launch if the index write failed.
+                if FileManager.default.fileExists(atPath: mediaURL(id).path) {
+                    entries[index].title.bytes = bytes
+                    entries[index].phase = .ready
+                    requests.removeValue(forKey: id)
+                } else {
+                    update(id, .failed("Couldn’t save the download. Check available disk space."))
+                }
+            }
+        case .restart:
+            discardPartial(id)
+            if !wasPaused || shouldRestart { begin(id) }
+        case .cancelled, .failed:
+            if wasPaused {
+                if shouldRestart { begin(id) }
+            } else if case .failed(let message) = result {
+                update(id, .failed(message))
+            } else {
+                update(id, .paused)
+            }
         }
     }
 
@@ -204,23 +233,11 @@ final class OfflineDownloads: ObservableObject {
     }
 
     private func save() throws {
-        let titles = entries.filter { $0.phase == .ready }.map(\.title)
-        try JSONEncoder().encode(titles).write(to: directory.appendingPathComponent("index.json"), options: .atomic)
-    }
-
-    private func monitorProgress() {
-        guard refreshProgress == nil else { return }
-        refreshProgress = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(350))
-                guard let self else { return }
-                if tasks.isEmpty { refreshProgress = nil; return }
-                for (id, task) in tasks {
-                    let total = task.countOfBytesExpectedToReceive
-                    let fraction = total > 0 ? min(1, Double(task.countOfBytesReceived) / Double(total)) : nil
-                    update(id, .downloading(fraction))
-                }
-            }
+        let titles = entries.map { entry -> OfflineTitle in
+            var title = entry.title
+            if entry.phase != .ready { title.bytes = 0 }
+            return title
         }
+        try JSONEncoder().encode(titles).write(to: directory.appendingPathComponent("index.json"), options: .atomic)
     }
 }

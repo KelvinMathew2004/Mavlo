@@ -11,7 +11,7 @@ cleanup() {
     rm -rf "$tmp"
 }
 trap cleanup EXIT
-swiftc OfflineDownloads.swift ServerReconnect.swift Tests/OfflineDownloadsTests.swift -o "$tmp/checks"
+swiftc -enable-bare-slash-regex OfflineTransfer.swift OfflineDownloads.swift ServerReconnect.swift Tests/OfflineDownloadsTests.swift -o "$tmp/checks"
 python3 Tests/OfflineFixture.py "$tmp/endpoint" &
 fixture_pid=$!
 for attempt in {1..100}; do

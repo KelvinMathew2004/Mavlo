@@ -586,14 +586,29 @@ final class Library: ObservableObject {
         return list
     }()
     @Published private(set) var unreachableServerIDs = Set<UUID>()
+    @Published var offlinePlaybackNotice: String?
     private var retainedServerCatalog = [UUID: [Film]]()
+    private let serverCatalogue = ServerCatalogue()
 
-    func canDownload(_ film: Film) -> Bool {
-        RemoteStreamTranscoder.supportsTranscoding(film, servers: servers)
-            && isAllowedForActiveProfile(film)
+    func currentServerFilm(_ film: Film) -> Film {
+        guard film.remoteServerID != nil else { return film }
+        return films.first(where: { $0.id == film.id }) ?? film
     }
 
-    func downloadForOffline(_ film: Film) {
+    func isServerOffline(_ film: Film) -> Bool {
+        let current = currentServerFilm(film)
+        return current.isRemote && (current.isCataloguePlaceholder ||
+            current.remoteServerID.map(unreachableServerIDs.contains) == true)
+    }
+
+    func canDownload(_ film: Film) -> Bool {
+        let current = currentServerFilm(film)
+        return !isServerOffline(current) && RemoteStreamTranscoder.supportsTranscoding(current, servers: servers)
+            && isAllowedForActiveProfile(current)
+    }
+
+    func downloadForOffline(_ requested: Film) {
+        let film = currentServerFilm(requested)
         guard canDownload(film), let serverID = film.remoteServerID, let itemID = film.remoteItemID else { return }
         let entry = OfflineTitle(id: UUID(), serverID: serverID, itemID: itemID,
                                  mediaKey: film.key, title: film.title, year: film.year, season: film.season,
@@ -603,6 +618,22 @@ final class Library: ObservableObject {
         var request = URLRequest(url: film.url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         OfflineDownloads.shared.enqueue(entry, request: request)
+    }
+
+    func retryOfflineDownload(_ title: OfflineTitle) async {
+        guard canViewOfflineTitle(title), let server = servers.first(where: { $0.id == title.serverID }) else {
+            OfflineDownloads.shared.requestFailed(title.id, message: "Reconnect the original server to resume this download.")
+            return
+        }
+        let profile = activeProfileID
+        do {
+            let request = try await MediaServerClient.shared.originalDownloadRequest(itemID: title.itemID, server: server)
+            guard profile == activeProfileID, canViewOfflineTitle(title),
+                  servers.contains(server), !Task.isCancelled else { return }
+            OfflineDownloads.shared.retry(title.id, request: request)
+        } catch {
+            OfflineDownloads.shared.requestFailed(title.id, message: "Couldn’t reconnect to the server. Check the source and try again.")
+        }
     }
 
     func canViewOfflineTitle(_ title: OfflineTitle) -> Bool {
@@ -697,7 +728,10 @@ final class Library: ObservableObject {
 
     func updateServer(_ server: MediaServer) {
         guard let index = servers.firstIndex(where: { $0.id == server.id }) else { return }
-        retainedServerCatalog.removeValue(forKey: server.id)
+        if servers[index].catalogueEndpointKey != server.catalogueEndpointKey {
+            retainedServerCatalog.removeValue(forKey: server.id)
+            serverCatalogue.remove(serverID: server.id)
+        }
         servers[index] = server
         saveServers()
         scan()
@@ -712,6 +746,7 @@ final class Library: ObservableObject {
     func removeServer(_ id: UUID) {
         servers.removeAll { $0.id == id }
         retainedServerCatalog.removeValue(forKey: id)
+        serverCatalogue.remove(serverID: id)
         unreachableServerIDs.remove(id)
         saveServers()
         scan()
@@ -995,6 +1030,31 @@ final class Library: ObservableObject {
         }
     }
 
+    private func revealScannedLibrary(_ scanned: [Film]) {
+        let hidden = Set(defaults.stringArray(forKey: "hiddenServerTitles") ?? [])
+        let legacyHiddenURLs = hidden.filter { $0.contains("://") }
+        let legacyHiddenKeys = Set(legacyHiddenURLs.map(ServerCatalogueTitle.hash))
+        let legacyHiddenResources = Set(legacyHiddenURLs.map { ServerCatalogue.endpointKey(kind: "stream", address: $0) })
+        var seen = Set<String>()
+        let library = scanned.filter { film in
+            (!film.isRemote || (!hidden.contains(film.id) && !legacyHiddenKeys.contains(film.key)
+                && !legacyHiddenResources.contains(ServerCatalogue.endpointKey(kind: "stream", address: film.url.absoluteString))))
+                && seen.insert(film.id).inserted
+        }
+        let previousID = selected?.id
+        let previousOfflineIDs = Set(films.filter(\.isCataloguePlaceholder).map(\.id))
+        films = library
+        if previousOfflineIDs != Set(library.filter(\.isCataloguePlaceholder).map(\.id)) { generation += 1 }
+        markIndependentMovieVersions()
+        progress = Dictionary(uniqueKeysWithValues: library.map { ($0.id, defaults.double(forKey: pKey("resume.", $0.key))) })
+        let last = defaults.string(forKey: "last")
+        let legacyLastKey = last.map(ServerCatalogueTitle.hash)
+        select(library.first(where: { $0.id == previousID })
+            ?? library.first(where: { $0.id == last || legacyLastKey == $0.key })
+            ?? library.first)
+        initialScanDone = true
+    }
+
     func scan() {
         lastScan = Date()
         refreshHardwareSummary()
@@ -1038,42 +1098,70 @@ final class Library: ObservableObject {
         let configuredServers = servers
         scanner = Task {
             let local = await Task.detached { Film.scan(activePaths, excluding: protectedRoots) }.value
+            guard !Task.isCancelled else { return }
             var remote = [Film]()
             var unreachable = Set<UUID>()
+            let tracked = defaults.dictionary(forKey: "trackedFilmKeys") as? [String: String] ?? [:]
+            let legacyKeys = Dictionary(tracked.compactMap { key, address -> (String, String)? in
+                guard address.hasPrefix("http://") || address.hasPrefix("https://") else { return nil }
+                return (ServerCatalogue.endpointKey(kind: "stream", address: address), key)
+            }, uniquingKeysWith: { first, _ in first })
+            let cached = Dictionary(uniqueKeysWithValues: configuredServers.filter(\.supportsOfflineCatalogue).map { server in
+                (server.id, serverCatalogue.load(serverID: server.id, endpointKey: server.catalogueEndpointKey))
+            })
+
+            // Reveal local media and persisted remote titles before waiting on server timeouts.
+            if !initialScanDone {
+                let placeholders = cached.flatMap { serverID, titles in
+                    titles.map { Film(catalogue: $0, serverID: serverID) }
+                }
+                let matches = await Task.detached(priority: .utility) {
+                    placeholders.compactMap { film in Artwork.cachedMatch(for: film).map { (film.id, $0) } }
+                }.value
+                guard !Task.isCancelled else { return }
+                info.merge(Dictionary(matches, uniquingKeysWith: { first, _ in first })) { current, _ in current }
+                unreachableServerIDs = Set(cached.filter { !$0.value.isEmpty }.keys)
+                revealScannedLibrary(local + placeholders)
+            }
+
             for server in configuredServers {
                 let fetched = try? await MediaServerClient.shared.fetchFilms(from: server)
                 guard !Task.isCancelled else { return }
                 if let fetched {
-                    retainedServerCatalog[server.id] = fetched
-                    remote.append(contentsOf: fetched)
+                    let priorKeys = Dictionary(uniqueKeysWithValues: (cached[server.id] ?? []).map { ($0.itemID, $0.mediaKey) })
+                    let stable = fetched.map { film in
+                        guard let item = film.remoteItemID,
+                              let key = priorKeys[item] ?? OfflineDownloads.shared.entry(serverID: server.id, itemID: item)?.title.mediaKey
+                                  ?? legacyKeys[ServerCatalogue.endpointKey(kind: "stream", address: film.url.absoluteString)]
+                        else { return film }
+                        return film.preservingMediaKey(key)
+                    }
+                    retainedServerCatalog[server.id] = stable
+                    if server.supportsOfflineCatalogue {
+                        try? serverCatalogue.save(stable.compactMap(\.catalogueTitle), serverID: server.id,
+                                                  endpointKey: server.catalogueEndpointKey)
+                    }
+                    remote.append(contentsOf: stable)
                 } else {
                     unreachable.insert(server.id)
-                    remote.append(contentsOf: retainedServerCatalog[server.id] ?? [])
+                    if server.supportsOfflineCatalogue {
+                        let titles = retainedServerCatalog[server.id]?.compactMap(\.catalogueTitle) ?? cached[server.id] ?? []
+                        remote.append(contentsOf: titles.map { Film(catalogue: $0, serverID: server.id) })
+                    } else {
+                        remote.append(contentsOf: retainedServerCatalog[server.id] ?? [])
+                    }
                 }
             }
-            unreachableServerIDs = unreachable
-            let hidden = Set(defaults.stringArray(forKey: "hiddenServerTitles") ?? [])
-            remote.removeAll { hidden.contains($0.id) }
-            var seenIDs = Set<String>()
-            let library = (local + remote).filter { seenIDs.insert($0.id).inserted }
             guard !Task.isCancelled else { return }
-            let previous = selected
-            films = library
-            markIndependentMovieVersions()
-            progress = Dictionary(uniqueKeysWithValues: films.map { ($0.id, defaults.double(forKey: pKey("resume.", $0.key))) })
-            if let previous, library.contains(previous) {
-                select(previous)
-            } else {
-                select(films.first { $0.id == defaults.string(forKey: "last") } ?? films.first)
-            }
-            // Reveal the library immediately so network, iCloud, or Trakt calls can never stall the splash screen.
-            initialScanDone = true
+            unreachableServerIDs = unreachable
+            revealScannedLibrary(local + remote)
+            let library = films
             if let activeSelection = selected {
                 await metadata(activeSelection)
             }
             await syncFromCloud(library: library)
             await syncFromTrakt(library: library)
-            cleanupRemovedMedia(keeping: library, scannedPaths: paths)
+            cleanupRemovedMedia(keeping: local + remote, scannedPaths: paths)
             SpotlightIndexer.index(films: library.filter { !isPrivate($0) }, info: info)
             precomputeLetterbox()
         }
@@ -1129,7 +1217,7 @@ final class Library: ObservableObject {
     /// while safely sparing titles on temporarily disconnected external drives.
     private func cleanupRemovedMedia(keeping current: [Film], scannedPaths: [String]) {
         let fm = FileManager.default
-        let activeKeys = Set(current.map(\.key))
+        let activeKeys = Set(current.map(\.key)).union(OfflineDownloads.shared.entries.map { $0.title.mediaKey })
         var tracked = defaults.dictionary(forKey: "trackedFilmKeys") as? [String: String] ?? [:]
         var removedKeys = [String]()
         var removedIDs = [String]()
@@ -1137,6 +1225,8 @@ final class Library: ObservableObject {
         for (key, path) in tracked where !activeKeys.contains(key) {
             let isLocal = path.hasPrefix("/")
             if !isLocal {
+                // A missing remote item during an unsuccessful scan is not a deletion.
+                if !unreachableServerIDs.isEmpty { continue }
                 removedKeys.append(key)
                 removedIDs.append(path)
                 continue
@@ -1406,7 +1496,7 @@ final class Library: ObservableObject {
                     applyTraktSnapshot(snap, to: film)
                 }
                 if !isPrivate(film) { SpotlightIndexer.index(films: [film], info: info) }
-            } else {
+            } else if !film.isCataloguePlaceholder {
                 unmatchedIDs.insert(film.id)
             }
         } catch {
@@ -1450,10 +1540,17 @@ final class Library: ObservableObject {
             .first
     }
 
-    func play(_ film: Film, restart: Bool = false, subtitle: URL? = nil, bluRayTitle: BluRayTitle? = nil) {
+    func play(_ requested: Film, restart: Bool = false, subtitle: URL? = nil, bluRayTitle: BluRayTitle? = nil) {
         guard !playing else { return }
+        let film = currentServerFilm(requested)
         guard isAllowedForActiveProfile(film), privateFoldersUnlocked || !isPrivate(film) else {
             message = "This title is restricted for the current viewer."
+            return
+        }
+        let downloaded = OfflineDownloads.shared.entry(serverID: film.remoteServerID, itemID: film.remoteItemID)
+        let localCopy = film.isRemote ? downloaded.flatMap { offlineFilm($0.title) } : nil
+        if isServerOffline(film), localCopy == nil {
+            offlinePlaybackNotice = "Reconnect to the server or download this title before going offline."
             return
         }
         if film.episode == nil { markIndependentMovieVersions() }
@@ -1472,8 +1569,6 @@ final class Library: ObservableObject {
         let upNext = upNextQueue.first(where: { $0 != film }) ?? nextEpisode(after: film)
         let shouldAutoplayNext = defaults.object(forKey: "autoplayNextEpisode") as? Bool ?? true
         var creditsCompleted = false
-        let downloaded = OfflineDownloads.shared.entry(serverID: film.remoteServerID, itemID: film.remoteItemID)
-        let localCopy = film.isRemote ? downloaded.flatMap { offlineFilm($0.title) } : nil
         let viewerID = activeProfileID
         playback = Playback(
             film: localCopy ?? film,

@@ -14,7 +14,7 @@ struct PlaybackDiagnostics: Equatable {
         footnote = "Playback and output are managed by the receiving device."
     }
 
-    init(display: [String: Any], video: [String: Any], audio: [String: Any]) {
+    init(display: [String: Any], video: [String: Any], audio: [String: Any], serverDelivery: String? = nil) {
         func text(_ fields: [String: Any], _ key: String) -> String {
             (fields[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -85,6 +85,7 @@ struct PlaybackDiagnostics: Equatable {
         let refreshDetail = join(text(display, "name"), text(display, "class"), refresh)
         let frameDrops = "\(max(0, number(video, "droppedFrames")))"
         let candidates = [
+            Row(label: "Server stream", detail: serverDelivery ?? ""),
             Row(label: "Video source", detail: join(dimensions, codec, sourceRange, sourceFPS)),
             Row(label: "Rendering", detail: join(engine, decoderNote, conversion)),
             Row(label: "Display", detail: refreshDetail),
