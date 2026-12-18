@@ -121,7 +121,11 @@ The same tab lets you change two-finger scrolling, pinch, double-click, and swip
 
 Press **I** while watching to check the source video, decoder, display refresh rate, audio output, and dropped frames. For encoded passthrough, Mavlo shows the carrier it sends. The receiver reports the decoded format. **Copy Playback Info** copies the on-screen details without the media path.
 
-Use **Match Metadata** from a library item’s menu to search TMDB, choose the correct result, or return to automatic matching. Choices are saved per file, so artwork refreshes keep the selected TMDB ID.
+Use **Match Metadata** from a library item’s menu to search TMDB, choose the correct result, or return to automatic matching. Choices are saved per file, so artwork refreshes keep the selected TMDB ID. For a TV show with multiple episodes, selecting a result opens a preview of all eligible episodes. Apply the match to the current episode or confirm the complete list.
+
+## Movie Editions
+
+Open a movie with multiple copies and use **Versions** to choose its cut, inspect the available formats and progress, or name an edition. **Prefer This Version** selects a viewer-specific default for library browsing. Continue Watching uses the most recently played unfinished edition. Each edition keeps its own local progress and watched status, even when another copy is temporarily unavailable. Trakt still receives title-level scrobbles and ratings, since its movie history does not distinguish file editions.
 
 ## Custom Collections
 
@@ -137,7 +141,7 @@ The original featured title and continuous poster strip remain the default. Turn
 
 ## Library Backup
 
-In **Settings → Library**, export a backup or merge an existing backup into this library. It includes local folder paths, server addresses without credentials, viewer names and limits, playback settings, pinned TMDB matches, and local watch history. Restore imports newer history and keeps existing server sign-ins and pinned matches. Use **Edit** beside a restored server to sign in again, and reselect folders that require permission.
+In **Settings → Library**, export a backup or merge an existing backup into this library. It includes local folder paths, server addresses without credentials, viewer names and limits, playback settings, pinned TMDB matches, movie edition names and preferences, and local watch history. Restore imports newer history and keeps existing server sign-ins and pinned matches. Use **Edit** beside a restored server to sign in again, and reselect folders that require permission.
 
 ## Offline Downloads
 
@@ -199,18 +203,20 @@ swiftc Letterbox.swift Tests/LetterboxTests.swift -o .build/LetterboxTests
 .build/LetterboxTests
 swiftc PlaybackDiagnostics.swift Tests/PlaybackDiagnosticsTests.swift -o .build/PlaybackDiagnosticsTests
 .build/PlaybackDiagnosticsTests
-swiftc LibraryBackup.swift Tests/LibraryBackupTests.swift -o .build/LibraryBackupTests
+swiftc MovieEditions.swift LibraryBackup.swift Tests/LibraryBackupTests.swift -o .build/LibraryBackupTests
 .build/LibraryBackupTests
+swiftc MovieEditions.swift LibraryBackup.swift Tests/MovieEditionsTests.swift -o .build/MovieEditionsTests
+.build/MovieEditionsTests
 bash Tests/run-offline-checks.sh
 swiftc PlaybackShortcuts.swift Tests/PlaybackShortcutsTests.swift -o .build/PlaybackShortcutsTests
 .build/PlaybackShortcutsTests
 swiftc PlaybackGestures.swift Tests/PlaybackGesturesTests.swift -o .build/PlaybackGesturesTests
 .build/PlaybackGesturesTests
-swiftc LibraryCollections.swift LibraryBackup.swift Tests/LibraryCollectionsTests.swift -o .build/LibraryCollectionsTests
+swiftc MovieEditions.swift LibraryCollections.swift LibraryBackup.swift Tests/LibraryCollectionsTests.swift -o .build/LibraryCollectionsTests
 .build/LibraryCollectionsTests
-swiftc SmartLibraryFilters.swift LibraryCollections.swift LibraryBackup.swift Tests/SmartLibraryFiltersTests.swift -o .build/SmartLibraryFiltersTests
+swiftc MovieEditions.swift SmartLibraryFilters.swift LibraryCollections.swift LibraryBackup.swift Tests/SmartLibraryFiltersTests.swift -o .build/SmartLibraryFiltersTests
 .build/SmartLibraryFiltersTests
-swiftc HomeLayout.swift LibraryBackup.swift Tests/HomeLayoutTests.swift -o .build/HomeLayoutTests
+swiftc MovieEditions.swift HomeLayout.swift LibraryBackup.swift Tests/HomeLayoutTests.swift -o .build/HomeLayoutTests
 .build/HomeLayoutTests
 swiftc TheaterSetup.swift Tests/TheaterSetupTests.swift -o .build/TheaterSetupTests
 .build/TheaterSetupTests

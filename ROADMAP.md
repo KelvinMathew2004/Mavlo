@@ -28,8 +28,8 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Expand Stream Info into a panel with separate source, rendering, display, output, and dropped-frame details.
 - [x] Add a TMDB search and manual match picker with a way to restore automatic matching.
 - [x] Show resolution, HDR mode, audio format, and file size for inspected local files in the existing Versions picker.
-- [ ] Let users name distinct cuts, choose a preferred version, and keep progress separate for different edits of a movie.
-- [ ] Add preview and confirmation for applying a corrected TV match to an entire show.
+- [x] Let users name distinct cuts, choose a preferred version, and keep progress separate for different edits of a movie.
+- [x] Add preview and confirmation for applying a corrected TV match to an entire show.
 - [x] Add library backup and restore for source locations, playback settings, pinned matches, and local watch state. Keep credentials out of backups and let users reconnect restored sources.
 - [x] Add custom collections per viewer.
 - [x] Save and reapply live Library filters per viewer.

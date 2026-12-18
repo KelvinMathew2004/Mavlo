@@ -107,13 +107,21 @@ struct LibraryBackup: Codable {
             }
         }
         switch value {
-        case .flag: return flags.contains(key)
-        case .text(let value): return texts.contains(key) && value.count <= 120
+        case .flag:
+            return flags.contains(key) || key.range(of: #"^movieEditionIndependent\.[0-9a-f]{64}$"#, options: .regularExpression) != nil
+        case .text(let value):
+            if key.range(of: #"^movieEditionName\.[0-9a-f]{64}$"#, options: .regularExpression) != nil {
+                return !value.isEmpty && value == MovieEditionPreferences.cleanedName(value)
+            }
+            return texts.contains(key) && value.count <= 120
         case .bytes(let value):
             if key == "playbackShortcutOverrides" { return value.count <= 16 * 1024 }
             return key.range(of: #"^library(Collections|SmartFilters|HomeLayout)\.(default|[0-9a-f]{8})$"#, options: .regularExpression) != nil
                 && value.count <= maximumBytes
         case .number(let value):
+            if key.range(of: #"^movieEditionPreferred\.(default|[0-9a-f]{8})\.[0-9a-f]{64}$"#, options: .regularExpression) != nil {
+                return (0...10_000_000_000).contains(value)
+            }
             if key.range(of: #"^tmdbMatch\.[0-9a-f]{64}$"#, options: .regularExpression) != nil {
                 return (1...Double(Int32.max)).contains(value) && value.rounded() == value
             }
@@ -157,6 +165,14 @@ struct LibraryBackup: Codable {
             if key.hasPrefix("libraryCollections.") || key.hasPrefix("librarySmartFilters.") || key.hasPrefix("libraryHomeLayout.") {
                 let profileID = key.split(separator: ".").last.map(String.init) ?? ""
                 return profileIDs.contains(profileID) && existing[key] == nil
+            }
+            if key.hasPrefix("movieEditionPreferred.") {
+                let parts = key.split(separator: ".")
+                guard parts.count == 3, profileIDs.contains(String(parts[1])) else { return false }
+                return existing[key] == nil
+            }
+            if key.hasPrefix("movieEditionName.") || key.hasPrefix("movieEditionIndependent.") {
+                return existing[key] == nil
             }
             guard let watch = Self.watchEntry(key) else {
                 return !key.hasPrefix("tmdbMatch.") || existing[key] == nil

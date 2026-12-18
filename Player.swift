@@ -195,10 +195,10 @@ enum AutomaticDeviceEnvironment {
 
 @MainActor
 final class Library: ObservableObject {
-    @Published var films = [Film]()
+    @Published var films = [Film]() { didSet { cachedMovieVersionGroups = nil } }
     @Published var initialScanDone = false
     @Published var selected: Film?
-    @Published var info = [String: Match]()
+    @Published var info = [String: Match]() { didSet { cachedMovieVersionGroups = nil } }
     @Published var progress = [String: Double]()
     @Published var playback: Playback?
     var playing: Bool { playback != nil }
@@ -316,6 +316,65 @@ final class Library: ObservableObject {
         activeProfileID == "default" ? (base + filmKey) : ("prof.\(activeProfileID)." + base + filmKey)
     }
 
+    private let editionPreferences = MovieEditionPreferences(defaults: defaults)
+    private var cachedMovieVersionGroups: [String: String]?
+
+    func movieVersionGroups() -> [String: String] {
+        if let cachedMovieVersionGroups { return cachedMovieVersionGroups }
+        let groups = MovieEditionIdentity.groups(for: films.filter { $0.episode == nil }.map {
+            MovieEditionIdentity(key: $0.id, title: $0.title, year: $0.year,
+                                 tmdbID: info[$0.id]?.id ?? Artwork.manualMatchID(for: $0) ?? $0.remoteTMDBID)
+        })
+        cachedMovieVersionGroups = groups
+        return groups
+    }
+
+    func movieVersions(for film: Film) -> [Film] {
+        guard film.episode == nil else { return [] }
+        let groups = movieVersionGroups()
+        guard let group = groups[film.id] else { return [] }
+        return films.filter {
+            $0.episode == nil && groups[$0.id] == group && isAllowedForActiveProfile($0)
+                && (privateFoldersUnlocked || !isPrivate($0))
+        }
+    }
+
+    private func markIndependentMovieVersions() {
+        let groups = movieVersionGroups()
+        let movies = films.filter { $0.episode == nil }
+        let members = Dictionary(grouping: movies, by: { groups[$0.id] ?? $0.id })
+        for versions in members.values where versions.count > 1 {
+            editionPreferences.markIndependent(versions.map(\.key))
+        }
+    }
+
+    func editionName(for film: Film) -> String? {
+        editionPreferences.name(for: film.key)
+    }
+
+    func renameEdition(_ film: Film, name: String) {
+        guard canChangeMetadataMatch, film.episode == nil, films.contains(film),
+              privateFoldersUnlocked || !isPrivate(film) else { return }
+        editionPreferences.setName(name, for: film.key)
+        generation += 1
+    }
+
+    func preferredEdition(in versions: [Film]) -> Film? {
+        guard let key = editionPreferences.preferredKey(in: versions.map(\.key), profileID: activeProfileID) else { return nil }
+        return versions.first { $0.key == key }
+    }
+
+    func setPreferredEdition(_ film: Film, preferred: Bool) {
+        let versions = movieVersions(for: film)
+        guard versions.contains(film), !isGuestProfile else { return }
+        editionPreferences.setPreferred(preferred ? film.key : nil, in: versions.map(\.key), profileID: activeProfileID)
+        generation += 1
+    }
+
+    private func hasIndependentProgress(_ film: Film) -> Bool {
+        film.episode == nil && editionPreferences.isIndependent(film.key)
+    }
+
     private func mediaIdentityKey(for film: Film, match: Match? = nil) -> String? {
         guard let tid = (match ?? info[film.id])?.id ?? film.remoteTMDBID, tid > 0 else { return nil }
         if let s = film.season, let e = film.episode { return "tmdb.tv.\(tid).S\(s)E\(e)" }
@@ -324,9 +383,11 @@ final class Library: ObservableObject {
 
     private func mirrorStateByMediaID(_ film: Film, progress pct: Double?, watched: Bool?, lastWatched: Double?, rating val: Int? = nil) {
         guard let mid = mediaIdentityKey(for: film) else { return }
-        if let pct { defaults.set(pct, forKey: pKey("resume.", mid)) }
-        if let watched { defaults.set(watched, forKey: pKey("watched.", mid)) }
-        if let lastWatched { defaults.set(lastWatched, forKey: pKey("lastWatched.", mid)) }
+        if !hasIndependentProgress(film) {
+            if let pct { defaults.set(pct, forKey: pKey("resume.", mid)) }
+            if let watched { defaults.set(watched, forKey: pKey("watched.", mid)) }
+            if let lastWatched { defaults.set(lastWatched, forKey: pKey("lastWatched.", mid)) }
+        }
         if let val {
             if val > 0 { defaults.set(val, forKey: pKey("rating.", mid)) }
             else { defaults.removeObject(forKey: pKey("rating.", mid)) }
@@ -337,7 +398,7 @@ final class Library: ObservableObject {
         guard let mid = mediaIdentityKey(for: film, match: match) else { return }
         let localProg = progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key))
         let localWatched = defaults.bool(forKey: pKey("watched.", film.key))
-        if localProg <= 0.1 && !localWatched {
+        if !hasIndependentProgress(film), localProg <= 0.1 && !localWatched {
             let savedProg = defaults.double(forKey: pKey("resume.", mid))
             let savedWatched = defaults.bool(forKey: pKey("watched.", mid))
             let savedTS = defaults.double(forKey: pKey("lastWatched.", mid))
@@ -889,7 +950,7 @@ final class Library: ObservableObject {
         let localProg = progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key))
         let shouldAdoptProgress = localTS <= 0 || entry.updatedAt > localTS + 5.0 || (localProg <= 0.5 && (entry.progress != nil || entry.watched))
 
-        if shouldAdoptProgress {
+        if !hasIndependentProgress(film), shouldAdoptProgress {
             if let p = entry.progress, p > 0.5 && p < 95.0 {
                 progress[film.id] = p
                 defaults.set(p, forKey: pKey("resume.", film.key))
@@ -998,6 +1059,7 @@ final class Library: ObservableObject {
             guard !Task.isCancelled else { return }
             let previous = selected
             films = library
+            markIndependentMovieVersions()
             progress = Dictionary(uniqueKeysWithValues: films.map { ($0.id, defaults.double(forKey: pKey("resume.", $0.key))) })
             if let previous, library.contains(previous) {
                 select(previous)
@@ -1148,7 +1210,7 @@ final class Library: ObservableObject {
         defaults.removeObject(forKey: pKey("resume.", film.key))
         defaults.removeObject(forKey: pKey("watched.", film.key))
         defaults.removeObject(forKey: pKey("lastWatched.", film.key))
-        if let mid = mediaIdentityKey(for: film) {
+        if !hasIndependentProgress(film), let mid = mediaIdentityKey(for: film) {
             defaults.removeObject(forKey: pKey("resume.", mid))
             defaults.removeObject(forKey: pKey("watched.", mid))
             defaults.removeObject(forKey: pKey("lastWatched.", mid))
@@ -1210,6 +1272,38 @@ final class Library: ObservableObject {
         }
         try await Artwork.shared.pinMatch(match, for: film)
         refreshMetadataView(for: film)
+    }
+
+    func showMatchEpisodes(for film: Film) -> [Film] {
+        guard canChangeMetadataMatch, film.episode != nil else { return [] }
+        let identity = TVMatchIdentity(title: film.title, year: film.year, season: film.season, episode: film.episode,
+                                       serverID: film.remoteServerID, seriesID: film.remoteSeriesID)
+        return films.filter {
+            TVMatchIdentity(title: $0.title, year: $0.year, season: $0.season, episode: $0.episode,
+                            serverID: $0.remoteServerID, seriesID: $0.remoteSeriesID).belongs(to: identity)
+                && isAllowedForActiveProfile($0) && (privateFoldersUnlocked || !isPrivate($0))
+        }.sorted {
+            if $0.season != $1.season { return ($0.season ?? 0) < ($1.season ?? 0) }
+            if $0.episode != $1.episode { return ($0.episode ?? 0) < ($1.episode ?? 0) }
+            return $0.id < $1.id
+        }
+    }
+
+    func setShowMetadataMatch(_ match: Match, for film: Film, confirmedEpisodes: [Film]) async throws {
+        let current = showMatchEpisodes(for: film)
+        guard current.count > 1, Set(current.map(\.key)) == Set(confirmedEpisodes.map(\.key)),
+              current.contains(film) else {
+            throw APIError(message: "The available episodes changed. Review the show match again.")
+        }
+        try await Artwork.shared.pinShowMatch(match, for: current)
+        for episode in current {
+            info.removeValue(forKey: episode.id)
+            unmatchedIDs.remove(episode.id)
+        }
+        generation += 1
+        if let selected, current.contains(selected) {
+            Task { await metadata(selected) }
+        }
     }
 
     func resetMetadataMatch(for film: Film) async {
@@ -1303,8 +1397,10 @@ final class Library: ObservableObject {
         do {
             let hit = try await Artwork.shared.match(film, token: token)
             if let hit {
+                guard !Task.isCancelled, Artwork.manualMatchID(for: film).map({ $0 == hit.id }) ?? true else { return }
                 info[film.id] = hit
                 unmatchedIDs.remove(film.id)
+                if film.episode == nil { markIndependentMovieVersions() }
                 restoreStateFromMediaIDIfNeeded(film, match: hit)
                 if let snap = traktSnapshot {
                     applyTraktSnapshot(snap, to: film)
@@ -1360,6 +1456,7 @@ final class Library: ObservableObject {
             message = "This title is restricted for the current viewer."
             return
         }
+        if film.episode == nil { markIndependentMovieVersions() }
         barPreloader?.cancel()
         refreshHardwareSummary()
         message = ""

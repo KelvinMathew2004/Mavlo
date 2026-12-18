@@ -50,6 +50,7 @@ struct Film: Identifiable, Hashable, Sendable {
     let remoteDuration: Double?
     let remoteServerID: UUID?
     let remoteItemID: String?
+    private(set) var remoteSeriesID: String?
     let sourceName: String?
     let bdmvRoot: URL?
     let dvdRoot: URL?
@@ -176,7 +177,7 @@ struct Film: Identifiable, Hashable, Sendable {
 
     init(remoteURL: URL, title: String, year: String = "", season: Int? = nil, episode: Int? = nil,
          addedDate: Date = .distantPast, tmdbID: Int? = nil, duration: Double? = nil,
-         serverID: UUID? = nil, itemID: String? = nil, sourceName: String? = nil) {
+         serverID: UUID? = nil, itemID: String? = nil, seriesID: String? = nil, sourceName: String? = nil) {
         self.url = remoteURL
         if season == nil && episode == nil && year.isEmpty {
             let parsed = Self.parseFilename(title.isEmpty ? remoteURL.deletingPathExtension().lastPathComponent : title)
@@ -195,6 +196,7 @@ struct Film: Identifiable, Hashable, Sendable {
         self.remoteDuration = duration
         self.remoteServerID = serverID
         self.remoteItemID = itemID
+        self.remoteSeriesID = seriesID
         self.sourceName = sourceName
         self.bdmvRoot = nil
         self.dvdRoot = nil
@@ -502,6 +504,7 @@ actor MediaServerClient {
                 let Name: String?
                 let itemType: String?
                 let SeriesName: String?
+                let SeriesId: String?
                 let ParentIndexNumber: Int?
                 let IndexNumber: Int?
                 let ProductionYear: Int?
@@ -509,7 +512,7 @@ actor MediaServerClient {
                 let ProviderIds: [String: String]?
 
                 enum CodingKeys: String, CodingKey {
-                    case Id, Name, SeriesName, ParentIndexNumber, IndexNumber, ProductionYear, RunTimeTicks, ProviderIds
+                    case Id, Name, SeriesName, SeriesId, ParentIndexNumber, IndexNumber, ProductionYear, RunTimeTicks, ProviderIds
                     case itemType = "Type"
                 }
             }
@@ -558,6 +561,7 @@ actor MediaServerClient {
                 duration: duration,
                 serverID: server.id,
                 itemID: item.Id,
+                seriesID: isEpisode ? item.SeriesId : nil,
                 sourceName: source
             ))
         }
@@ -582,6 +586,7 @@ actor MediaServerClient {
                     let ratingKey: String?
                     let title: String?
                     let grandparentTitle: String?
+                    let grandparentRatingKey: String?
                     let parentIndex: Int?
                     let index: Int?
                     let year: Int?
@@ -631,6 +636,7 @@ actor MediaServerClient {
                     duration: item.duration.map { Double($0) / 1000.0 },
                     serverID: server.id,
                     itemID: item.ratingKey,
+                    seriesID: isEpisode ? item.grandparentRatingKey : nil,
                     sourceName: source
                 ))
             }
@@ -1161,6 +1167,19 @@ actor Artwork {
         let file = cache.appendingPathComponent(film.key + "-ratings.json")
         try JSONEncoder().encode(match).write(to: file, options: .atomic)
         defaults.set(match.id, forKey: "tmdbMatch." + film.key)
+    }
+
+    func pinShowMatch(_ match: Match, for episodes: [Film]) throws {
+        guard match.id > 0, !episodes.isEmpty, episodes.allSatisfy({ $0.episode != nil }) else {
+            throw URLError(.cannotParseResponse)
+        }
+        try Task.checkCancellation()
+        let data = try JSONEncoder().encode(match)
+        // Pins are authoritative. A failed cache write falls back to fetching the pinned ID.
+        for episode in episodes {
+            defaults.set(match.id, forKey: "tmdbMatch." + episode.key)
+            try? data.write(to: cache.appendingPathComponent(episode.key + "-ratings.json"), options: .atomic)
+        }
     }
 
     func resetPinnedMatch(for film: Film) {

@@ -1746,6 +1746,76 @@ private struct OfflineLibrarySheet: View {
     }
 }
 
+private struct MovieEditionNameSheet: View {
+    @ObservedObject var library: Library
+    let film: Film
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Name Edition").font(.title2.bold())
+            TextField("Edition (e.g. Director’s Cut)", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(save)
+            Text("Leave blank to use the original filename.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save", action: save).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 370)
+        .onAppear { name = library.editionName(for: film) ?? "" }
+    }
+
+    private func save() {
+        library.renameEdition(film, name: name)
+        dismiss()
+    }
+}
+
+private struct ShowMatchPreview: View {
+    let film: Film
+    let match: Match
+    let episodes: [Film]
+    let currentMatchIDs: [String: Int]
+    let onCancel: () -> Void
+    let onSingle: () -> Void
+    let onConfirm: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Apply to \(match.name ?? match.title ?? film.title)?").font(.headline)
+            Text("Review the episodes that will receive this TMDB match. Existing manual matches will be replaced.")
+                .foregroundStyle(.secondary)
+            List(episodes) { episode in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text(episode.label).font(.headline)
+                        Spacer()
+                        if let id = currentMatchIDs[episode.id], id != match.id {
+                            Text("Will change match").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(episode.isRemote ? (episode.sourceName ?? episode.title) : episode.url.lastPathComponent)
+                        .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                }
+            }
+            .listStyle(.plain)
+            HStack {
+                Button("Back", action: onCancel)
+                Spacer()
+                Button("This Episode Only", action: onSingle)
+                Button("Apply to \(episodes.count) Episodes", action: onConfirm)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+}
+
 private struct MetadataMatchSheet: View {
     @ObservedObject var library: Library
     let film: Film
@@ -1757,6 +1827,8 @@ private struct MetadataMatchSheet: View {
     @State private var didSearch = false
     @State private var issue: String?
     @State private var operation: Task<Void, Never>?
+    @State private var pendingShowMatch: Match?
+    @State private var pendingEpisodes: [Film] = []
 
     private var pinnedID: Int? { Artwork.manualMatchID(for: film) }
     private var currentID: Int? { library.info[film.id]?.id }
@@ -1780,6 +1852,16 @@ private struct MetadataMatchSheet: View {
             }
             if searching || saving {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let pendingShowMatch {
+                ShowMatchPreview(
+                    film: film, match: pendingShowMatch, episodes: pendingEpisodes,
+                    currentMatchIDs: Dictionary(uniqueKeysWithValues: pendingEpisodes.compactMap { episode in
+                        (Artwork.manualMatchID(for: episode) ?? library.info[episode.id]?.id).map { (episode.id, $0) }
+                    }),
+                    onCancel: { self.pendingShowMatch = nil; pendingEpisodes = [] },
+                    onSingle: { apply(pendingShowMatch) },
+                    onConfirm: { apply(pendingShowMatch, entireShow: true) }
+                )
             } else if let issue {
                 ContentUnavailableView("Couldn’t Complete the Match", systemImage: "exclamationmark.circle", description: Text(issue))
             } else if results.isEmpty {
@@ -1789,7 +1871,13 @@ private struct MetadataMatchSheet: View {
             } else {
                 List(results, id: \.id) { result in
                     Button {
-                        apply(result)
+                        let episodes = library.showMatchEpisodes(for: film)
+                        if episodes.count > 1 {
+                            pendingEpisodes = episodes
+                            pendingShowMatch = result
+                        } else {
+                            apply(result)
+                        }
                     } label: {
                         HStack(spacing: 12) {
                             ZStack {
@@ -1820,7 +1908,7 @@ private struct MetadataMatchSheet: View {
                 }
                 .listStyle(.plain)
             }
-            if pinnedID != nil {
+            if pinnedID != nil, pendingShowMatch == nil {
                 Button("Use Automatic Match") {
                     operation?.cancel()
                     operation = Task {
@@ -1844,6 +1932,8 @@ private struct MetadataMatchSheet: View {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty, !saving else { return }
         operation?.cancel()
+        pendingShowMatch = nil
+        pendingEpisodes = []
         searching = true
         issue = nil
         operation = Task {
@@ -1860,11 +1950,18 @@ private struct MetadataMatchSheet: View {
         }
     }
 
-    private func apply(_ match: Match) {
+    private func apply(_ match: Match, entireShow: Bool = false) {
+        let confirmed = pendingEpisodes
+        pendingShowMatch = nil
+        pendingEpisodes = []
         saving = true
         operation = Task {
             do {
-                try await library.setMetadataMatch(match, for: film)
+                if entireShow {
+                    try await library.setShowMetadataMatch(match, for: film, confirmedEpisodes: confirmed)
+                } else {
+                    try await library.setMetadataMatch(match, for: film)
+                }
                 dismiss()
             } catch {
                 issue = error.localizedDescription
@@ -2385,6 +2482,7 @@ private struct MediaDetailPage: View {
     @State private var artworkPickerOpen = false
     @State private var collectionPickerOpen = false
     @State private var metadataMatchOpen = false
+    @State private var editionNameOpen = false
     @State private var durationSeconds: Double?
     @State private var techInfo: MediaTechInfo?
     @State private var versionInfo = [String: MediaTechInfo]()
@@ -2436,22 +2534,20 @@ private struct MediaDetailPage: View {
         return film
     }
 
-    private var versions: [Film] {
-        guard !isShow else { return [] }
-        let tid = match?.id ?? 0
-        return library.films.filter { other in
-            guard other.episode == nil, library.isAllowedForActiveProfile(other) else { return false }
-            if tid > 0, let otid = library.info[other.id]?.id, otid > 0 { return otid == tid }
-            return other.title.lowercased() == film.title.lowercased() && other.year == film.year
-        }
-    }
+    private var versions: [Film] { library.movieVersions(for: film) }
 
     private func versionMenuTitle(_ version: Film) -> String {
-        let name = version.isRemote ? version.label : version.url.deletingPathExtension().lastPathComponent
-        let info = version.id == film.id ? techInfo : versionInfo[version.id]
-        guard let info else { return name }
-        return ([name, info.resolution, info.hdrBadge, info.audioSummary, info.formattedSize])
-            .filter { !$0.isEmpty }.joined(separator: " · ")
+        let name = library.editionName(for: version)
+            ?? (version.isRemote ? (version.sourceName ?? version.label) : version.url.deletingPathExtension().lastPathComponent)
+        var details = [name]
+        if library.preferredEdition(in: versions)?.id == version.id { details.append("Preferred") }
+        let position = library.progress[version.id] ?? 0
+        if position > 0, position < 95 { details.append("\(Int(position))%") }
+        else if library.isWatched(version) { details.append("Watched") }
+        if let info = version.id == film.id ? techInfo : versionInfo[version.id] {
+            details.append(contentsOf: [info.resolution, info.hdrBadge, info.audioSummary, info.formattedSize])
+        }
+        return details.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private var collectionMovies: [Film] {
@@ -2718,7 +2814,7 @@ private struct MediaDetailPage: View {
                                     }
                                     .matchedGeometryEffect(id: useMatchedTransition ? "hero-play-\(film.id)" : "detail-idle-play-\(film.id)", in: heroNamespace)
 
-                                    if versions.count > 1 {
+                                    if versions.count > 1 || library.editionName(for: film) != nil {
                                         Menu {
                                             ForEach(versions) { ver in
                                                 Button {
@@ -2731,8 +2827,22 @@ private struct MediaDetailPage: View {
                                                     }
                                                 }
                                             }
+                                            if library.canChangeMetadataMatch || !library.isGuestProfile {
+                                                Divider()
+                                                if library.canChangeMetadataMatch {
+                                                    Button("Name This Edition…") { editionNameOpen = true }
+                                                }
+                                                if !library.isGuestProfile {
+                                                    if library.preferredEdition(in: versions)?.id == film.id {
+                                                        Button("Use Automatic Version") { library.setPreferredEdition(film, preferred: false) }
+                                                    } else {
+                                                        Button("Prefer This Version") { library.setPreferredEdition(film, preferred: true) }
+                                                    }
+                                                }
+                                            }
                                         } label: {
-                                            Label("\(versions.count) Versions", systemImage: "square.on.square")
+                                            Label(library.editionName(for: film) ?? "\(versions.count) Versions", systemImage: "square.on.square")
+                                                .lineLimit(1)
                                                 .font(.subheadline.weight(.medium))
                                                 .foregroundStyle(.white)
                                                 .padding(.horizontal, 12)
@@ -3191,6 +3301,9 @@ private struct MediaDetailPage: View {
         .sheet(isPresented: $metadataMatchOpen) {
             MetadataMatchSheet(library: library, film: film)
         }
+        .sheet(isPresented: $editionNameOpen) {
+            MovieEditionNameSheet(library: library, film: film)
+        }
         .sheet(isPresented: $artworkPickerOpen) {
             ArtworkPickerSheet(library: library, film: film)
         }
@@ -3493,19 +3606,13 @@ struct Home: View {
         allowedFilms.filter { matchesSearch($0, query: search) }
     }
 
-    private func movieVersionKey(for film: Film) -> String {
-        if let tid = library.info[film.id]?.id, tid > 0 { return "tmdb::\(tid)" }
-        let normTitle = film.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let yr = String((library.info[film.id]?.release_date ?? film.year).prefix(4))
-        return "mv::\(normTitle)|\(yr)"
-    }
-
     private func groupFilms(_ source: [Film]) -> [LibraryGroup] {
         var result = [LibraryGroup]()
         var showBuckets = [String: [Film]]()
         var showOrder = [String]()
         var movieBuckets = [String: [Film]]()
         var movieOrder = [String]()
+        let movieVersionGroups = library.movieVersionGroups()
 
         for film in source {
             if film.episode != nil {
@@ -3513,7 +3620,7 @@ struct Home: View {
                 if showBuckets[key] == nil { showOrder.append(key) }
                 showBuckets[key, default: []].append(film)
             } else {
-                let key = movieVersionKey(for: film)
+                let key = movieVersionGroups[film.id] ?? film.id
                 if movieBuckets[key] == nil { movieOrder.append(key) }
                 movieBuckets[key, default: []].append(film)
             }
@@ -3521,7 +3628,8 @@ struct Home: View {
 
         for key in movieOrder {
             guard let versions = movieBuckets[key], !versions.isEmpty else { continue }
-            let active = (library.selected.flatMap { sel in versions.first { $0 == sel } }) ?? versions[0]
+            let active = library.preferredEdition(in: versions)
+                ?? (library.selected.flatMap { sel in versions.first { $0 == sel } }) ?? versions[0]
             result.append(LibraryGroup(id: versions.count == 1 ? versions[0].id : "ver::\(key)", isShow: false, episodes: versions, active: active))
         }
 
@@ -3583,6 +3691,13 @@ struct Home: View {
         let all = groupFilms(allowedFilms)
         let cont = all
             .filter { g in g.episodes.contains { let p = library.progress[$0.id] ?? 0; return p > 0 && p < 95 } }
+            .map { group in
+                guard !group.isShow, let inProgress = group.episodes
+                    .filter({ let p = library.progress[$0.id] ?? 0; return p > 0 && p < 95 })
+                    .max(by: { library.lastWatchedDate(for: $0) < library.lastWatchedDate(for: $1) })
+                else { return group }
+                return LibraryGroup(id: group.id, isShow: false, episodes: group.episodes, active: inProgress)
+            }
             .sorted { a, b in
                 let la = a.episodes.map { library.lastWatchedDate(for: $0) }.max() ?? 0
                 let lb = b.episodes.map { library.lastWatchedDate(for: $0) }.max() ?? 0
@@ -4032,7 +4147,7 @@ struct Home: View {
                         .id("\(title)::\(group.id)")
                         .modifier(LiquidTileRevealModifier(isNew: newlyAddedIDs.contains(film.id)))
                         .contextMenu { tileContextMenu(for: group) }
-                        .task(id: "\(group.id)-\(generation)") {
+                        .task(id: "\(group.id)-\(film.id)-\(generation)") {
                             if library.info[film.id] == nil { await library.metadata(film) }
                         }
                     }
@@ -4202,7 +4317,7 @@ struct Home: View {
         .snowCatcher(id: "tile-\(group.id)", cornerRadius: 11, isScrolling: true, isHovered: hoveredTileID == group.id, hoverScale: 1.02)
         .modifier(LiquidTileRevealModifier(isNew: newlyAddedIDs.contains(film.id)))
         .contextMenu { tileContextMenu(for: group) }
-        .task(id: "\(group.id)-\(generation)") {
+        .task(id: "\(group.id)-\(film.id)-\(generation)") {
             if library.info[film.id] == nil { await library.metadata(film) }
         }
     }
@@ -4707,7 +4822,7 @@ struct Home: View {
                                 }
                                 .modifier(LiquidTileRevealModifier(isNew: newlyAddedIDs.contains(film.id)))
                                 .contextMenu { tileContextMenu(for: group) }
-                                .task(id: "\(group.id)-\(generation)") {
+                                .task(id: "\(group.id)-\(film.id)-\(generation)") {
                                     if library.info[film.id] == nil { await library.metadata(film) }
                                 }
                             }
