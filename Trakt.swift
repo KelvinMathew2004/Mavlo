@@ -67,10 +67,40 @@ final class Trakt: ObservableObject {
     static let redirectURI = "defuse://oauth/trakt"
     @Published var status = ""
     @Published var connecting = false
-    @Published var connected = !Vault.read("oauth").isEmpty
+    @Published var connected = false
 
+    private var activeProfileID: String = defaults.string(forKey: "activeProfileID") ?? "default"
     private var pending: Task<Void, Never>?
     private var client: String { defaults.string(forKey: "client") ?? "" }
+
+    var oauthAccountKey: String {
+        activeProfileID == "default" ? "oauth" : "oauth.\(activeProfileID)"
+    }
+
+    var currentOAuthRaw: String {
+        activeProfileID == "guest" ? "" : Vault.read(oauthAccountKey)
+    }
+
+    init() {
+        refreshConnectionState()
+    }
+
+    func setProfile(_ id: String) {
+        activeProfileID = id
+        status = ""
+        refreshConnectionState()
+    }
+
+    func refreshConnectionState() {
+        connected = activeProfileID != "guest" && !Vault.read(oauthAccountKey).isEmpty
+    }
+
+    func disconnect() throws {
+        guard activeProfileID != "guest" else { return }
+        try Vault.save(oauthAccountKey, "")
+        connected = false
+        status = ""
+    }
 
     private func post(_ path: String, _ body: JSON, token: String? = nil) async throws -> JSON {
         let host = path.hasPrefix("oauth/") ? "auth.trakt.tv" : "api.trakt.tv"
@@ -94,7 +124,7 @@ final class Trakt: ObservableObject {
             throw APIError(message: "Missing Trakt token")
         }
         let data = try JSONSerialization.data(withJSONObject: token)
-        try Vault.save("oauth", String(decoding: data, as: UTF8.self))
+        try Vault.save(oauthAccountKey, String(decoding: data, as: UTF8.self))
         connected = true
     }
 
@@ -144,7 +174,7 @@ final class Trakt: ObservableObject {
     }
 
     private func access() async throws -> String {
-        var token = try JSONSerialization.jsonObject(with: Data(Vault.read("oauth").utf8)) as? JSON ?? [:]
+        var token = try JSONSerialization.jsonObject(with: Data(Vault.read(oauthAccountKey).utf8)) as? JSON ?? [:]
         let expiry = (token["created_at"] as? Double ?? 0) + (token["expires_in"] as? Double ?? 0)
         if expiry < Date().timeIntervalSince1970 + 90 {
             token = try await post("oauth/token", [
@@ -159,6 +189,32 @@ final class Trakt: ObservableObject {
             throw APIError(message: "Reconnect Trakt")
         }
         return value
+    }
+
+    func fetchWatchlistTMDBIDs() async -> Set<Int> {
+        guard connected, !client.isEmpty, activeProfileID != "guest" else { return [] }
+        guard let token = try? await access() else { return [] }
+        var ids = Set<Int>()
+        for kind in ["movies", "shows"] {
+            guard let url = URL(string: "https://api.trakt.tv/users/me/watchlist/\(kind)") else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 10)
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("2", forHTTPHeaderField: "trakt-api-version")
+            req.setValue(client, forHTTPHeaderField: "trakt-api-key")
+            req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [JSON] else { continue }
+            let key = kind == "movies" ? "movie" : "show"
+            for entry in arr {
+                if let obj = entry[key] as? JSON,
+                   let idMap = obj["ids"] as? JSON,
+                   let tmdb = idMap["tmdb"] as? Int {
+                    ids.insert(tmdb)
+                }
+            }
+        }
+        return ids
     }
 
     func send(_ film: Film, _ match: Match?, event: String, progress: Double = 0, rating: Int? = nil) {

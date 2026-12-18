@@ -30,6 +30,9 @@ enableBitstream:(BOOL)enableBitstream
 /// Updates live ambient glow toggle, brightness (0.0 - 2.0), and spread (0.15 - 2.0).
 - (void)setAmbientEnabled:(BOOL)enabled brightness:(double)brightness spread:(double)spread;
 
+/// Gates ambient fade-in from pure black until shaders & HDR color space settle.
+- (void)setAmbientReady:(BOOL)ready;
+
 /// Enables or disables macOS Extended Dynamic Range (EDR) output on the CAMetalLayer.
 - (void)setEDREnabled:(BOOL)enabled;
 
@@ -120,6 +123,16 @@ enableBitstream:(BOOL)enableBitstream
 
 /// Tears down the Metal/IOSurface bridge, render context, and mpv handle cleanly.
 - (void)shutdown;
+
+/// Atomically updates EDR, color space, and HDR mastering metadata in a single pass (zero flicker).
+- (void)configureHDRWithEDR:(BOOL)edr
+                         pq:(BOOL)pq
+                  wideGamut:(BOOL)wide
+                displayInfo:(nullable NSData *)displayInfo
+                contentInfo:(nullable NSData *)contentInfo
+                    minLuma:(double)minLuma
+                    maxLuma:(double)maxLuma
+                      isHLG:(BOOL)isHLG;
 
 @end
 

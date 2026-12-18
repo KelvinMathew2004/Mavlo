@@ -1095,7 +1095,16 @@ enum ProfileAvatarRenderer {
     static func image(for preset: ProfileAvatarPreset, size: CGFloat = 64) -> NSImage {
         let key = "\(preset.id)-\(Int(size))"
         if let hit = cacheImages[key] { return hit }
-        let px = max(48, Int((size * 2).rounded()))
+
+        // 1. Prefer bundled CC0 1.0 unisex avatar pack in Mavlo.app/Contents/Resources/Avatars/
+        if let resURL = Bundle.main.resourceURL?.appendingPathComponent("Avatars/\(preset.id).png"),
+           let bundled = NSImage(contentsOf: resURL) {
+            bundled.isTemplate = false
+            cacheImages[key] = bundled
+            return bundled
+        }
+
+        // 2. Offline MIT-style geometric unisex character fallback (zero emojis)
         let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
             let circle = CGPath(ellipseIn: rect.insetBy(dx: 0.5, dy: 0.5), transform: nil)
@@ -1110,40 +1119,109 @@ enum ProfileAvatarRenderer {
                 ctx.drawLinearGradient(grad, start: CGPoint(x: rect.minX, y: rect.maxY), end: CGPoint(x: rect.maxX, y: rect.minY), options: [])
             }
 
-            // Subtle upper specular sheen so medallions feel tactile like Apple/Netflix avatars
-            let glossColors = [NSColor.white.withAlphaComponent(0.32).cgColor, NSColor.clear.cgColor] as CFArray
-            if let gloss = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: glossColors, locations: [0, 1]) {
-                ctx.drawRadialGradient(
-                    gloss,
-                    startCenter: CGPoint(x: rect.midX, y: rect.maxY * 0.88),
-                    startRadius: 0,
-                    endCenter: CGPoint(x: rect.midX, y: rect.maxY * 0.72),
-                    endRadius: rect.width * 0.65,
-                    options: []
-                )
-            }
-            ctx.restoreGState()
+            let hVal = preset.id.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+            let tilt = CGFloat((hVal % 5) - 2) * 0.05
+            let shiftX = CGFloat(((hVal / 5) % 5) - 2) * rect.width * 0.03
+            let shiftY = CGFloat(((hVal / 25) % 3) - 1) * rect.height * 0.03
 
-            // Crisp full-color Apple character emoji centered inside the medallion
-            let fontSize = rect.width * 0.56
-            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: fontSize)]
-            let str = NSAttributedString(string: preset.emoji, attributes: attrs)
-            let sz = str.size()
-            str.draw(at: NSPoint(x: (rect.width - sz.width) * 0.5, y: (rect.height - sz.height) * 0.5 - rect.height * 0.03))
-
-            // Subtle rim border
+            // Soft geometric face disc (Boring Avatars Beam-inspired)
             ctx.saveGState()
-            ctx.addPath(circle)
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
-            ctx.setLineWidth(max(0.8, rect.width * 0.03))
+            ctx.translateBy(x: rect.midX + shiftX, y: rect.midY + shiftY)
+            ctx.rotate(by: tilt)
+            let bodyRect = CGRect(x: -rect.width * 0.34, y: -rect.height * 0.34, width: rect.width * 0.68, height: rect.height * 0.68)
+            let bodyPath = CGPath(roundedRect: bodyRect, cornerWidth: rect.width * 0.24, cornerHeight: rect.height * 0.24, transform: nil)
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.92).cgColor)
+            ctx.addPath(bodyPath)
+            ctx.fillPath()
+
+            // Minimalist unisex eyes & smile
+            let eyeCol = NSColor(red: preset.botR * 0.45, green: preset.botG * 0.45, blue: preset.botB * 0.45, alpha: 1).cgColor
+            ctx.setFillColor(eyeCol)
+            let eyeR = rect.width * 0.048
+            let eyeY = rect.height * 0.055
+            let eyeSpread = rect.width * 0.13
+            ctx.fillEllipse(in: CGRect(x: -eyeSpread - eyeR, y: eyeY - eyeR, width: eyeR * 2, height: eyeR * 2))
+            ctx.fillEllipse(in: CGRect(x: eyeSpread - eyeR, y: eyeY - eyeR, width: eyeR * 2, height: eyeR * 2))
+
+            ctx.setStrokeColor(eyeCol)
+            ctx.setLineWidth(max(1.6, rect.width * 0.045))
+            ctx.setLineCap(.round)
+            let mouthW = rect.width * 0.14
+            let mouthY = -rect.height * 0.06
+            ctx.move(to: CGPoint(x: -mouthW, y: mouthY))
+            ctx.addQuadCurve(to: CGPoint(x: mouthW, y: mouthY), control: CGPoint(x: 0, y: mouthY - rect.height * 0.09))
             ctx.strokePath()
             ctx.restoreGState()
-            _ = px
+
+            ctx.restoreGState()
             return true
         }
         img.isTemplate = false
         cacheImages[key] = img
         return img
+    }
+}
+
+enum MaturityLimit: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case all = "all"
+    case teen = "pg13"
+    case family = "pg"
+    case kids = "g"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "All Ages (Unrestricted)"
+        case .teen: return "Teen (Up to PG-13 / TV-14)"
+        case .family: return "Family (Up to PG / TV-PG)"
+        case .kids: return "Kids (G / TV-Y Only)"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .all: return "All"
+        case .teen: return "13+"
+        case .family: return "PG"
+        case .kids: return "Kids"
+        }
+    }
+
+    private var maxTier: Int {
+        switch self {
+        case .all: return 99
+        case .teen: return 3
+        case .family: return 2
+        case .kids: return 1
+        }
+    }
+
+    static func tier(for certification: String?) -> Int? {
+        guard let raw = certification?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), !raw.isEmpty else {
+            return nil
+        }
+        switch raw {
+        case "G", "TV-Y", "TV-G", "U", "AL": return 1
+        case "PG", "TV-Y7", "TV-Y7-FV", "TV-PG", "6", "7", "8": return 2
+        case "PG-13", "TV-14", "12", "12A", "13", "14", "14A": return 3
+        case "R", "TV-MA", "NC-17", "15", "16", "18", "18A", "X": return 4
+        default:
+            if let num = Int(raw.filter(\.isNumber)) {
+                if num <= 6 { return 1 }
+                if num <= 10 { return 2 }
+                if num <= 14 { return 3 }
+                return 4
+            }
+            return nil
+        }
+    }
+
+    func allows(certification: String?, isUnmatched: Bool) -> Bool {
+        if self == .all { return true }
+        if isUnmatched { return false }
+        guard let t = Self.tier(for: certification) else { return false }
+        return t <= maxTier
     }
 }
 
@@ -1154,6 +1232,9 @@ struct ViewerProfile: Identifiable, Codable, Hashable, Sendable {
     var avatarSymbol: String?
     var avatarPresetID: String?
     var avatarImagePath: String?
+    var maturityLimit: MaturityLimit? = nil
+
+    var effectiveMaturity: MaturityLimit { maturityLimit ?? .all }
 
     static let presets: [ProfileAvatarPreset] = [
         ProfileAvatarPreset(id: "fox",       name: "Cinema Fox",  emoji: "🦊", topR: 1.00, topG: 0.58, topB: 0.14, botR: 0.86, botG: 0.24, botB: 0.04),
@@ -3005,17 +3086,34 @@ struct WatchStatsBlob: Codable {
 @MainActor
 final class WatchStatsStore {
     static let shared = WatchStatsStore()
-    private var blob: WatchStatsBlob
+    private var activeProfileID: String = defaults.string(forKey: "activeProfileID") ?? "default"
+    private var blob: WatchStatsBlob = WatchStatsBlob()
     private var pendingSeconds: Double = 0
     private var lastFlush = Date()
 
     private init() {
-        if let data = defaults.data(forKey: "watchStatsV1"),
+        loadBlob(for: activeProfileID)
+    }
+
+    private func storageKey(for profileID: String) -> String {
+        profileID == "default" ? "watchStatsV1" : "watchStatsV1.\(profileID)"
+    }
+
+    private func loadBlob(for profileID: String) {
+        if let data = defaults.data(forKey: storageKey(for: profileID)),
            let decoded = try? JSONDecoder().decode(WatchStatsBlob.self, from: data) {
             blob = decoded
         } else {
             blob = WatchStatsBlob()
         }
+    }
+
+    func switchProfile(to profileID: String) {
+        guard profileID != activeProfileID else { return }
+        flush()
+        activeProfileID = profileID
+        pendingSeconds = 0
+        loadBlob(for: profileID)
     }
 
     var current: WatchStatsBlob {
@@ -3025,7 +3123,7 @@ final class WatchStatsStore {
     }
 
     func recordPlaybackSeconds(_ seconds: Double) {
-        guard seconds > 0, seconds < 30 else { return }
+        guard activeProfileID != "guest", seconds > 0, seconds < 30 else { return }
         pendingSeconds += seconds
         if Date().timeIntervalSince(lastFlush) >= 60.0 {
             flush()
@@ -3033,6 +3131,7 @@ final class WatchStatsStore {
     }
 
     func recordCompletion(filmKey: String) {
+        guard activeProfileID != "guest" else { return }
         let short = String(filmKey.prefix(8))
         guard !short.isEmpty, !blob.completedShortKeys.contains(short) else {
             flush()
@@ -3048,20 +3147,21 @@ final class WatchStatsStore {
     }
 
     func flush() {
+        guard activeProfileID != "guest" else { pendingSeconds = 0; return }
         if pendingSeconds > 0 {
             blob.totalSeconds += pendingSeconds
             pendingSeconds = 0
         }
         lastFlush = Date()
         if let data = try? JSONEncoder().encode(blob) {
-            defaults.set(data, forKey: "watchStatsV1")
+            defaults.set(data, forKey: storageKey(for: activeProfileID))
         }
     }
 
     func reset() {
         pendingSeconds = 0
         blob = WatchStatsBlob()
-        defaults.removeObject(forKey: "watchStatsV1")
+        defaults.removeObject(forKey: storageKey(for: activeProfileID))
     }
 }
 
@@ -3220,5 +3320,1286 @@ struct SMPTECalibrationView: View {
                     .stroke(.white.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [6, 6]))
             }
         }
+    }
+}
+
+// MARK: - 28. Fast Technical Media Probe (Works for Unmatched & Matched Local Files)
+
+struct MediaTechInfo: Codable, Hashable, Sendable {
+    let resolution: String
+    let hdrBadge: String
+    let videoCodec: String
+    let audioSummary: String
+    let bitrateMbps: Double
+    let fpsLabel: String
+    let fileSizeBytes: Int64
+    let fileName: String
+
+    var formattedSize: String {
+        guard fileSizeBytes > 0 else { return "" }
+        return ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
+    }
+
+    var summaryParts: [String] {
+        var out = [String]()
+        if !formattedSize.isEmpty { out.append(formattedSize) }
+        if !videoCodec.isEmpty { out.append(videoCodec) }
+        if !resolution.isEmpty { out.append(resolution) }
+        if !hdrBadge.isEmpty { out.append(hdrBadge) }
+        if !audioSummary.isEmpty { out.append(audioSummary) }
+        if bitrateMbps >= 0.3 { out.append(String(format: "%.1f Mbps", bitrateMbps)) }
+        if !fpsLabel.isEmpty { out.append(fpsLabel) }
+        return out
+    }
+}
+
+actor MediaTechProbe {
+    static let shared = MediaTechProbe()
+    private var memoryCache = [String: MediaTechInfo]()
+
+    func probe(_ film: Film) async -> MediaTechInfo? {
+        if let hit = memoryCache[film.id] { return hit }
+        let cacheKey = "techinfo." + film.key
+        if let data = defaults.data(forKey: cacheKey),
+           let decoded = try? JSONDecoder().decode(MediaTechInfo.self, from: data) {
+            memoryCache[film.id] = decoded
+            return decoded
+        }
+        guard film.url.isFileURL else { return nil }
+        let path = film.bluRayTitles.first?.streamPaths.first ?? film.url.path
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+
+        let result: MediaTechInfo? = await Task.detached(priority: .utility) { () -> MediaTechInfo? in
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
+            task.qualityOfService = .utility
+            task.arguments = [
+                "-v", "error", "-print_format", "json",
+                "-show_format", "-show_streams", path
+            ]
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = FileHandle.nullDevice
+            do { try task.run() } catch { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard task.terminationStatus == 0,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+
+            let streams = root["streams"] as? [[String: Any]] ?? []
+            let format = root["format"] as? [String: Any] ?? [:]
+            let vStream = streams.first { ($0["codec_type"] as? String) == "video" && (($0["disposition"] as? [String: Any])?["attached_pic"] as? Int ?? 0) == 0 }
+            let aStream = streams.first { ($0["codec_type"] as? String) == "audio" }
+
+            let w = vStream?["width"] as? Int ?? 0
+            let h = vStream?["height"] as? Int ?? 0
+            let res = w >= 3800 ? "4K" : (w >= 1900 ? "1080p" : (w >= 1200 ? "720p" : (h > 0 ? "\(h)p" : "")))
+            let vCodecRaw = (vStream?["codec_name"] as? String ?? "").uppercased()
+            let vCodec = vCodecRaw == "H264" ? "H.264" : (vCodecRaw == "HEVC" ? "HEVC" : vCodecRaw)
+
+            let transfer = (vStream?["color_transfer"] as? String ?? "").lowercased()
+            let sideData = vStream?["side_data_list"] as? [[String: Any]] ?? []
+            let hasDV = sideData.contains { (($0["side_data_type"] as? String) ?? "").lowercased().contains("dovi") }
+            let hasHDR10Plus = sideData.contains { (($0["side_data_type"] as? String) ?? "").lowercased().contains("hdr10+") || (($0["side_data_type"] as? String) ?? "").lowercased().contains("2094") }
+            let hdr: String = {
+                if hasDV { return "Dolby Vision" }
+                if hasHDR10Plus { return "HDR10+" }
+                if transfer == "smpte2084" { return "HDR10" }
+                if transfer == "arib-std-b67" { return "HLG" }
+                return ""
+            }()
+
+            var fpsLabel = ""
+            if let rateStr = (vStream?["avg_frame_rate"] as? String) ?? (vStream?["r_frame_rate"] as? String) {
+                let parts = rateStr.split(separator: "/")
+                if parts.count == 2, let n = Double(parts[0]), let d = Double(parts[1]), d > 0 {
+                    let fps = n / d
+                    if fps > 10 && fps < 140 {
+                        fpsLabel = abs(fps - 23.976) < 0.05 ? "24 fps" : String(format: "%.3g fps", fps)
+                    }
+                }
+            }
+
+            let aCodec = (aStream?["codec_name"] as? String ?? "").lowercased()
+            let aProfile = (aStream?["profile"] as? String ?? "").lowercased()
+            let ch = aStream?["channels"] as? Int ?? 0
+            let chStr = ch >= 8 ? "7.1" : (ch >= 6 ? "5.1" : (ch == 2 ? "2.0" : (ch > 0 ? "\(ch)ch" : "")))
+            let aName: String = {
+                if aCodec == "truehd" { return aProfile.contains("atmos") ? "TrueHD Atmos" : "TrueHD" }
+                if aCodec == "eac3" { return aProfile.contains("atmos") ? "Dolby Atmos" : "DD+" }
+                if aCodec == "ac3" { return "Dolby Digital" }
+                if aCodec == "dts" { return aProfile.contains("ma") ? "DTS-HD MA" : "DTS" }
+                if aCodec == "flac" { return "FLAC" }
+                if aCodec == "aac" { return "AAC" }
+                if aCodec == "opus" { return "Opus" }
+                return aCodec.uppercased()
+            }()
+            let audioSummary = [aName, chStr].filter { !$0.isEmpty }.joined(separator: " ")
+
+            let brStr = format["bit_rate"] as? String ?? ""
+            let mbps = (Double(brStr) ?? 0) / 1_000_000.0
+            let szStr = format["size"] as? String ?? ""
+            let sz = Int64(szStr) ?? ((try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0)
+
+            return MediaTechInfo(
+                resolution: res,
+                hdrBadge: hdr,
+                videoCodec: vCodec,
+                audioSummary: audioSummary,
+                bitrateMbps: mbps,
+                fpsLabel: fpsLabel,
+                fileSizeBytes: sz,
+                fileName: URL(fileURLWithPath: path).lastPathComponent
+            )
+        }.value
+
+        if let result {
+            memoryCache[film.id] = result
+            if let enc = try? JSONEncoder().encode(result) {
+                defaults.set(enc, forKey: cacheKey)
+            }
+        }
+        return result
+    }
+}
+
+// MARK: - 29. Smooth Liquid Shimmer Loading Skeleton
+
+struct LiquidShimmer: View {
+    var cornerRadius: CGFloat = 10
+
+    var body: some View {
+        TimelineView(.animation) { timeline in
+            let phase = CGFloat((timeline.date.timeIntervalSinceReferenceDate * 0.85).truncatingRemainder(dividingBy: 1.0))
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .fill(Color.primary.opacity(0.06))
+                .overlay {
+                    GeometryReader { geo in
+                        let w = max(1, geo.size.width)
+                        LinearGradient(
+                            colors: [.clear, Color.white.opacity(0.14), .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: w * 0.65)
+                        .offset(x: -w * 0.65 + (w * 1.65) * phase)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - 30. Date-Based Apple Weather Physics Snow Simulation (Buttons + Swipe & Hover Physics)
+
+struct SnowLedge: Equatable, Sendable {
+    let id: String
+    let rect: CGRect
+    let cornerRadius: CGFloat
+    let isScrolling: Bool
+    let isHovered: Bool
+    let hoverScale: CGFloat
+}
+
+struct SnowCatcherPreferenceKey: PreferenceKey {
+    static let defaultValue: [SnowLedge] = []
+    static func reduce(value: inout [SnowLedge], nextValue: () -> [SnowLedge]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+extension View {
+    func snowCatcher(id: String,
+                     cornerRadius: CGFloat = 18,
+                     isScrolling: Bool = false,
+                     isHovered: Bool = false,
+                     hoverScale: CGFloat = 1.0,
+                     in space: String = "mavloSnowSpace") -> some View {
+        background(
+            GeometryReader { geo in
+                let frame = geo.frame(in: .named(space))
+                Color.clear.preference(
+                    key: SnowCatcherPreferenceKey.self,
+                    value: (frame.width > 12 && frame.height > 12)
+                        ? [SnowLedge(id: id, rect: frame, cornerRadius: cornerRadius, isScrolling: isScrolling, isHovered: isHovered, hoverScale: hoverScale)]
+                        : []
+                )
+            }
+        )
+    }
+}
+
+/// Holds live snow-catching rects without triggering SwiftUI state invalidations during scrolling.
+@MainActor
+final class SnowLedgeBox {
+    var ledges: [SnowLedge] = []
+}
+
+@MainActor
+final class SnowPhysicsEngine {
+    struct Flake {
+        var x: CGFloat
+        var y: CGFloat
+        var vx: CGFloat
+        var vy: CGFloat
+        var radius: CGFloat
+        var depth: Int // 0 = far mist, 1 = mid physical collider, 2 = near soft bokeh
+        var phase: CGFloat
+        var swayAmp: CGFloat
+        var swayFreq: CGFloat
+        var alpha: CGFloat
+    }
+
+    struct ShedParticle {
+        var x: CGFloat
+        var y: CGFloat
+        var vx: CGFloat
+        var vy: CGFloat
+        var radius: CGFloat
+        var life: CGFloat
+        var maxLife: CGFloat
+        var isWaterDrop: Bool
+    }
+
+    struct LedgePile {
+        var ledge: SnowLedge
+        var currentScale: CGFloat
+        var visualRect: CGRect
+        var bins: [CGFloat]
+        var vx: CGFloat = 0
+        var vy: CGFloat = 0
+        var missingFrames: Int = 0
+    }
+
+    private(set) var flakes = [Flake]()
+    private(set) var shedParticles = [ShedParticle]()
+    private(set) var pilesByID = [String: LedgePile]()
+    private var lastTick: Date?
+    private var elapsed: CGFloat = 0
+    private var canvasSize: CGSize = .zero
+    private let binWidth: CGFloat = 3.0
+
+    func reset() {
+        flakes.removeAll()
+        shedParticles.removeAll()
+        pilesByID.removeAll()
+        lastTick = nil
+        elapsed = 0
+    }
+
+    private func scaledRect(_ rect: CGRect, scale: CGFloat) -> CGRect {
+        guard abs(scale - 1.0) > 0.0005 else { return rect }
+        let nw = rect.width * scale
+        let nh = rect.height * scale
+        return CGRect(x: rect.midX - nw * 0.5, y: rect.midY - nh * 0.5, width: nw, height: nh)
+    }
+
+    private func spawnFlake(in size: CGSize, randomY: Bool) -> Flake {
+        let roll = CGFloat.random(in: 0...1)
+        let depth: Int = roll < 0.30 ? 0 : (roll < 0.86 ? 1 : 2)
+        let radius: CGFloat
+        let speed: CGFloat
+        let alpha: CGFloat
+        let sway: CGFloat
+        switch depth {
+        case 0:
+            radius = CGFloat.random(in: 1.0...1.6)
+            speed = CGFloat.random(in: 24...40)
+            alpha = CGFloat.random(in: 0.22...0.38)
+            sway = CGFloat.random(in: 6...14)
+        case 1:
+            radius = CGFloat.random(in: 1.7...2.7)
+            speed = CGFloat.random(in: 44...72)
+            alpha = CGFloat.random(in: 0.58...0.86)
+            sway = CGFloat.random(in: 10...22)
+        default:
+            radius = CGFloat.random(in: 3.3...4.8)
+            speed = CGFloat.random(in: 74...104)
+            alpha = CGFloat.random(in: 0.24...0.42)
+            sway = CGFloat.random(in: 16...28)
+        }
+        return Flake(
+            x: CGFloat.random(in: -20...(max(100, size.width) + 20)),
+            y: randomY ? CGFloat.random(in: -10...max(100, size.height)) : CGFloat.random(in: -30 ... -4),
+            vx: 0,
+            vy: speed,
+            radius: radius,
+            depth: depth,
+            phase: CGFloat.random(in: 0...(.pi * 2)),
+            swayAmp: sway,
+            swayFreq: CGFloat.random(in: 0.8...1.7),
+            alpha: alpha
+        )
+    }
+
+    func rimY(for rect: CGRect, cornerRadius: CGFloat, atLocalX lx: CGFloat) -> CGFloat {
+        let r = min(cornerRadius, min(rect.height * 0.5, rect.width * 0.5))
+        if lx < r {
+            let dx = r - lx
+            let dy = r - sqrt(max(0, r * r - dx * dx))
+            return rect.minY + dy
+        } else if lx > rect.width - r {
+            let dx = lx - (rect.width - r)
+            let dy = r - sqrt(max(0, r * r - dx * dx))
+            return rect.minY + dy
+        }
+        return rect.minY
+    }
+
+    private func resample(_ old: [CGFloat], to count: Int) -> [CGFloat] {
+        guard !old.isEmpty, count > 0 else { return Array(repeating: 0, count: max(1, count)) }
+        if old.count == count { return old }
+        var out = [CGFloat](repeating: 0, count: count)
+        let scale = CGFloat(old.count - 1) / CGFloat(max(1, count - 1))
+        for i in 0..<count {
+            let pos = CGFloat(i) * scale
+            let lo = min(old.count - 1, max(0, Int(floor(pos))))
+            let hi = min(old.count - 1, lo + 1)
+            let frac = pos - CGFloat(lo)
+            out[i] = old[lo] * (1.0 - frac) + old[hi] * frac
+        }
+        return out
+    }
+
+    private func syncPiles(with ledges: [SnowLedge], dt: CGFloat) -> CGFloat {
+        var seen = Set<String>()
+        var strongestSwipeVx: CGFloat = 0
+
+        var uniqueLedges = [SnowLedge]()
+        var uniqueIdx = [String: Int]()
+        for l in ledges {
+            if let idx = uniqueIdx[l.id] { uniqueLedges[idx] = l }
+            else { uniqueIdx[l.id] = uniqueLedges.count; uniqueLedges.append(l) }
+        }
+        for ledge in uniqueLedges {
+            let rawRect = ledge.rect
+            guard rawRect.width >= 26 && rawRect.height >= 20 && rawRect.minY > 24 else { continue }
+            seen.insert(ledge.id)
+            let targetScale: CGFloat = ledge.isHovered ? max(1.0, ledge.hoverScale) : 1.0
+            let count = max(8, Int(ceil(rawRect.width / binWidth)))
+
+            if var existing = pilesByID[ledge.id] {
+                let prevVis = existing.visualRect
+                let scaleAlpha = min(1.0, dt * 16.0)
+                let newScale = existing.currentScale + (targetScale - existing.currentScale) * scaleAlpha
+                let newVis = scaledRect(rawRect, scale: newScale)
+
+                let dx = newVis.midX - prevVis.midX
+                let dy = newVis.minY - prevVis.minY
+                let dw = newVis.width - prevVis.width
+                let safeDt = max(0.010, dt)
+                let instVx = abs(dx) < 420 ? (dx / safeDt) : 0
+                let instVy = abs(dy) < 420 ? (dy / safeDt) : 0
+                let accelX = (instVx - existing.vx) / safeDt
+                let smoothedVx = existing.vx * 0.42 + instVx * 0.58
+                let smoothedVy = existing.vy * 0.42 + instVy * 0.58
+
+                if existing.bins.count != count {
+                    existing.bins = resample(existing.bins, to: count)
+                }
+
+                let n = existing.bins.count
+                var bins = existing.bins
+
+                // 1. Vertical or horizontal layout shift (smooth or sudden when switching movies/shows)
+                let isButtonVertSlide = !ledge.isScrolling && abs(dy) >= 1.2
+                let isBigHorizontalJump = !ledge.isScrolling && (abs(dx) >= 6.0 || abs(dw) >= 10.0)
+                if isButtonVertSlide || isBigHorizontalJump {
+                    let dropFrac: CGFloat = abs(dy) >= 5.0 ? 0.52 : (isButtonVertSlide ? 0.24 : 0.34)
+                    for i in 0..<n where bins[i] > 0.45 && shedParticles.count < 110 {
+                        let spawnProb: CGFloat = abs(dy) >= 5.0 ? 0.52 : (isButtonVertSlide ? 0.26 : 0.38)
+                        if CGFloat.random(in: 0...1) < spawnProb {
+                            let lost = bins[i] * CGFloat.random(in: (dropFrac * 0.7)...min(0.92, dropFrac * 1.25))
+                            bins[i] = max(0, bins[i] - lost)
+                            let lx = (CGFloat(i) + 0.5) * (prevVis.width / CGFloat(n))
+                            let sx = prevVis.minX + lx
+                            let sy = rimY(for: prevVis, cornerRadius: ledge.cornerRadius * existing.currentScale, atLocalX: lx) - bins[i] * 0.35
+                            // Moving DOWN -> snow stays at old higher Y and cascades downward under gravity;
+                            // Moving UP -> snow pops upward slightly before falling back down!
+                            let launchVy: CGFloat = dy > 0
+                                ? CGFloat.random(in: 4...24)
+                                : (dy < 0 ? CGFloat.random(in: -78 ... -24) : CGFloat.random(in: -22...10))
+                            let launchVx: CGFloat = max(-110, min(110, -dx * 1.4)) + CGFloat.random(in: -26...26)
+                            shedParticles.append(ShedParticle(
+                                x: sx,
+                                y: sy,
+                                vx: launchVx,
+                                vy: launchVy,
+                                radius: CGFloat.random(in: 1.5...2.9),
+                                life: 0,
+                                maxLife: CGFloat.random(in: 0.90...1.65),
+                                isWaterDrop: false
+                            ))
+                        }
+                    }
+                } else {
+                    // 2. Smooth hover expansion/contraction (subtle real toss on hover-in, gentle fall on hover-out)
+                    if abs(dy) >= 0.14 || abs(dw) >= 0.25 {
+                        let liftMag = min(1.0, (abs(instVy) / 55.0) + (abs(dw) / (safeDt * 90.0)))
+                        if dy < -0.14 {
+                            // Hovering ON lifts rim upward -> pops light powder off the crest
+                            for i in 0..<n where bins[i] > 0.75 && shedParticles.count < 110 {
+                                if CGFloat.random(in: 0...1) < 0.08 * liftMag {
+                                    let lost = min(bins[i], CGFloat.random(in: 0.35...0.95))
+                                    bins[i] = max(0, bins[i] - lost)
+                                    let lx = (CGFloat(i) + 0.5) * (newVis.width / CGFloat(n))
+                                    let sx = newVis.minX + lx
+                                    let sy = rimY(for: newVis, cornerRadius: ledge.cornerRadius * newScale, atLocalX: lx) - bins[i] * 0.4
+                                    let edgeBias: CGFloat = (lx / max(1, newVis.width) - 0.5) * 42.0
+                                    shedParticles.append(ShedParticle(
+                                        x: sx,
+                                        y: sy,
+                                        vx: edgeBias + CGFloat.random(in: -14...14),
+                                        vy: CGFloat.random(in: -44 ... -16),
+                                        radius: CGFloat.random(in: 1.3...2.3),
+                                        life: 0,
+                                        maxLife: CGFloat.random(in: 0.75...1.30),
+                                        isWaterDrop: false
+                                    ))
+                                }
+                            }
+                        } else if dy > 0.14 {
+                            // Hovering OFF drops rim downward -> a few flakes detach at old higher rim and fall down
+                            for i in 0..<n where bins[i] > 0.75 && shedParticles.count < 110 {
+                                if CGFloat.random(in: 0...1) < 0.07 * liftMag {
+                                    let lost = min(bins[i], CGFloat.random(in: 0.30...0.85))
+                                    bins[i] = max(0, bins[i] - lost)
+                                    let lx = (CGFloat(i) + 0.5) * (prevVis.width / CGFloat(n))
+                                    let sx = prevVis.minX + lx
+                                    let sy = rimY(for: prevVis, cornerRadius: ledge.cornerRadius * existing.currentScale, atLocalX: lx)
+                                    shedParticles.append(ShedParticle(
+                                        x: sx,
+                                        y: sy,
+                                        vx: CGFloat.random(in: -12...12),
+                                        vy: CGFloat.random(in: 4...18),
+                                        radius: CGFloat.random(in: 1.3...2.2),
+                                        life: 0,
+                                        maxLife: CGFloat.random(in: 0.70...1.25),
+                                        isWaterDrop: false
+                                    ))
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Horizontal swipe / slide inertia (applies to swiping thumbnails AND sliding buttons!)
+                    if abs(smoothedVx) > 22 || abs(accelX) > 240 {
+                        if ledge.isScrolling && abs(smoothedVx) > abs(strongestSwipeVx) { strongestSwipeVx = smoothedVx }
+                        let intensity = min(1.0, (abs(smoothedVx) / 480.0) + (abs(accelX) / 3600.0))
+                        var shifted = bins
+                        let shiftWeight = min(0.32, intensity * 0.24)
+                        if smoothedVx > 0 {
+                            for i in 0..<(n - 1) {
+                                let move = bins[i + 1] * shiftWeight
+                                shifted[i] += move
+                                shifted[i + 1] -= move
+                            }
+                        } else {
+                            for i in stride(from: n - 1, through: 1, by: -1) {
+                                let move = bins[i - 1] * shiftWeight
+                                shifted[i] += move
+                                shifted[i - 1] -= move
+                            }
+                        }
+                        let shedChance = min(0.75, intensity * 0.65)
+                        for i in 0..<n where shifted[i] > 0.65 && shedParticles.count < 110 {
+                            if CGFloat.random(in: 0...1) < shedChance * 0.16 {
+                                let lost = min(shifted[i], CGFloat.random(in: 0.55...1.45) * (0.45 + intensity))
+                                shifted[i] = max(0, shifted[i] - lost)
+                                let lx = (CGFloat(i) + 0.5) * (newVis.width / CGFloat(n))
+                                let sx = newVis.minX + lx
+                                let sy = rimY(for: newVis, cornerRadius: ledge.cornerRadius * newScale, atLocalX: lx) - shifted[i] * 0.5
+                                shedParticles.append(ShedParticle(
+                                    x: sx,
+                                    y: sy,
+                                    vx: smoothedVx * CGFloat.random(in: 0.22...0.48) + CGFloat.random(in: -22...22),
+                                    vy: CGFloat.random(in: -28 ... -6),
+                                    radius: CGFloat.random(in: 1.5...2.8),
+                                    life: 0,
+                                    maxLife: CGFloat.random(in: 0.85...1.55),
+                                    isWaterDrop: false
+                                ))
+                            }
+                        }
+                        bins = shifted
+                    }
+                }
+
+                existing.ledge = ledge
+                existing.currentScale = newScale
+                existing.visualRect = newVis
+                existing.bins = bins
+                existing.vx = smoothedVx
+                existing.vy = smoothedVy
+                existing.missingFrames = 0
+                pilesByID[ledge.id] = existing
+            } else {
+                let vis = scaledRect(rawRect, scale: targetScale)
+                pilesByID[ledge.id] = LedgePile(
+                    ledge: ledge,
+                    currentScale: targetScale,
+                    visualRect: vis,
+                    bins: Array(repeating: 0, count: count)
+                )
+            }
+        }
+
+        // 18-frame grace window so SwiftUI button transitions never randomly erase accumulated snow
+        for key in Array(pilesByID.keys) where !seen.contains(key) {
+            pilesByID[key]?.missingFrames += 1
+            if (pilesByID[key]?.missingFrames ?? 0) > 18 {
+                pilesByID.removeValue(forKey: key)
+            }
+        }
+        return strongestSwipeVx
+    }
+
+    func step(now: Date, size: CGSize, ledges: [SnowLedge]) {
+        guard size.width > 40, size.height > 40 else { return }
+        canvasSize = size
+        let dt: CGFloat
+        if let lastTick {
+            dt = CGFloat(min(0.05, max(0.004, now.timeIntervalSince(lastTick))))
+        } else {
+            dt = 1.0 / 60.0
+        }
+        lastTick = now
+        elapsed += dt
+
+        let targetCount = 128
+        if flakes.isEmpty {
+            flakes = (0..<targetCount).map { _ in spawnFlake(in: size, randomY: true) }
+        }
+        let swipeGust = syncPiles(with: ledges, dt: dt)
+        let activeIDs = Array(pilesByID.keys)
+        let globalWind = sin(elapsed * 0.34) * 14.0 + sin(elapsed * 0.87) * 5.5
+
+        // 1. Advance falling snowflakes & collide against live scaled visualRects
+        for i in flakes.indices {
+            var f = flakes[i]
+            let prevY = f.y
+            let windScale: CGFloat = f.depth == 0 ? 0.55 : (f.depth == 1 ? 1.0 : 1.35)
+            let localDrift = cos(elapsed * f.swayFreq + f.phase) * f.swayAmp
+            let wake: CGFloat = (abs(swipeGust) > 30 && f.y > size.height * 0.50) ? (swipeGust * 0.14 * windScale) : 0
+            f.x += (globalWind * windScale + localDrift + wake) * dt
+            f.y += f.vy * dt
+
+            if f.x < -28 { f.x = size.width + 24 }
+            else if f.x > size.width + 28 { f.x = -24 }
+
+            var collided = false
+            if f.depth == 1 {
+                for id in activeIDs {
+                    guard var pile = pilesByID[id], pile.missingFrames == 0 else { continue }
+                    let rect = pile.visualRect
+                    guard rect.maxX > 0 && rect.minX < size.width else { continue }
+                    let inset: CGFloat = min(5.0, rect.width * 0.10)
+                    guard f.x >= rect.minX + inset && f.x <= rect.maxX - inset else { continue }
+                    let lx = f.x - rect.minX
+                    let bin = min(pile.bins.count - 1, max(0, Int(lx / (rect.width / CGFloat(pile.bins.count)))))
+                    let surfaceY = rimY(for: rect, cornerRadius: pile.ledge.cornerRadius * pile.currentScale, atLocalX: lx) - pile.bins[bin]
+                    if prevY <= surfaceY + 4.5 && f.y >= surfaceY - 1.5 {
+                        let deposit = f.radius * 0.58
+                        pile.bins[bin] += deposit
+                        if bin > 0 { pile.bins[bin - 1] += deposit * 0.48 }
+                        if bin + 1 < pile.bins.count { pile.bins[bin + 1] += deposit * 0.48 }
+                        pilesByID[id] = pile
+                        collided = true
+                        break
+                    }
+                }
+            }
+
+            if collided || f.y > size.height + 14 {
+                flakes[i] = spawnFlake(in: size, randomY: false)
+            } else {
+                flakes[i] = f
+            }
+        }
+
+        // 2. Angle-of-repose settling, gentle equilibrium melt, and edge dripping/clump shedding
+        for id in activeIDs {
+            guard var pile = pilesByID[id] else { continue }
+            let rect = pile.visualRect
+            let n = pile.bins.count
+            guard n >= 4 else { continue }
+            let maxCap: CGFloat = pile.ledge.isScrolling ? 7.8 : (rect.width > 70 ? 7.2 : 5.2)
+            var next = pile.bins
+
+            for b in 0..<n {
+                if next[b] > maxCap * 0.55 {
+                    next[b] = max(0, next[b] - 0.022 * dt)
+                }
+                if b + 1 < n {
+                    let diff = next[b] - next[b + 1]
+                    if abs(diff) > 0.80 {
+                        let transfer = (diff - (diff > 0 ? 0.80 : -0.80)) * 0.28
+                        next[b] -= transfer
+                        next[b + 1] += transfer
+                    }
+                }
+                let lx = (CGFloat(b) + 0.5) * (rect.width / CGFloat(n))
+                let edgeDist = min(lx, rect.width - lx)
+                let shoulderSlope: CGFloat = pile.ledge.isScrolling ? 0.65 : 0.50
+                let shoulderLimit = min(maxCap, max(0.0, (edgeDist - 2.5) * shoulderSlope))
+                if next[b] > shoulderLimit {
+                    let overflow = next[b] - shoulderLimit
+                    next[b] = shoulderLimit
+                    if overflow > 0.24 && shedParticles.count < 110 && rect.maxX > 0 && rect.minX < size.width {
+                        let isLeft = lx < rect.width * 0.5
+                        let dropX = rect.minX + lx
+                        let dropY = rimY(for: rect, cornerRadius: pile.ledge.cornerRadius * pile.currentScale, atLocalX: lx) + 1.0
+                        let isWater = CGFloat.random(in: 0...1) < 0.38
+                        shedParticles.append(ShedParticle(
+                            x: dropX,
+                            y: dropY,
+                            vx: (isLeft ? -1 : 1) * CGFloat.random(in: 4...14) + globalWind * 0.15 + pile.vx * 0.25,
+                            vy: CGFloat.random(in: 6...20),
+                            radius: isWater ? CGFloat.random(in: 1.2...1.8) : CGFloat.random(in: 1.5...2.4),
+                            life: 0,
+                            maxLife: CGFloat.random(in: 0.75...1.35),
+                            isWaterDrop: isWater
+                        ))
+                    }
+                }
+            }
+            pile.bins = next
+            pilesByID[id] = pile
+        }
+
+        // 3. Advance falling clumps & droplets under gravity
+        var alive = [ShedParticle]()
+        alive.reserveCapacity(shedParticles.count)
+        for var p in shedParticles {
+            p.life += dt
+            if p.life < p.maxLife && p.y < size.height + 16 {
+                p.vx *= max(0.88, 1.0 - 1.2 * dt)
+                p.vy += (p.isWaterDrop ? 230.0 : 155.0) * dt
+                p.x += (p.vx + globalWind * 0.15) * dt
+                p.y += p.vy * dt
+                alive.append(p)
+            }
+        }
+        shedParticles = alive
+    }
+}
+
+struct WinterSnowOverlay: View {
+    let ledgeBox: SnowLedgeBox
+    let enabled: Bool
+
+    static var isWinterDate: Bool {
+        let comps = Calendar.current.dateComponents([.month, .day], from: Date())
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        return m == 12 || (m == 1 && d <= 7)
+    }
+
+    @State private var engine = SnowPhysicsEngine()
+
+    var body: some View {
+        Group {
+            if enabled {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                    Canvas { ctx, size in
+                        engine.step(now: timeline.date, size: size, ledges: ledgeBox.ledges)
+
+                        for f in engine.flakes {
+                            let center = CGPoint(x: f.x, y: f.y)
+                            let outerR = f.depth == 2 ? (f.radius * 1.45) : (f.radius * 1.2)
+                            let grad = Gradient(stops: [
+                                .init(color: .white.opacity(f.alpha), location: 0.0),
+                                .init(color: Color(red: 0.91, green: 0.96, blue: 1.0).opacity(f.alpha * 0.58), location: 0.52),
+                                .init(color: .white.opacity(0.0), location: 1.0)
+                            ])
+                            let rect = CGRect(x: center.x - outerR, y: center.y - outerR, width: outerR * 2, height: outerR * 2)
+                            ctx.fill(Path(ellipseIn: rect), with: .radialGradient(grad, center: center, startRadius: 0, endRadius: outerR))
+                        }
+
+                        for pile in engine.pilesByID.values where pile.missingFrames == 0 {
+                            let rect = pile.visualRect
+                            guard rect.maxX > -10 && rect.minX < size.width + 10 else { continue }
+                            let bins = pile.bins
+                            let maxH = bins.max() ?? 0
+                            guard maxH >= 0.30 else { continue }
+                            let step = rect.width / CGFloat(bins.count)
+                            let effCorner = pile.ledge.cornerRadius * pile.currentScale
+
+                            var topPts = [CGPoint]()
+                            var botPts = [CGPoint]()
+                            topPts.reserveCapacity(bins.count)
+                            botPts.reserveCapacity(bins.count)
+
+                            for i in 0..<bins.count {
+                                let lx = (CGFloat(i) + 0.5) * step
+                                let x = rect.minX + lx
+                                let base = engine.rimY(for: rect, cornerRadius: effCorner, atLocalX: lx)
+                                let h = bins[i]
+                                topPts.append(CGPoint(x: x, y: base - h))
+                                botPts.append(CGPoint(x: x, y: base + min(1.8, h * 0.35)))
+                            }
+                            guard topPts.count >= 3 else { continue }
+
+                            var snowPath = Path()
+                            snowPath.move(to: botPts[0])
+                            snowPath.addLine(to: topPts[0])
+                            for i in 1..<topPts.count {
+                                let prev = topPts[i - 1]
+                                let cur = topPts[i]
+                                let mid = CGPoint(x: (prev.x + cur.x) * 0.5, y: (prev.y + cur.y) * 0.5)
+                                snowPath.addQuadCurve(to: mid, control: prev)
+                            }
+                            if let lastTop = topPts.last { snowPath.addLine(to: lastTop) }
+                            if let lastBot = botPts.last { snowPath.addLine(to: lastBot) }
+                            for i in stride(from: botPts.count - 2, through: 0, by: -1) {
+                                let prev = botPts[i + 1]
+                                let cur = botPts[i]
+                                let mid = CGPoint(x: (prev.x + cur.x) * 0.5, y: (prev.y + cur.y) * 0.5)
+                                snowPath.addQuadCurve(to: mid, control: prev)
+                            }
+                            snowPath.closeSubpath()
+
+                            let topY = rect.minY - maxH
+                            let botY = rect.minY + 3.0
+
+                            ctx.drawLayer { layer in
+                                layer.addFilter(.shadow(color: .black.opacity(0.32), radius: 2.2, x: 0, y: 1.5))
+                                layer.fill(
+                                    snowPath,
+                                    with: .linearGradient(
+                                        Gradient(stops: [
+                                            .init(color: .white.opacity(0.95), location: 0.0),
+                                            .init(color: Color(red: 0.92, green: 0.95, blue: 0.99).opacity(0.90), location: 0.55),
+                                            .init(color: Color(red: 0.78, green: 0.85, blue: 0.94).opacity(0.76), location: 1.0)
+                                        ]),
+                                        startPoint: CGPoint(x: rect.midX, y: topY),
+                                        endPoint: CGPoint(x: rect.midX, y: botY)
+                                    )
+                                )
+                            }
+                            ctx.stroke(snowPath, with: .color(.white.opacity(0.45)), lineWidth: 0.6)
+                        }
+
+                        for p in engine.shedParticles {
+                            let fade = max(0.0, 1.0 - (p.life / p.maxLife))
+                            if p.isWaterDrop {
+                                let r = p.radius
+                                let dropRect = CGRect(x: p.x - r * 0.8, y: p.y - r * 1.4, width: r * 1.6, height: r * 2.8)
+                                ctx.fill(Path(ellipseIn: dropRect), with: .color(Color(red: 0.84, green: 0.93, blue: 1.0).opacity(0.68 * fade)))
+                            } else {
+                                let r = p.radius * 1.25
+                                let c = CGPoint(x: p.x, y: p.y)
+                                let grad = Gradient(colors: [.white.opacity(0.88 * fade), .white.opacity(0.0)])
+                                ctx.fill(
+                                    Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
+                                    with: .radialGradient(grad, center: c, startRadius: 0, endRadius: r)
+                                )
+                            }
+                        }
+                    }
+                }
+                .onDisappear { engine.reset() }
+            }
+        }
+        .allowsHitTesting(false)
+        .onChange(of: enabled) { _, isOn in
+            if !isOn { engine.reset() }
+        }
+    }
+}
+
+// MARK: - 31. Pure-Swift DLNA / UPnP Smart TV Casting (SSDP + SOAP AVTransport)
+
+struct DiscoveredDLNADevice: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let avTransportURL: URL
+    let renderingControlURL: URL?
+}
+
+@MainActor
+final class DLNACastEngine: ObservableObject {
+    @Published private(set) var devices: [DiscoveredDLNADevice] = []
+    @Published private(set) var activeDeviceName: String = ""
+    @Published private(set) var isActive: Bool = false
+
+    var onTimeUpdate: ((Double, Bool) -> Void)?
+    var onEnded: (() -> Void)?
+    var onStatusToast: ((String) -> Void)?
+    var onDevicesChanged: (() -> Void)?
+
+    private let httpServer = LocalMediaHTTPServer()
+    private var discoveryTask: Task<Void, Never>?
+    private var castTask: Task<Void, Never>?
+    private var pollTask: Task<Void, Never>?
+    private var remuxProcess: Process?
+    private var tempDir: URL?
+    private var activeDevice: DiscoveredDLNADevice?
+    private var streamStartOffset = 0.0
+    private(set) var currentTime = 0.0
+
+    func startDiscovery() {
+        stopDiscovery()
+        discoveryTask = Task(priority: .utility) { [weak self] in
+            let found = await Self.discoverSSDPDevices()
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self else { return }
+                self.devices = found
+                self.onDevicesChanged?()
+            }
+        }
+    }
+
+    func stopDiscovery() {
+        discoveryTask?.cancel()
+        discoveryTask = nil
+    }
+
+    private static func discoverSSDPDevices() async -> [DiscoveredDLNADevice] {
+        let locations: [URL] = await Task.detached(priority: .utility) { () -> [URL] in
+            let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else { return [] }
+            defer { close(fd) }
+
+            var reuse: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            var tv = timeval(tv_sec: 1, tv_usec: 600_000)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_port = UInt16(1900).bigEndian
+            _ = "239.255.255.250".withCString { inet_pton(AF_INET, $0, &dst.sin_addr) }
+
+            let query = [
+                "M-SEARCH * HTTP/1.1",
+                "HOST: 239.255.255.250:1900",
+                "MAN: \"ssdp:discover\"",
+                "MX: 2",
+                "ST: urn:schemas-upnp-org:service:AVTransport:1",
+                "", ""
+            ].joined(separator: "\r\n")
+
+            let payload = Data(query.utf8)
+            for _ in 0..<2 {
+                payload.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    withUnsafePointer(to: &dst) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            _ = sendto(fd, base, payload.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
+                }
+            }
+
+            var seen = Set<String>()
+            var urls = [URL]()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let deadline = Date().addingTimeInterval(2.4)
+            while Date() < deadline {
+                let n = recv(fd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                let text = String(decoding: buf[0..<n], as: UTF8.self)
+                for line in text.components(separatedBy: "\r\n") {
+                    if line.lowercased().hasPrefix("location:") {
+                        let raw = line.dropFirst(9).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if seen.insert(raw).inserted, let u = URL(string: raw) {
+                            urls.append(u)
+                        }
+                    }
+                }
+            }
+            return urls
+        }.value
+
+        var results = [DiscoveredDLNADevice]()
+        for loc in locations {
+            guard !Task.isCancelled,
+                  let (data, resp) = try? await URLSession.shared.data(from: loc),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let xml = String(data: data, encoding: .utf8) else { continue }
+            guard let parsed = parseDeviceXML(xml, baseURL: loc) else { continue }
+            if !results.contains(where: { $0.id == parsed.id }) {
+                results.append(parsed)
+            }
+        }
+        return results.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private static func parseDeviceXML(_ xml: String, baseURL: URL) -> DiscoveredDLNADevice? {
+        let name = xml.firstMatch(of: /(?is)<friendlyName>([^<]+)<\/friendlyName>/)
+            .map { String($0.1).trimmingCharacters(in: .whitespacesAndNewlines) }
+            ?? (baseURL.host ?? "Smart TV")
+
+        var avURL: URL?
+        var rcURL: URL?
+        for m in xml.matches(of: /(?is)<service>(.*?)<\/service>/) {
+            let block = String(m.1)
+            guard let ctrl = block.firstMatch(of: /(?is)<controlURL>([^<]+)<\/controlURL>/)
+                .map({ String($0.1).trimmingCharacters(in: .whitespacesAndNewlines) }),
+                  let resolved = URL(string: ctrl, relativeTo: baseURL)?.absoluteURL else { continue }
+            if block.contains("AVTransport") { avURL = resolved }
+            else if block.contains("RenderingControl") { rcURL = resolved }
+        }
+        guard let avTransportURL = avURL else { return nil }
+        return DiscoveredDLNADevice(
+            id: avTransportURL.absoluteString,
+            name: name,
+            avTransportURL: avTransportURL,
+            renderingControlURL: rcURL
+        )
+    }
+
+    private static func xmlEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    private static func formatHMS(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        return String(format: "%02d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60)
+    }
+
+    private static func parseHMS(_ raw: String) -> Double? {
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        guard parts.count == 3,
+              let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2]) else { return nil }
+        return h * 3600 + m * 60 + s
+    }
+
+    @discardableResult
+    private static func sendSOAP(to url: URL, service: String, action: String, innerXML: String) async -> String? {
+        let envelope = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+          <s:Body>
+            <u:\(action) xmlns:u="urn:schemas-upnp-org:service:\(service):1">
+              \(innerXML)
+            </u:\(action)>
+          </s:Body>
+        </s:Envelope>
+        """
+        var req = URLRequest(url: url, timeoutInterval: 6)
+        req.httpMethod = "POST"
+        req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
+        req.setValue("\"urn:schemas-upnp-org:service:\(service):1#\(action)\"", forHTTPHeaderField: "SOAPACTION")
+        req.httpBody = Data(envelope.utf8)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func cast(to device: DiscoveredDLNADevice,
+              mediaURL: URL,
+              title: String,
+              videoCodec: String,
+              audioCodec: String,
+              audioFFIndex: Int?,
+              forceAudioRemux: Bool = false,
+              startSeconds: Double) {
+        stop(stopReceiver: false)
+        activeDevice = device
+        activeDeviceName = device.name
+        isActive = true
+        currentTime = max(0, startSeconds)
+        streamStartOffset = 0
+        onStatusToast?("Connecting to \(device.name)…")
+
+        castTask = Task { [weak self] in
+            guard let self else { return }
+            let streamURLString: String
+            let mimeType: String
+
+            if !mediaURL.isFileURL {
+                streamURLString = mediaURL.absoluteString
+                mimeType = "video/mp4"
+            } else {
+                let ext = mediaURL.pathExtension.lowercased()
+                let vCodec = videoCodec.lowercased()
+                let aCodec = audioCodec.lowercased()
+                let directOK = !forceAudioRemux
+                    && ["mp4", "m4v", "mkv", "mov", "ts", "m2ts"].contains(ext)
+                    && ["h264", "avc", "hevc", "h265", ""].contains(vCodec)
+                    && ["aac", "ac3", "eac3", "mp3", ""].contains(aCodec)
+
+                if directOK {
+                    let fname = "dlna.\(ext)"
+                    guard let base = await self.httpServer.start(directory: nil, directFile: mediaURL, directName: fname),
+                          !Task.isCancelled else { return }
+                    streamURLString = base.appendingPathComponent(fname).absoluteString
+                    mimeType = ext == "mkv" ? "video/x-matroska" : (ext == "ts" || ext == "m2ts" ? "video/mp2t" : "video/mp4")
+                } else {
+                    let dir = cache.appendingPathComponent("dlna-\(UUID().uuidString)", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    self.tempDir = dir
+                    guard let base = await self.httpServer.start(directory: dir, directFile: nil),
+                          !Task.isCancelled else { return }
+
+                    let outTS = dir.appendingPathComponent("stream.ts")
+                    let seekStart = max(0, startSeconds)
+                    self.streamStartOffset = seekStart > 1.0 ? seekStart : 0
+                    var args = ["-nostdin", "-v", "error", "-y", "-drc_scale", "0"]
+                    if self.streamStartOffset > 0 { args.append(contentsOf: ["-ss", String(format: "%.2f", self.streamStartOffset)]) }
+                    args.append(contentsOf: ["-i", mediaURL.path, "-map", "0:v:0", "-map", audioFFIndex.map { "0:\($0)" } ?? "0:a:0?", "-sn", "-dn"])
+                    if vCodec == "h264" || vCodec == "avc" || vCodec == "hevc" || vCodec == "h265" {
+                        args.append(contentsOf: ["-c:v", "copy"])
+                    } else {
+                        args.append(contentsOf: ["-c:v", "h264_videotoolbox", "-b:v", "14M"])
+                    }
+                    if ["aac", "ac3", "eac3"].contains(aCodec) {
+                        args.append(contentsOf: ["-c:a", "copy"])
+                    } else {
+                        args.append(contentsOf: ["-c:a", "aac", "-b:a", "384k", "-ac", "2"])
+                    }
+                    args.append(contentsOf: ["-f", "mpegts", outTS.path])
+
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                    proc.qualityOfService = .userInitiated
+                    proc.arguments = args
+                    proc.standardOutput = FileHandle.nullDevice
+                    proc.standardError = FileHandle.nullDevice
+                    do { try proc.run() } catch {
+                        self.onStatusToast?("Could not start DLNA stream")
+                        self.stop(stopReceiver: false)
+                        return
+                    }
+                    self.remuxProcess = proc
+                    for _ in 0..<30 {
+                        if Task.isCancelled { return }
+                        if let sz = (try? FileManager.default.attributesOfItem(atPath: outTS.path)[.size] as? NSNumber)?.intValue, sz > 256_000 {
+                            break
+                        }
+                        try? await Task.sleep(for: .milliseconds(150))
+                    }
+                    streamURLString = base.appendingPathComponent("stream.ts").absoluteString
+                    mimeType = "video/mp2t"
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            let didl = """
+            <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
+              <item id="0" parentID="-1" restricted="1">
+                <dc:title>\(Self.xmlEscape(title))</dc:title>
+                <upnp:class>object.item.videoItem.movie</upnp:class>
+                <res protocolInfo="http-get:*:\(mimeType):DLNA.ORG_OP=01;DLNA.ORG_CI=0">\(Self.xmlEscape(streamURLString))</res>
+              </item>
+            </DIDL-Lite>
+            """
+            let setBody = "<InstanceID>0</InstanceID><CurrentURI>\(Self.xmlEscape(streamURLString))</CurrentURI><CurrentURIMetaData>\(Self.xmlEscape(didl))</CurrentURIMetaData>"
+            let okSet = await Self.sendSOAP(to: device.avTransportURL, service: "AVTransport", action: "SetAVTransportURI", innerXML: setBody)
+            guard okSet != nil, !Task.isCancelled else {
+                self.onStatusToast?("TV rejected DLNA stream")
+                self.stop(stopReceiver: false)
+                return
+            }
+            _ = await Self.sendSOAP(to: device.avTransportURL, service: "AVTransport", action: "Play", innerXML: "<InstanceID>0</InstanceID><Speed>1</Speed>")
+            if self.streamStartOffset == 0 && startSeconds > 2.0 {
+                try? await Task.sleep(for: .milliseconds(700))
+                self.seek(to: startSeconds)
+            }
+            self.onStatusToast?("Casting to \(device.name)")
+            self.startPolling(device: device)
+        }
+    }
+
+    private func startPolling(device: DiscoveredDLNADevice) {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            var sawPlaying = false
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard let self, !Task.isCancelled, self.isActive else { break }
+                async let posXML = Self.sendSOAP(to: device.avTransportURL, service: "AVTransport", action: "GetPositionInfo", innerXML: "<InstanceID>0</InstanceID>")
+                async let stateXML = Self.sendSOAP(to: device.avTransportURL, service: "AVTransport", action: "GetTransportInfo", innerXML: "<InstanceID>0</InstanceID>")
+                let (pResp, sResp) = await (posXML, stateXML)
+                guard !Task.isCancelled, self.isActive else { break }
+
+                var isPaused = false
+                if let sResp, let m = sResp.firstMatch(of: /(?is)<CurrentTransportState>([^<]+)<\/CurrentTransportState>/) {
+                    let st = String(m.1).uppercased()
+                    if st == "PLAYING" { sawPlaying = true }
+                    else if st == "PAUSED_PLAYBACK" { isPaused = true }
+                    else if st == "STOPPED" && sawPlaying {
+                        self.onEnded?()
+                        break
+                    }
+                }
+                if let pResp, let m = pResp.firstMatch(of: /(?is)<RelTime>([^<]+)<\/RelTime>/),
+                   let rel = Self.parseHMS(String(m.1)) {
+                    self.currentTime = max(0, self.streamStartOffset + rel)
+                    self.onTimeUpdate?(self.currentTime, isPaused)
+                }
+            }
+        }
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard let dev = activeDevice else { return }
+        let action = paused ? "Pause" : "Play"
+        let body = paused ? "<InstanceID>0</InstanceID>" : "<InstanceID>0</InstanceID><Speed>1</Speed>"
+        Task { _ = await Self.sendSOAP(to: dev.avTransportURL, service: "AVTransport", action: action, innerXML: body) }
+    }
+
+    func seek(to seconds: Double) {
+        guard let dev = activeDevice else { return }
+        currentTime = max(0, seconds)
+        let target = Self.formatHMS(max(0, currentTime - streamStartOffset))
+        Task {
+            _ = await Self.sendSOAP(
+                to: dev.avTransportURL,
+                service: "AVTransport",
+                action: "Seek",
+                innerXML: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(target)</Target>"
+            )
+        }
+    }
+
+    func setVolume(_ level: Double, muted: Bool) {
+        guard let rc = activeDevice?.renderingControlURL else { return }
+        let vol = Int((min(1.0, max(0.0, level)) * 100.0).rounded())
+        Task {
+            _ = await Self.sendSOAP(
+                to: rc,
+                service: "RenderingControl",
+                action: "SetMute",
+                innerXML: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>\(muted ? 1 : 0)</DesiredMute>"
+            )
+            _ = await Self.sendSOAP(
+                to: rc,
+                service: "RenderingControl",
+                action: "SetVolume",
+                innerXML: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(vol)</DesiredVolume>"
+            )
+        }
+    }
+
+    func stop(stopReceiver: Bool = true) {
+        castTask?.cancel()
+        castTask = nil
+        pollTask?.cancel()
+        pollTask = nil
+        if stopReceiver, let dev = activeDevice {
+            let url = dev.avTransportURL
+            Task { _ = await Self.sendSOAP(to: url, service: "AVTransport", action: "Stop", innerXML: "<InstanceID>0</InstanceID>") }
+        }
+        httpServer.stop()
+        if let proc = remuxProcess {
+            if proc.isRunning { proc.terminate() }
+            remuxProcess = nil
+        }
+        if let dir = tempDir {
+            try? FileManager.default.removeItem(at: dir)
+            tempDir = nil
+        }
+        activeDevice = nil
+        isActive = false
+        activeDeviceName = ""
+    }
+}
+
+// MARK: - 32. Native macOS Trackpad Two-Finger Swipe Right to Go Back
+
+struct SwipeBackGestureMonitor: NSViewRepresentable {
+    let onBack: () -> Void
+
+    final class MonitorView: NSView {
+        var onBack: (() -> Void)?
+        private var monitor: Any?
+        private var accumX: CGFloat = 0
+        private var accumY: CGFloat = 0
+        private var triggered = false
+        private var blockedByHorizontalScroll = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                removeMonitor()
+            } else {
+                installMonitor()
+            }
+        }
+
+        private func isOverScrolledHorizontalRow(in win: NSWindow, at pt: NSPoint) -> Bool {
+            var cur = win.contentView?.hitTest(pt)
+            while let v = cur {
+                if let sv = v as? NSScrollView, let doc = sv.documentView {
+                    let clip = sv.contentView.bounds
+                    if doc.bounds.width > clip.width + 6 && clip.origin.x > 4 {
+                        return true
+                    }
+                }
+                cur = v.superview
+            }
+            return false
+        }
+
+        private func installMonitor() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .swipe]) { [weak self] event in
+                guard let self, let win = self.window, event.windowNumber == win.windowNumber, win.sheets.isEmpty else {
+                    return event
+                }
+                if event.type == .swipe {
+                    if event.deltaX > 0 {
+                        DispatchQueue.main.async { self.onBack?() }
+                        return nil
+                    }
+                    return event
+                }
+                guard event.hasPreciseScrollingDeltas, event.momentumPhase == [] else { return event }
+                switch event.phase {
+                case .began:
+                    self.accumX = 0
+                    self.accumY = 0
+                    self.triggered = false
+                    self.blockedByHorizontalScroll = self.isOverScrolledHorizontalRow(in: win, at: event.locationInWindow)
+                case .changed:
+                    guard !self.triggered && !self.blockedByHorizontalScroll else { break }
+                    let physicalDX = event.isDirectionInvertedFromDevice ? event.scrollingDeltaX : -event.scrollingDeltaX
+                    self.accumX += physicalDX
+                    self.accumY += event.scrollingDeltaY
+                    if self.accumX >= 70 && abs(self.accumX) > abs(self.accumY) * 1.65 {
+                        self.triggered = true
+                        DispatchQueue.main.async { self.onBack?() }
+                    }
+                case .ended, .cancelled:
+                    self.accumX = 0
+                    self.accumY = 0
+                    self.triggered = false
+                    self.blockedByHorizontalScroll = false
+                default:
+                    break
+                }
+                return event
+            }
+        }
+
+        private func removeMonitor() {
+            if let m = monitor {
+                NSEvent.removeMonitor(m)
+                monitor = nil
+            }
+        }
+
+        deinit {
+            removeMonitor()
+        }
+    }
+
+    func makeNSView(context: Context) -> MonitorView {
+        let v = MonitorView(frame: .zero)
+        v.onBack = onBack
+        return v
+    }
+
+    func updateNSView(_ nsView: MonitorView, context: Context) {
+        nsView.onBack = onBack
     }
 }

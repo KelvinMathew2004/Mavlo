@@ -227,7 +227,7 @@ struct PlayTriangleShape: Shape {
     }
 }
 
-/// Animated rising liquid surface used to fill the hollow glass Mavlo play-triangle tube on app launch.
+/// High-resolution smooth curved liquid surface used to fill the hollow glass Mavlo play-triangle tube.
 private struct LiquidWaveShape: Shape {
     var progress: CGFloat
     var phase: CGFloat
@@ -242,30 +242,41 @@ private struct LiquidWaveShape: Shape {
     }
 
     func path(in rect: CGRect) -> Path {
-        let clamped = max(0, min(1.10, progress))
+        let clamped = max(0, min(1.12, progress))
         let baseY = rect.height * (1.0 - clamped)
-        let waveAmp = amplitude * (1.0 - min(1.0, max(0.0, (clamped - 0.88) / 0.18)))
+        let topDamp = 1.0 - min(1.0, max(0.0, (clamped - 0.84) / 0.20))
+        let botDamp = min(1.0, clamped / 0.12)
+        let waveAmp = amplitude * topDamp * botDamp
+        let steps = 96
+
+        var pts = [CGPoint]()
+        pts.reserveCapacity(steps + 1)
+        for i in 0...steps {
+            let norm = CGFloat(i) / CGFloat(steps)
+            let x = rect.width * norm
+            let y = baseY
+                + sin(norm * .pi * 2.3 + phase) * waveAmp
+                + cos(norm * .pi * 4.1 - phase * 1.25) * (waveAmp * 0.36)
+            pts.append(CGPoint(x: x, y: y))
+        }
+
         var path = Path()
         path.move(to: CGPoint(x: 0, y: rect.height))
-        path.addLine(to: CGPoint(x: 0, y: baseY))
-        let steps = 48
-        for i in 0...steps {
-            let x = rect.width * CGFloat(i) / CGFloat(steps)
-            let norm = x / max(1, rect.width)
-            let y = baseY
-                + sin(norm * .pi * 2.5 + phase) * waveAmp
-                + cos(norm * .pi * 4.4 - phase * 1.4) * (waveAmp * 0.45)
-            path.addLine(to: CGPoint(x: x, y: y))
+        path.addLine(to: pts[0])
+        for i in 1..<pts.count {
+            let prev = pts[i - 1]
+            let cur = pts[i]
+            let mid = CGPoint(x: (prev.x + cur.x) * 0.5, y: (prev.y + cur.y) * 0.5)
+            path.addQuadCurve(to: mid, control: prev)
         }
+        if let last = pts.last { path.addLine(to: last) }
         path.addLine(to: CGPoint(x: rect.width, y: rect.height))
         path.closeSubpath()
         return path
     }
 }
 
-/// Cinematic Mavlo launch screen: a large hollow 3D glass play-triangle tube (matching Mavlo's logo)
-/// zooms gently in while molten tangerine-orange liquid rises inside the tube to 100%, holds briefly
-/// in full 3D gloss, then fades the dark backdrop out to reveal the loaded library seamlessly.
+/// Smooth 120fps Mavlo launch screen with dual-depth rising liquid inside the hollow play-triangle tube.
 private struct LaunchSplashView: View {
     let isReady: Bool
     let onFinished: () -> Void
@@ -274,34 +285,40 @@ private struct LaunchSplashView: View {
     @State private var startDate = Date()
     @State private var revealStarted = false
     @State private var bgOpacity: Double = 1.0
-    @State private var logoScale: CGFloat = 0.84
+    @State private var logoScale: CGFloat = 0.88
     @State private var logoOpacity: Double = 1.0
 
-    private func triggerRevealIfReady(elapsed: TimeInterval) {
-        guard !revealStarted, isReady, elapsed >= 2.0 else { return }
+    private func triggerRevealIfReady() {
+        guard !revealStarted, isReady else { return }
+        let elapsed = Date().timeIntervalSince(startDate)
+        guard elapsed >= 1.95 else { return }
         revealStarted = true
-        withAnimation(.easeInOut(duration: 0.50)) {
+        withAnimation(.easeInOut(duration: 0.48)) {
             bgOpacity = 0.0
         }
-        withAnimation(.easeIn(duration: 0.44)) {
-            logoScale = 1.18
+        withAnimation(.easeIn(duration: 0.42)) {
+            logoScale = 1.14
             logoOpacity = 0.0
         }
         Task {
-            try? await Task.sleep(for: .milliseconds(520))
+            try? await Task.sleep(for: .milliseconds(500))
             onFinished()
         }
+    }
+
+    private func smoothEaseInOut(_ t: Double) -> Double {
+        let c = min(1.0, max(0.0, t))
+        return c < 0.5 ? (4.0 * c * c * c) : (1.0 - pow(-2.0 * c + 2.0, 3.0) / 2.0)
     }
 
     var body: some View {
         let isDark = (colorScheme == .dark)
         TimelineView(.animation) { timeline in
             let elapsed = max(0, timeline.date.timeIntervalSince(startDate))
-            let rawFill = min(1.0, elapsed / 1.55)
-            let easedFill = 1.0 - pow(1.0 - rawFill, 2.2)
-            let fillLevel = CGFloat(easedFill * 1.08)
-            let phase = CGFloat(elapsed * 5.6)
-            let activeScale: CGFloat = revealStarted ? logoScale : (0.84 + 0.16 * CGFloat(easedFill))
+            let easedFill = smoothEaseInOut(elapsed / 1.65)
+            let fillLevel = CGFloat(easedFill * 1.10)
+            let phase = CGFloat(elapsed * 4.4)
+            let activeScale: CGFloat = revealStarted ? logoScale : (0.88 + 0.12 * CGFloat(easedFill))
 
             let logoSize: CGFloat = 216
             let tubeWidth: CGFloat = logoSize * 0.148
@@ -314,7 +331,6 @@ private struct LaunchSplashView: View {
                     .opacity(bgOpacity)
 
                 ZStack {
-                    // 1. Hollow 3D neutral tube outline (zero bloom / zero glow)
                     PlayTriangleShape()
                         .stroke(
                             isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.09),
@@ -327,8 +343,13 @@ private struct LaunchSplashView: View {
                             style: liquidStyle
                         )
 
-                    // 2. Clean 3D orange-to-tangerine liquid rising inside the hollow play triangle
                     ZStack {
+                        // Subtle translucent back-wave for 3D fluid parallax depth
+                        Color(red: 1.00, green: 0.58, blue: 0.10)
+                            .opacity(0.45)
+                            .mask(LiquidWaveShape(progress: fillLevel + 0.015, phase: -phase * 0.85 + 1.4, amplitude: 7.0))
+
+                        // Main foreground liquid surface
                         LinearGradient(
                             colors: [
                                 Color(red: 0.98, green: 0.28, blue: 0.00),
@@ -338,7 +359,7 @@ private struct LaunchSplashView: View {
                             startPoint: .bottomLeading,
                             endPoint: .topTrailing
                         )
-                        .mask(LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 10.0))
+                        .mask(LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 8.5))
 
                         PlayTriangleShape()
                             .stroke(
@@ -352,7 +373,7 @@ private struct LaunchSplashView: View {
                             .offset(x: 3.5, y: -5.5)
                             .blur(radius: 5.0)
                             .blendMode(.screen)
-                            .mask(LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 10.0))
+                            .mask(LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 8.5))
 
                         PlayTriangleShape()
                             .stroke(
@@ -362,23 +383,23 @@ private struct LaunchSplashView: View {
                             .offset(x: -3.5, y: 6.0)
                             .blur(radius: 5.0)
                             .blendMode(.multiply)
-                            .mask(LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 10.0))
+                            .mask(LiquidWaveShape(progress: fillLevel, phase: phase, amplitude: 8.5))
                     }
                     .mask(PlayTriangleShape().stroke(style: liquidStyle))
                 }
                 .frame(width: logoSize, height: logoSize)
+                .drawingGroup()
                 .scaleEffect(activeScale)
                 .opacity(logoOpacity)
             }
-            .onChange(of: timeline.date) { _, _ in
-                triggerRevealIfReady(elapsed: elapsed)
-            }
         }
         .allowsHitTesting(!revealStarted)
+        .task {
+            try? await Task.sleep(for: .milliseconds(1980))
+            triggerRevealIfReady()
+        }
         .onChange(of: isReady) { _, ready in
-            if ready {
-                triggerRevealIfReady(elapsed: Date().timeIntervalSince(startDate))
-            }
+            if ready { triggerRevealIfReady() }
         }
         .accessibilityHidden(true)
     }
@@ -504,17 +525,116 @@ private enum ArtworkRequests {
     }
 }
 
-/// Crossfades and subtly morphs between selected backdrop images without flashing black while loading.
+/// Extracts a darkened prominent cinematic color AND average brightness (0..1) from a backdrop image.
+private enum BackdropColorExtractor {
+    struct Palette: Sendable {
+        let color: Color
+        let brightness: Double
+    }
+    @MainActor private static var cacheMap = [String: Palette]()
+
+    @MainActor
+    static func prominentPalette(from image: NSImage, key: String, isDark: Bool) -> Palette {
+        let cacheKey = "\(key)|\(isDark ? "d" : "l")"
+        if let hit = cacheMap[cacheKey] { return hit }
+        let fallback = Palette(color: isDark ? ink : Color(nsColor: .windowBackgroundColor), brightness: 0.35)
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return fallback }
+        let w = 24, h = 14
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return fallback }
+        ctx.interpolationQuality = .low
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        var rSum = 0.0, gSum = 0.0, bSum = 0.0, wSum = 0.0
+        var fbR = 0.0, fbG = 0.0, fbB = 0.0, fbN = 0.0
+        var lumaSum = 0.0
+        for i in 0..<(w * h) {
+            let o = i * 4
+            let r = Double(pixels[o]) / 255.0
+            let g = Double(pixels[o + 1]) / 255.0
+            let b = Double(pixels[o + 2]) / 255.0
+            let mx = max(r, max(g, b))
+            let mn = min(r, min(g, b))
+            let sat = mx > 0.001 ? (mx - mn) / mx : 0.0
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            lumaSum += luma
+            fbR += r; fbG += g; fbB += b; fbN += 1.0
+            guard luma > 0.07 && luma < 0.90 else { continue }
+            let weight = 0.22 + pow(sat, 1.55) * 3.4
+            rSum += r * weight
+            gSum += g * weight
+            bSum += b * weight
+            wSum += weight
+        }
+
+        let avgLuma = lumaSum / max(1.0, fbN)
+        let avgR = wSum > 0.01 ? (rSum / wSum) : (fbR / max(1, fbN))
+        let avgG = wSum > 0.01 ? (gSum / wSum) : (fbG / max(1, fbN))
+        let avgB = wSum > 0.01 ? (bSum / wSum) : (fbB / max(1, fbN))
+
+        let ns = NSColor(srgbRed: avgR, green: avgG, blue: avgB, alpha: 1.0)
+        var hue: CGFloat = 0, sat: CGFloat = 0, bri: CGFloat = 0, alp: CGFloat = 1
+        ns.getHue(&hue, saturation: &sat, brightness: &bri, alpha: &alp)
+
+        let color: Color
+        if isDark {
+            let targetSat = min(0.56, max(0.14, sat * 0.76))
+            let targetBri = min(0.16, max(0.085, 0.092 + Double(bri) * 0.055))
+            color = Color(nsColor: NSColor(hue: hue, saturation: targetSat, brightness: targetBri, alpha: 1.0))
+        } else {
+            let targetSat = min(0.14, sat * 0.22)
+            color = Color(nsColor: NSColor(hue: hue, saturation: targetSat, brightness: 0.94, alpha: 1.0))
+        }
+        let palette = Palette(color: color, brightness: avgLuma)
+        cacheMap[cacheKey] = palette
+        return palette
+    }
+}
+
+private enum HeroBackdropCache {
+    @MainActor private static var images = [String: NSImage]()
+    @MainActor static func get(_ key: String) -> NSImage? { images[key] }
+    @MainActor static func set(_ image: NSImage, for key: String) {
+        if images.count > 24 { images.removeAll() }
+        images[key] = image
+    }
+}
+
 private struct HeroBackdrop: View {
     let film: Film
     let remote: String?
+    var onColorExtracted: ((Color, Double) -> Void)? = nil
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var current: NSImage?
     @State private var previous: NSImage?
-    @State private var loadedKey = ""
+    @State private var loadedKey: String
     @State private var morph: CGFloat = 1
 
     private var targetKey: String { "\(film.id)|\(remote ?? "")" }
+
+    init(film: Film, remote: String?, onColorExtracted: ((Color, Double) -> Void)? = nil) {
+        self.film = film
+        self.remote = remote
+        self.onColorExtracted = onColorExtracted
+        let key = "\(film.id)|\(remote ?? "")"
+        if let cached = HeroBackdropCache.get(key) {
+            _current = State(initialValue: cached)
+            _loadedKey = State(initialValue: key)
+        } else {
+            _current = State(initialValue: nil)
+            _loadedKey = State(initialValue: "")
+        }
+    }
 
     var body: some View {
         GeometryReader { rect in
@@ -546,7 +666,23 @@ private struct HeroBackdrop: View {
         .allowsHitTesting(false)
         .task(id: targetKey) {
             let key = targetKey
-            guard key != loadedKey else { return }
+            if key == loadedKey, let img = current {
+                let pal = BackdropColorExtractor.prominentPalette(from: img, key: key, isDark: colorScheme == .dark)
+                onColorExtracted?(pal.color, pal.brightness)
+                return
+            }
+            if let mem = HeroBackdropCache.get(key) {
+                loadedKey = key
+                let pal = BackdropColorExtractor.prominentPalette(from: mem, key: key, isDark: colorScheme == .dark)
+                onColorExtracted?(pal.color, pal.brightness)
+                if current == nil {
+                    current = mem; morph = 1
+                } else {
+                    previous = current; current = mem; morph = 0
+                    withAnimation(.easeOut(duration: 0.34)) { morph = 1 }
+                }
+                return
+            }
             var image: NSImage?
             if let remote, remote.hasPrefix("file://"), let u = URL(string: remote) {
                 image = NSImage(contentsOf: u)
@@ -564,7 +700,10 @@ private struct HeroBackdrop: View {
                 }
             }
             guard !Task.isCancelled, let next = image else { return }
+            HeroBackdropCache.set(next, for: key)
             loadedKey = key
+            let pal = BackdropColorExtractor.prominentPalette(from: next, key: key, isDark: colorScheme == .dark)
+            onColorExtracted?(pal.color, pal.brightness)
             if current == nil {
                 current = next
                 morph = 1
@@ -577,16 +716,91 @@ private struct HeroBackdrop: View {
                 }
             }
         }
+        .onChange(of: colorScheme) { _, _ in
+            if let img = current, !loadedKey.isEmpty {
+                let pal = BackdropColorExtractor.prominentPalette(from: img, key: loadedKey, isDark: colorScheme == .dark)
+                onColorExtracted?(pal.color, pal.brightness)
+            }
+        }
+    }
+}
+
+/// Caches alpha-trimmed PNG title logos so invisible transparent borders never distort sizing or spacing.
+private enum TrimmedTitleLogoCache {
+    @MainActor private static var cacheMap = [String: NSImage]()
+
+    @MainActor
+    static func cached(_ key: String) -> NSImage? { cacheMap[key] }
+
+    @MainActor
+    static func store(_ img: NSImage, for key: String) { cacheMap[key] = img }
+
+    static func trimTransparentPadding(from data: Data) -> NSImage? {
+        guard let nsImg = NSImage(data: data),
+              let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let w = cg.width
+        let h = cg.height
+        guard w > 4, h > 4 else { return nsImg }
+
+        let bpr = w * 4
+        var pixels = [UInt8](repeating: 0, count: h * bpr)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bpr,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nsImg }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        var minX = w, minY = h, maxX = -1, maxY = -1
+        for y in 0..<h {
+            let row = y * bpr
+            for x in 0..<w {
+                if pixels[row + x * 4 + 3] > 8 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nsImg }
+        let pad = 2
+        let rx = max(0, minX - pad)
+        let ry = max(0, minY - pad)
+        let rw = min(w - rx, (maxX - minX + 1) + pad * 2)
+        let rh = min(h - ry, (maxY - minY + 1) + pad * 2)
+        if rw >= w - 4 && rh >= h - 4 { return nsImg }
+        guard let cropped = cg.cropping(to: CGRect(x: rx, y: ry, width: rw, height: rh)) else { return nsImg }
+        return NSImage(cgImage: cropped, size: NSSize(width: rw, height: rh))
     }
 }
 
 private struct TitleLogo: View {
     let path: String?
     let title: String
+
+    @State private var trimmedImage: NSImage?
+    @State private var loading = false
     @State private var failed = false
 
+    init(path: String?, title: String) {
+        self.path = path
+        self.title = title
+        if let path, !path.isEmpty {
+            let resolved = path.lowercased().hasSuffix(".svg") ? String(path.dropLast(4)) + ".png" : path
+            _trimmedImage = State(initialValue: TrimmedTitleLogoCache.cached(resolved))
+        } else {
+            _trimmedImage = State(initialValue: nil)
+        }
+    }
+
     private var resolvedPath: String? {
-        guard let path else { return nil }
+        guard let path, !path.isEmpty else { return nil }
         return path.lowercased().hasSuffix(".svg") ? String(path.dropLast(4)) + ".png" : path
     }
 
@@ -598,33 +812,65 @@ private struct TitleLogo: View {
 
     var body: some View {
         Group {
-            if let resolvedPath, resolvedPath.hasPrefix("file://"),
-               let u = URL(string: resolvedPath), let img = NSImage(contentsOf: u) {
-                Image(nsImage: img).resizable()
+            if let img = trimmedImage {
+                Image(nsImage: img)
+                    .resizable()
                     .scaledToFit()
-                    .frame(maxWidth: 440, maxHeight: 116, alignment: .bottomLeading)
+                    .frame(maxWidth: 440, maxHeight: 112, alignment: .bottomLeading)
                     .shadow(color: .black.opacity(0.65), radius: 10, y: 3)
                     .accessibilityLabel(title)
-            } else if let resolvedPath, !failed, let request = ArtworkRequests.request(resolvedPath, size: "w500") {
-                AsyncImage(request: request) { phase in
-                    if let image = phase.image {
-                        image.resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: 440, maxHeight: 116, alignment: .bottomLeading)
-                            .shadow(color: .black.opacity(0.65), radius: 10, y: 3)
-                            .accessibilityLabel(title)
-                    } else if phase.error != nil {
-                        text.onAppear { failed = true }
-                    } else {
-                        Color.clear.frame(height: 76)
-                    }
-                }
-                .id(resolvedPath)
+            } else if loading && resolvedPath != nil && !failed {
+                LiquidShimmer(cornerRadius: 12)
+                    .frame(width: 240, height: 64)
+                    .opacity(0.6)
             } else {
                 text
             }
         }
-        .onChange(of: path) { _, _ in failed = false }
+        .task(id: resolvedPath ?? title) {
+            failed = false
+            guard let key = resolvedPath else {
+                trimmedImage = nil
+                loading = false
+                return
+            }
+            if let cached = TrimmedTitleLogoCache.cached(key) {
+                trimmedImage = cached
+                loading = false
+                return
+            }
+            loading = true
+            let loadedData: Data? = await {
+                if key.hasPrefix("file://"), let u = URL(string: key) {
+                    return try? Data(contentsOf: u)
+                }
+                guard let req = ArtworkRequests.request(key, size: "w500") else { return nil }
+                if let cachedResp = ArtworkRequests.session.configuration.urlCache?.cachedResponse(for: req) {
+                    return cachedResp.data
+                }
+                if let (data, resp) = try? await ArtworkRequests.session.data(for: req),
+                   (resp as? HTTPURLResponse)?.statusCode == 200 {
+                    return data
+                }
+                return nil
+            }()
+            guard !Task.isCancelled else { return }
+            if let data = loadedData {
+                let processed = await Task.detached(priority: .userInitiated) {
+                    TrimmedTitleLogoCache.trimTransparentPadding(from: data)
+                }.value
+                guard !Task.isCancelled else { return }
+                if let processed {
+                    TrimmedTitleLogoCache.store(processed, for: key)
+                    trimmedImage = processed
+                    loading = false
+                    return
+                }
+            }
+            trimmedImage = nil
+            loading = false
+            failed = true
+        }
     }
 }
 
@@ -656,6 +902,8 @@ struct Art: View {
                                 .background(ink)
                         } else if phase.error != nil {
                             Color.clear.onAppear { failedImage = remote }
+                        } else if frame == nil {
+                            LiquidShimmer(cornerRadius: 0)
                         }
                     }
                 }
@@ -679,11 +927,15 @@ private struct LibraryTile: View {
     let selected: Bool
     let progress: Double
     let badgeText: String?
+    var showLabels: Bool = false
+    var onHoverChange: ((Bool) -> Void)? = nil
     let action: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
 
     private var title: String { hit?.title ?? hit?.name ?? film.title }
+    private var year: String { String((hit?.release_date ?? hit?.first_air_date ?? film.year).prefix(4)) }
+    private var hasPoster: Bool { !(hit?.poster_path ?? "").isEmpty }
     private var fraction: CGFloat { CGFloat(min(1, max(0, progress / 100))) }
 
     var body: some View {
@@ -692,6 +944,22 @@ private struct LibraryTile: View {
                 Art(film: film, remote: hit?.poster_path)
                     .aspectRatio(2.0 / 3.0, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 11))
+                    .overlay(alignment: .bottomLeading) {
+                        if !showLabels && !hasPoster {
+                            LinearGradient(colors: [.clear, .black.opacity(0.84)], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 64)
+                                .overlay(alignment: .bottomLeading) {
+                                    Text(title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(2)
+                                        .padding(.horizontal, 9)
+                                        .padding(.bottom, fraction > 0 ? 15 : 8)
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 11))
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .overlay(alignment: .bottom) {
                         if fraction > 0 {
                             GeometryReader { geo in
@@ -718,21 +986,29 @@ private struct LibraryTile: View {
                     .overlay {
                         let borderBase = colorScheme == .dark ? Color.white : Color.black
                         RoundedRectangle(cornerRadius: 11)
-                            .strokeBorder(selected ? amber : borderBase.opacity(hovering ? 0.32 : 0.12), lineWidth: selected ? 2 : 1)
+                            .strokeBorder(selected ? amber : borderBase.opacity(hovering ? 0.34 : 0.12), lineWidth: selected ? 2 : 1)
                     }
-                Text(title)
-                    .font(.subheadline.weight(selected ? .semibold : .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(String((hit?.release_date ?? hit?.first_air_date ?? film.year).prefix(4)))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .scaleEffect(hovering ? 1.02 : 1.0)
+                    .animation(.easeOut(duration: 0.14), value: hovering)
+
+                if showLabels {
+                    Text(title)
+                        .font(.subheadline.weight(selected ? .semibold : .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if !year.isEmpty {
+                        Text(year)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .onHover { h in hovering = h; onHoverChange?(h) }
+        .help(year.isEmpty ? title : "\(title) (\(year))")
         .accessibilityLabel(title)
     }
 }
@@ -1090,6 +1366,7 @@ private struct ResumeProgressButton: View {
 
     var title: String = "Play"
     let mode: FillMode
+    var onHoverChange: ((Bool) -> Void)? = nil
     let action: () -> Void
     @State private var hovering = false
 
@@ -1165,7 +1442,7 @@ private struct ResumeProgressButton: View {
         }
         .buttonStyle(.plain)
         .keyboardShortcut(.return, modifiers: [])
-        .onHover { hovering = $0 }
+        .onHover { h in hovering = h; onHoverChange?(h) }
         .help(helpText)
         .accessibilityValue(accessibilityText)
     }
@@ -1398,7 +1675,7 @@ private struct ArtworkPickerSheet: View {
                                                         img.resizable().scaledToFit()
                                                     }
                                                 } else {
-                                                    Color.white.opacity(0.06)
+                                                    LiquidShimmer(cornerRadius: 10)
                                                 }
                                             }
                                         }
@@ -1492,19 +1769,22 @@ private struct ProfileAvatarCircle: View {
 private struct WatchStatsSheet: View {
     @ObservedObject var library: Library
     @Environment(\.dismiss) private var dismiss
+    @State private var ringProgress: CGFloat = 0
 
     var body: some View {
         let blob = WatchStatsStore.shared.current
-        let watchedFilms = library.films.filter { library.isWatched($0) }
+        let allowed = library.films.filter { library.isAllowedForActiveProfile($0) }
+        let watchedFilms = allowed.filter { library.isWatched($0) }
         let completedCount = max(blob.completedShortKeys.count, watchedFilms.count)
         let hours = blob.totalSeconds / 3600.0
         let yearKey = String(Calendar.current.component(.year, from: Date()))
         let thisYear = blob.yearlyCompleted[yearKey] ?? 0
-        let completionPct = library.films.isEmpty ? 0 : Int((Double(watchedFilms.count) / Double(library.films.count) * 100.0).rounded())
+        let completionFrac = allowed.isEmpty ? 0.0 : min(1.0, Double(watchedFilms.count) / Double(allowed.count))
+        let completionPct = Int((completionFrac * 100.0).rounded())
 
         let topGenres: [(String, Int)] = {
             var counts = [String: Int]()
-            let pool = watchedFilms.isEmpty ? library.films : watchedFilms
+            let pool = watchedFilms.isEmpty ? allowed : watchedFilms
             for f in pool {
                 for g in (library.info[f.id]?.genreNames ?? []) { counts[g, default: 0] += 1 }
             }
@@ -1513,85 +1793,141 @@ private struct WatchStatsSheet: View {
 
         let topDirectors: [(String, Int)] = {
             var counts = [String: Int]()
-            for f in library.films {
+            for f in allowed {
                 if let d = library.info[f.id]?.director, !d.isEmpty { counts[d, default: 0] += 1 }
             }
             return counts.sorted { $0.value > $1.value }.prefix(4).map { ($0.key, $0.value) }
         }()
 
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 12) {
+                ProfileAvatarCircle(profile: library.activeProfile, size: 42)
                 VStack(alignment: .leading, spacing: 2) {
-                    Label("Watch Stats", systemImage: "chart.bar.xaxis")
-                        .font(.title3.bold())
-                        .foregroundStyle(amber)
-                    Text("\(library.activeProfile.name) · Offline Library Summary")
-                        .font(.caption)
+                    Text(library.activeProfile.name)
+                        .font(.title2.bold())
+                    Text("Viewing Summary")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
 
-            HStack(spacing: 12) {
-                statCard(title: "Hours Watched", value: hours >= 1 ? String(format: "%.1f h", hours) : "\(Int((blob.totalSeconds / 60).rounded())) m")
-                statCard(title: "Completed", value: "\(completedCount)")
-                statCard(title: "In \(yearKey)", value: "\(thisYear)")
-                statCard(title: "Library Seen", value: "\(completionPct)%")
+            HStack(spacing: 14) {
+                // Cinema completion ring card
+                HStack(spacing: 14) {
+                    ZStack {
+                        Circle()
+                            .stroke(Color.primary.opacity(0.10), lineWidth: 8)
+                        Circle()
+                            .trim(from: 0, to: ringProgress)
+                            .stroke(
+                                LinearGradient(
+                                    colors: [Color(red: 0.96, green: 0.34, blue: 0.02), amber, Color(red: 1.0, green: 0.72, blue: 0.24)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                style: StrokeStyle(lineWidth: 8, lineCap: .round)
+                            )
+                            .rotationEffect(.degrees(-90))
+                        Text("\(completionPct)%")
+                            .font(.subheadline.bold().monospacedDigit())
+                    }
+                    .frame(width: 62, height: 62)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Library Explored")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Text("\(watchedFilms.count) of \(allowed.count)")
+                            .font(.title3.bold().monospacedDigit())
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.08), lineWidth: 1))
+
+                statTile(
+                    icon: "clock.fill",
+                    title: "Time Watched",
+                    value: hours >= 1 ? String(format: "%.1f hrs", hours) : "\(Int((blob.totalSeconds / 60).rounded())) min"
+                )
+                statTile(
+                    icon: "checkmark.seal.fill",
+                    title: "Finished (\(yearKey))",
+                    value: "\(completedCount) · \(thisYear) yr"
+                )
             }
 
-            HStack(alignment: .top, spacing: 18) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Top Genres").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Favorite Genres", systemImage: "film.stack")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                     if topGenres.isEmpty {
-                        Text("Watch a few titles to populate").font(.caption).foregroundStyle(.tertiary)
+                        Text("Watch a few titles to see your taste profile")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
                     } else {
                         let maxG = max(1, topGenres.first?.1 ?? 1)
                         ForEach(topGenres, id: \.0) { name, count in
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 HStack {
-                                    Text(name).font(.subheadline)
+                                    Text(name).font(.subheadline.weight(.medium))
                                     Spacer()
                                     Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                                 }
                                 GeometryReader { g in
-                                    Capsule()
-                                        .fill(amber.opacity(0.82))
-                                        .frame(width: max(8, g.size.width * CGFloat(count) / CGFloat(maxG)), height: 4)
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(.primary.opacity(0.08))
+                                        LiquidFill(leadingGlow: false)
+                                            .frame(width: max(10, g.size.width * CGFloat(count) / CGFloat(maxG)))
+                                            .clipShape(Capsule())
+                                    }
                                 }
-                                .frame(height: 4)
+                                .frame(height: 5)
                             }
                         }
                     }
                 }
+                .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 16))
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Top Directors in Library").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Top Filmmakers", systemImage: "megaphone.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                     if topDirectors.isEmpty {
-                        Text("No director metadata yet").font(.caption).foregroundStyle(.tertiary)
+                        Text("Filmmakers appear once library titles are matched")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
                     } else {
                         ForEach(topDirectors, id: \.0) { name, count in
                             HStack {
-                                Text(name).font(.subheadline).lineLimit(1)
+                                Text(name).font(.subheadline.weight(.medium)).lineLimit(1)
                                 Spacer()
                                 Text("\(count) \(count == 1 ? "title" : "titles")")
-                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.primary.opacity(0.06), in: Capsule())
                             }
                         }
                     }
                 }
+                .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 16))
             }
 
-            Spacer(minLength: 0)
-
-            HStack {
-                Text("Compact local ledger · <5 KB")
-                    .font(.caption2).foregroundStyle(.tertiary)
-                Spacer()
-                if blob.totalSeconds > 0 || !blob.completedShortKeys.isEmpty {
-                    Button("Reset Stats", role: .destructive) {
+            if blob.totalSeconds > 0 || !blob.completedShortKeys.isEmpty {
+                HStack {
+                    Spacer()
+                    Button("Reset Watch Stats", role: .destructive) {
                         WatchStatsStore.shared.reset()
                         dismiss()
                     }
@@ -1599,21 +1935,1008 @@ private struct WatchStatsSheet: View {
                 }
             }
         }
-        .padding(20)
-        .frame(width: 520, height: 350)
+        .padding(22)
+        .frame(width: 580)
         .tint(.orange)
+        .onAppear {
+            withAnimation(.spring(response: 0.72, dampingFraction: 0.82)) {
+                ringProgress = CGFloat(completionFrac)
+            }
+        }
     }
 
-    private func statCard(title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(value).font(.title2.bold().monospacedDigit())
-            Text(title).font(.caption2).foregroundStyle(.secondary)
+    private func statTile(icon: String, title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Image(systemName: icon)
+                .font(.subheadline)
+                .foregroundStyle(amber)
+            Text(value)
+                .font(.title3.bold().monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.08), lineWidth: 1))
     }
 }
+
+/// Dedicated full-page detail view for Movies and TV Shows (matched OR unmatched local files).
+/// Crisp Apple TV-style mirrored Double-D vector emblem for Dolby Vision & Dolby Atmos badges.
+private struct DolbyDoubleDShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let w = rect.width
+        let h = rect.height
+        let gap = max(0.8, w * 0.08)
+        let halfW = (w - gap) * 0.5
+        let r = h * 0.5
+
+        // Left D (curved side facing right)
+        p.move(to: CGPoint(x: 0, y: 0))
+        p.addLine(to: CGPoint(x: max(0, halfW - r * 0.55), y: 0))
+        p.addCurve(
+            to: CGPoint(x: max(0, halfW - r * 0.55), y: h),
+            control1: CGPoint(x: halfW + r * 0.15, y: 0),
+            control2: CGPoint(x: halfW + r * 0.15, y: h)
+        )
+        p.addLine(to: CGPoint(x: 0, y: h))
+        p.closeSubpath()
+
+        // Right mirrored D (curved side facing left)
+        let rx = halfW + gap
+        p.move(to: CGPoint(x: w, y: 0))
+        p.addLine(to: CGPoint(x: min(w, rx + r * 0.55), y: 0))
+        p.addCurve(
+            to: CGPoint(x: min(w, rx + r * 0.55), y: h),
+            control1: CGPoint(x: rx - r * 0.15, y: 0),
+            control2: CGPoint(x: rx - r * 0.15, y: h)
+        )
+        p.addLine(to: CGPoint(x: w, y: h))
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// Compact Apple TV-style monochrome badges for Certification, 4K/HD, Dolby Vision/HDR, and Short Audio Quality.
+private struct CinemaSpecBadges: View {
+    let certification: String?
+    let tech: MediaTechInfo?
+
+    private var shortAudioBadge: (isDolby: Bool, label: String)? {
+        guard let raw = tech?.audioSummary, !raw.isEmpty else { return nil }
+        let l = raw.lowercased()
+        if l.contains("atmos") { return (true, "ATMOS") }
+        if l.contains("truehd") {
+            let ch = l.contains("7.1") ? "7.1" : (l.contains("5.1") ? "5.1" : "")
+            return (true, ch.isEmpty ? "TrueHD" : "TrueHD \(ch)")
+        }
+        if l.contains("dts-hd") { return (false, "DTS-HD") }
+        if l.contains("dts") { return (false, "DTS") }
+        if l.contains("dolby") || l.contains("dd+") {
+            let ch = l.contains("7.1") ? "7.1" : (l.contains("5.1") ? "5.1" : "AUDIO")
+            return (true, ch)
+        }
+        if l.contains("flac") { return (false, "FLAC") }
+        if l.contains("7.1") { return (false, "7.1") }
+        if l.contains("5.1") { return (false, "5.1") }
+        return (false, raw)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let cert = certification, !cert.isEmpty {
+                Text(cert)
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(0.3)
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .overlay(RoundedRectangle(cornerRadius: 3.5).strokeBorder(.white.opacity(0.62), lineWidth: 1))
+            }
+
+            if let res = tech?.resolution, !res.isEmpty {
+                let badgeText = res == "4K" ? "4K" : (res == "1080p" || res == "720p" ? "HD" : res)
+                Text(badgeText)
+                    .font(.system(size: 10, weight: .heavy, design: .rounded))
+                    .tracking(0.2)
+                    .foregroundStyle(.black.opacity(0.88))
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(.white.opacity(0.90), in: RoundedRectangle(cornerRadius: 3.5))
+            }
+
+            if let hdr = tech?.hdrBadge, !hdr.isEmpty {
+                if hdr.lowercased().contains("dolby") {
+                    HStack(spacing: 3.5) {
+                        DolbyDoubleDShape()
+                            .fill(.white.opacity(0.94))
+                            .frame(width: 11, height: 8)
+                        Text("VISION")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .tracking(0.4)
+                    }
+                    .foregroundStyle(.white.opacity(0.94))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 3.5))
+                    .overlay(RoundedRectangle(cornerRadius: 3.5).strokeBorder(.white.opacity(0.30), lineWidth: 0.75))
+                } else {
+                    Text(hdr.uppercased())
+                        .font(.system(size: 9.5, weight: .bold))
+                        .tracking(0.3)
+                        .foregroundStyle(.white.opacity(0.94))
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2)
+                        .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 3.5))
+                        .overlay(RoundedRectangle(cornerRadius: 3.5).strokeBorder(.white.opacity(0.30), lineWidth: 0.75))
+                }
+            }
+
+            if let aud = shortAudioBadge {
+                HStack(spacing: 3.5) {
+                    if aud.isDolby {
+                        DolbyDoubleDShape()
+                            .fill(.white.opacity(0.94))
+                            .frame(width: 11, height: 8)
+                    } else {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 8.5, weight: .bold))
+                    }
+                    Text(aud.label)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .tracking(0.3)
+                }
+                .foregroundStyle(.white.opacity(0.94))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 3.5))
+                .overlay(RoundedRectangle(cornerRadius: 3.5).strokeBorder(.white.opacity(0.30), lineWidth: 0.75))
+            }
+        }
+    }
+}
+
+private struct MediaDetailPage: View {
+    @ObservedObject var library: Library
+    let film: Film
+    let heroNamespace: Namespace.ID
+    let useMatchedTransition: Bool
+    var initialBgColor: Color? = nil
+    let onBack: () -> Void
+    let onOpenFilm: (Film) -> Void
+    let onFilterPerson: (String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var ratingOpen = false
+    @State private var artworkPickerOpen = false
+    @State private var durationSeconds: Double?
+    @State private var techInfo: MediaTechInfo?
+    @State private var loadingTech = true
+    @State private var selectedSeason: Int = 1
+    @State private var seasonDetails = [Int: EpisodeDetails]()
+    @State private var loadingSeason = false
+    @State private var queuedFeedback = false
+    @State private var detailBgColor: Color?
+    @State private var detailContentRevealed = false
+    @State private var pendingDelete: [Film] = []
+    @State private var deletePromptOpen = false
+
+    private var baseCanvasColor: Color {
+        colorScheme == .dark ? ink : Color(nsColor: .windowBackgroundColor)
+    }
+    private var canvasColor: Color {
+        detailBgColor ?? initialBgColor ?? baseCanvasColor
+    }
+
+    private var match: Match? { library.info[film.id] }
+    private var isShow: Bool { film.episode != nil }
+
+    private var showEpisodes: [Film] {
+        guard isShow else { return [] }
+        let key = film.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return library.films
+            .filter { $0.episode != nil && $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }
+            .sorted {
+                if ($0.season ?? 0) != ($1.season ?? 0) { return ($0.season ?? 0) < ($1.season ?? 0) }
+                return ($0.episode ?? 0) < ($1.episode ?? 0)
+            }
+    }
+
+    private var seasons: [Int] {
+        Array(Set(showEpisodes.compactMap(\.season))).sorted()
+    }
+
+    private var currentSeasonEpisodes: [Film] {
+        showEpisodes
+            .filter { ($0.season ?? 1) == selectedSeason }
+            .sorted { ($0.episode ?? 0) < ($1.episode ?? 0) }
+    }
+
+    private var primaryPlayFilm: Film {
+        guard isShow, !showEpisodes.isEmpty else { return film }
+        if let inProg = showEpisodes.first(where: { let p = library.progress[$0.id] ?? 0; return p > 0 && p < 95 }) { return inProg }
+        if let unwatched = showEpisodes.first(where: { !library.isWatched($0) }) { return unwatched }
+        return film
+    }
+
+    private var versions: [Film] {
+        guard !isShow else { return [] }
+        let tid = match?.id ?? 0
+        return library.films.filter { other in
+            guard other.episode == nil else { return false }
+            if tid > 0, let otid = library.info[other.id]?.id, otid > 0 { return otid == tid }
+            return other.title.lowercased() == film.title.lowercased() && other.year == film.year
+        }
+    }
+
+    private var collectionMovies: [Film] {
+        guard !isShow, let cid = match?.collection_id else { return [] }
+        return library.films
+            .filter { $0.episode == nil && library.info[$0.id]?.collection_id == cid && library.isAllowedForActiveProfile($0) }
+            .sorted {
+                let d0 = library.info[$0.id]?.release_date ?? $0.year
+                let d1 = library.info[$1.id]?.release_date ?? $1.year
+                return d0 < d1
+            }
+    }
+
+    private var similarInLibrary: [Film] {
+        let allowed = library.films.filter { $0 != film && library.isAllowedForActiveProfile($0) }
+        var seenKeys = Set<String>()
+        func dedupe(_ list: [Film]) -> [Film] {
+            list.filter { f in
+                let k = f.episode != nil ? "s::\(f.title.lowercased())" : "m::\(library.info[f.id]?.id ?? 0)::\(f.title.lowercased())"
+                return seenKeys.insert(k).inserted
+            }
+        }
+        if let recIDs = match?.recommendation_ids, !recIDs.isEmpty {
+            let recSet = Set(recIDs)
+            let direct = allowed.filter { f in
+                if let id = library.info[f.id]?.id { return recSet.contains(id) }
+                return false
+            }
+            if direct.count >= 2 { return Array(dedupe(direct).prefix(10)) }
+        }
+        let myGenres = Set(match?.genreNames ?? [])
+        let myDir = match?.director?.lowercased()
+        let scored = allowed.map { other -> (Film, Int) in
+            var sc = 0
+            let om = library.info[other.id]
+            if let myDir, let od = om?.director?.lowercased(), od == myDir { sc += 5 }
+            sc += Set(om?.genreNames ?? []).intersection(myGenres).count * 2
+            if (other.episode == nil) == (film.episode == nil) { sc += 1 }
+            return (other, sc)
+        }
+        .filter { $0.1 > 0 }
+        .sorted { $0.1 > $1.1 }
+        .map(\.0)
+        return Array(dedupe(scored).prefix(10))
+    }
+
+    private var castList: [(name: String, role: String, photo: String?)] {
+        var list = [(String, String, String?)]()
+        if let dir = match?.director, !dir.isEmpty {
+            list.append((dir, isShow ? "Creator" : "Director", match?.director_profile_path))
+        }
+        if let members = match?.cast_members, !members.isEmpty {
+            for m in members {
+                list.append((m.name, m.character ?? "", m.profile_path))
+            }
+        } else if let plain = match?.cast {
+            for name in plain { list.append((name, "", nil)) }
+        }
+        return list
+    }
+
+    private func formatUSD(_ amount: Int64) -> String {
+        let f = NumberFormatter()
+        f.numberStyle = .currency
+        f.currencyCode = "USD"
+        f.currencySymbol = "$"
+        f.maximumFractionDigits = 0
+        return f.string(from: NSNumber(value: amount)) ?? "$\(amount)"
+    }
+
+    private func formatRuntime(_ seconds: Double) -> String {
+        let mins = Int((seconds / 60.0).rounded())
+        guard mins > 0 else { return "" }
+        let h = mins / 60
+        let m = mins % 60
+        if h > 0 && m > 0 { return "\(h)h \(m)m" }
+        return h > 0 ? "\(h)h" : "\(m)m"
+    }
+
+    private func endsAtString(_ seconds: Double) -> String {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .short
+        return f.string(from: Date().addingTimeInterval(seconds))
+    }
+
+    private func formatReleaseDate(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let inFmt = DateFormatter()
+        inFmt.dateFormat = "yyyy-MM-dd"
+        if let dt = inFmt.date(from: raw) {
+            let out = DateFormatter()
+            out.dateStyle = .medium
+            out.timeStyle = .none
+            return out.string(from: dt)
+        }
+        return raw
+    }
+
+    private func displayLanguage(_ code: String?) -> String? {
+        guard let code, !code.isEmpty else { return nil }
+        return Locale.current.localizedString(forLanguageCode: code)?.capitalized ?? code.uppercased()
+    }
+
+    private func factCard(runtimeSec: Double?) -> some View {
+        let rows: [(String, String)] = {
+            var r = [(String, String)]()
+            if let sec = runtimeSec, sec > 60 {
+                r.append(("Runtime", "\(formatRuntime(sec)) · Ends \(endsAtString(sec))"))
+            }
+            if let lang = displayLanguage(match?.original_language) {
+                r.append(("Language", lang))
+            }
+            if let rel = formatReleaseDate(match?.release_date ?? match?.first_air_date) {
+                r.append(("Release Date", rel))
+            }
+            if let b = match?.budget, b > 0 {
+                r.append(("Budget", formatUSD(b)))
+            }
+            if let rev = match?.revenue, rev > 0 {
+                r.append(("Box Office", formatUSD(rev)))
+            }
+            if r.isEmpty, let tech = techInfo {
+                if !tech.resolution.isEmpty { r.append(("Resolution", [tech.resolution, tech.hdrBadge].filter { !$0.isEmpty }.joined(separator: " "))) }
+                if !tech.audioSummary.isEmpty { r.append(("Audio", tech.audioSummary)) }
+                if !tech.formattedSize.isEmpty { r.append(("File Size", tech.formattedSize)) }
+            }
+            return r
+        }()
+
+        let studios = match?.studios ?? []
+        return VStack(alignment: .leading, spacing: 12) {
+            if !rows.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(rows, id: \.0) { label, val in
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            Text(label)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.62))
+                            Spacer(minLength: 8)
+                            Text(val)
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.94))
+                                .multilineTextAlignment(.trailing)
+                        }
+                        if label != rows.last?.0 {
+                            Divider().overlay(.white.opacity(0.10))
+                        }
+                    }
+                }
+                .padding(14)
+                .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 16))
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16))
+            }
+
+            if !studios.isEmpty {
+                HStack(spacing: 16) {
+                    ForEach(studios) { studio in
+                        if let lp = studio.logo_path, let req = ArtworkRequests.request(lp, size: "w185") {
+                            AsyncImage(request: req) { phase in
+                                if let img = phase.image {
+                                    img.resizable()
+                                        .renderingMode(.template)
+                                        .scaledToFit()
+                                        .foregroundStyle(.white.opacity(0.84))
+                                        .frame(maxWidth: 88, maxHeight: 24)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 6)
+            }
+        }
+        .frame(width: 286)
+    }
+
+    var body: some View {
+        let target = primaryPlayFilm
+        let pos = library.progress[target.id] ?? 0
+        let resume = pos > 0 && pos < 95
+        let watched = library.isWatched(target)
+        let rewatch = watched && !resume
+        let buttonMode: ResumeProgressButton.FillMode = resume ? .progress(pos) : (rewatch ? .full : .empty)
+        let primaryLabel = isShow
+            ? (resume ? "Resume \(target.label)" : (rewatch ? "Rewatch \(target.label)" : "Play \(target.label)"))
+            : (resume ? "Resume" : (rewatch ? "Rewatch" : "Play"))
+        let runtimeSec = durationSeconds ?? {
+            let stored = defaults.double(forKey: "duration." + target.key)
+            return stored > 0 ? stored : target.remoteDuration
+        }()
+        let yearStr = String((match?.release_date ?? match?.first_air_date ?? film.year).prefix(4))
+
+        ZStack(alignment: .topLeading) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 30) {
+                    // Full-bleed Hero Banner
+                    ZStack(alignment: .bottomLeading) {
+                        let heroVeil = colorScheme == .dark ? canvasColor : Color.black
+                        GeometryReader { bgGeo in
+                            let bdHeight = max(540, bgGeo.size.width * 0.5625)
+                            HeroBackdrop(film: film, remote: match?.backdrop_path) { col, _ in
+                                withAnimation(.easeInOut(duration: 0.45)) { detailBgColor = col }
+                            }
+                            .frame(width: bgGeo.size.width, height: bdHeight, alignment: .top)
+                            .overlay(LinearGradient(colors: [heroVeil.opacity(colorScheme == .dark ? 0.80 : 0.66), .clear], startPoint: .leading, endPoint: .trailing))
+                            .overlay(LinearGradient(stops: [
+                                .init(color: heroVeil.opacity(0.22), location: 0.0),
+                                .init(color: .clear, location: 0.24),
+                                .init(color: canvasColor.opacity(colorScheme == .dark ? 0.60 : 0.42), location: 0.58),
+                                .init(color: canvasColor, location: 0.88)
+                            ], startPoint: .top, endPoint: .bottom))
+                            .offset(y: -40)
+                            .matchedGeometryEffect(
+                                id: useMatchedTransition ? "hero-backdrop-\(film.id)" : "detail-idle-bd-\(film.id)",
+                                in: heroNamespace,
+                                properties: .frame
+                            )
+                        }
+                        .frame(height: 510)
+                        .clipped()
+
+                        HStack(alignment: .bottom, spacing: 28) {
+                            VStack(alignment: .leading, spacing: 14) {
+                                TitleLogo(path: match?.logo_path, title: match?.title ?? match?.name ?? film.title)
+                                    .matchedGeometryEffect(id: useMatchedTransition ? "hero-logo-\(film.id)" : "detail-idle-logo-\(film.id)", in: heroNamespace)
+                                    .padding(.bottom, 10)
+
+                                HStack(spacing: 8) {
+                                    if let genres = match?.genreNames, !genres.isEmpty {
+                                        Text(genres.joined(separator: " · "))
+                                    }
+                                    if !yearStr.isEmpty {
+                                        Text("·").foregroundStyle(.white.opacity(0.45))
+                                        Text(yearStr)
+                                    }
+                                    CinemaSpecBadges(certification: match?.certification, tech: techInfo)
+                                }
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.86))
+
+                                if let tag = match?.tagline, !tag.isEmpty {
+                                    Text("“\(tag)”")
+                                        .font(.subheadline.italic())
+                                        .foregroundStyle(.white.opacity(0.72))
+                                }
+
+                                if let ov = match?.overview, !ov.isEmpty {
+                                    Text(ov)
+                                        .font(.system(size: 15.5))
+                                        .lineSpacing(3.5)
+                                        .foregroundStyle(.white.opacity(0.90))
+                                        .frame(maxWidth: 660, alignment: .leading)
+                                        .textSelection(.enabled)
+                                } else if library.unmatchedIDs.contains(film.id) {
+                                    Text("Local video · \(film.url.lastPathComponent)")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.white.opacity(0.70))
+                                }
+
+                                HStack(spacing: 12) {
+                                    ResumeProgressButton(title: primaryLabel, mode: buttonMode) {
+                                        library.play(target, restart: rewatch)
+                                    }
+                                    .matchedGeometryEffect(id: useMatchedTransition ? "hero-play-\(film.id)" : "detail-idle-play-\(film.id)", in: heroNamespace)
+
+                                    if versions.count > 1 {
+                                        Menu {
+                                            ForEach(versions) { ver in
+                                                Button(ver.url.deletingPathExtension().lastPathComponent) {
+                                                    onOpenFilm(ver)
+                                                }
+                                            }
+                                        } label: {
+                                            Label("\(versions.count) Versions", systemImage: "square.on.square")
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 12)
+                                                .frame(minHeight: 36)
+                                                .glassEffect(.regular.interactive(), in: Capsule())
+                                        }
+                                        .menuStyle(.borderlessButton)
+                                        .menuIndicator(.hidden)
+                                        .fixedSize()
+                                        }
+
+                                    if resume {
+                                        Button { library.play(target, restart: true) } label: {
+                                            Image(systemName: "arrow.counterclockwise").frame(width: 24, height: 24)
+                                        }
+                                        .help("Restart from beginning")
+                                        }
+
+                                    Button { ratingOpen.toggle() } label: {
+                                        Image(systemName: library.rating > 0 ? "star.fill" : "star").frame(width: 24, height: 24)
+                                    }
+                                    .matchedGeometryEffect(id: useMatchedTransition ? "hero-rate-\(film.id)" : "detail-idle-rate-\(film.id)", in: heroNamespace)
+                                    .help("Rate")
+                                    .popover(isPresented: $ratingOpen) {
+                                        RatingPopover(library: library, film: target, match: match, isPresented: $ratingOpen)
+                                    }
+
+                                    Button {
+                                        library.enqueueNext(target)
+                                        withAnimation(.smooth(duration: 0.22)) { queuedFeedback = true }
+                                        Task {
+                                            try? await Task.sleep(for: .milliseconds(1400))
+                                            withAnimation(.smooth(duration: 0.22)) { queuedFeedback = false }
+                                        }
+                                    } label: {
+                                        Image(systemName: queuedFeedback ? "checkmark" : "text.insert")
+                                            .foregroundStyle(queuedFeedback ? amber : .white)
+                                            .contentTransition(.symbolEffect(.replace))
+                                            .frame(width: 24, height: 24)
+                                    }
+                                    .help(queuedFeedback ? "Added to Up Next" : "Add to Play Next")
+
+                                    GlassIconMenuButton(systemImage: "ellipsis", tintColor: .white, helpText: "More options") {
+                                        var items = [NativeMenuEntry]()
+                                        items.append(.item(watched ? "Mark as Unwatched" : "Mark as Watched",
+                                                           symbol: watched ? "eye.slash" : "checkmark.circle") {
+                                            library.toggleWatched(for: target)
+                                        })
+                                        items.append(.item("Play with External Subtitle…", symbol: "captions.bubble") {
+                                            let panel = NSOpenPanel()
+                                            panel.allowedContentTypes = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"].compactMap { UTType(filenameExtension: $0) }
+                                            if panel.runModal() == .OK { library.play(target, subtitle: panel.url) }
+                                        })
+                                        if !target.isRemote {
+                                            items.append(.item("Reveal in Finder", symbol: "folder") {
+                                                NSWorkspace.shared.activateFileViewerSelecting([target.bdmvRoot ?? target.dvdRoot ?? target.url])
+                                            })
+                                        }
+                                        items.append(.item("Refresh Artwork & Info", symbol: "arrow.clockwise") { library.refreshMetadata(for: film) })
+                                        if (match?.id ?? 0) > 0 {
+                                            items.append(.item("Choose Artwork…", symbol: "photo.on.rectangle.angled") { artworkPickerOpen = true })
+                                        }
+                                        if pos > 0 || watched {
+                                            items.append(.item("Reset Watch Progress", symbol: "arrow.counterclockwise") { library.resetProgress(for: target) })
+                                        }
+                                        items.append(.separator)
+                                        items.append(.item(target.isRemote ? "Remove from Library" : "Move to Trash…", symbol: "trash", destructive: true) {
+                                            pendingDelete = isShow ? showEpisodes : [film]
+                                            deletePromptOpen = true
+                                        })
+                                        return items
+                                    }
+                                    .matchedGeometryEffect(id: useMatchedTransition ? "hero-more-\(film.id)" : "detail-idle-more-\(film.id)", in: heroNamespace)
+
+                                    if let match {
+                                        RatingStrip(match: match, movie: !isShow, generation: library.generation)
+                                            .matchedGeometryEffect(id: useMatchedTransition ? "hero-ratings-\(film.id)" : "detail-idle-ratings-\(film.id)", in: heroNamespace)
+                                    }
+                                    if library.rating > 0 {
+                                        Label(String(library.rating), systemImage: "star.fill")
+                                            .foregroundStyle(amber)
+                                            .matchedGeometryEffect(id: useMatchedTransition ? "hero-myrating-\(film.id)" : "detail-idle-myrating-\(film.id)", in: heroNamespace)
+                                    }
+                                }
+                                .buttonStyle(.glass)
+                                .buttonBorderShape(.circle)
+                                .controlSize(.large)
+                                .tint(nil)
+                                .padding(.top, 4)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            factCard(runtimeSec: runtimeSec)
+                                .opacity(useMatchedTransition ? (detailContentRevealed ? 1 : 0) : 1)
+                                .offset(y: useMatchedTransition ? (detailContentRevealed ? 0 : 18) : 0)
+                        }
+                        .padding(.horizontal, 40)
+                        .padding(.bottom, 22)
+                    }
+
+                    // 1. TV Episodes Section with Season Dropdown & Official TMDB Stills
+                    if isShow && !showEpisodes.isEmpty {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack {
+                                Text("Episodes").font(.title3.bold())
+                                if seasons.count > 1 {
+                                    Menu {
+                                        ForEach(seasons, id: \.self) { sNum in
+                                            Button("Season \(sNum)") { selectedSeason = sNum }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Text("Season \(selectedSeason)")
+                                            Image(systemName: "chevron.down").font(.caption2)
+                                        }
+                                        .font(.subheadline.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 5)
+                                        .glassEffect(.regular.interactive(), in: Capsule())
+                                    }
+                                    .menuStyle(.borderlessButton)
+                                    .fixedSize()
+                                } else if let only = seasons.first {
+                                    Text("Season \(only)").font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if loadingSeason { MavloLoader(size: 18) }
+                            }
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(alignment: .top, spacing: 16) {
+                                    ForEach(currentSeasonEpisodes) { ep in
+                                        let epNum = ep.episode ?? 0
+                                        let epMeta = seasonDetails[epNum]
+                                        let epProg = library.progress[ep.id] ?? 0
+                                        let epWatched = library.isWatched(ep)
+                                        Button {
+                                            library.play(ep)
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 8) {
+                                                ZStack(alignment: .bottomLeading) {
+                                                    if let still = epMeta?.still_path, let req = ArtworkRequests.request(still, size: "w300") {
+                                                        AsyncImage(request: req) { phase in
+                                                            if let img = phase.image {
+                                                                img.resizable().scaledToFill()
+                                                            } else {
+                                                                LiquidShimmer(cornerRadius: 10)
+                                                            }
+                                                        }
+                                                    } else {
+                                                        Art(film: ep, remote: nil, wide: true)
+                                                    }
+                                                    if epProg > 0 {
+                                                        GeometryReader { g in
+                                                            ZStack(alignment: .leading) {
+                                                                Capsule().fill(.black.opacity(0.6))
+                                                                LiquidFill(leadingGlow: false)
+                                                                    .frame(width: g.size.width * min(1, epProg / 100.0))
+                                                            }
+                                                            .clipShape(Capsule())
+                                                        }
+                                                        .frame(height: 4)
+                                                        .padding(8)
+                                                    }
+                                                }
+                                                .frame(width: 244, height: 138)
+                                                .clipShape(RoundedRectangle(cornerRadius: 11))
+                                                .overlay(alignment: .topTrailing) {
+                                                    if epWatched {
+                                                        Image(systemName: "checkmark.circle.fill")
+                                                            .foregroundStyle(amber)
+                                                            .padding(7)
+                                                    }
+                                                }
+                                                .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(.primary.opacity(0.12), lineWidth: 1))
+
+                                                HStack {
+                                                    Text("E\(epNum) · \(epMeta?.name ?? ep.url.deletingPathExtension().lastPathComponent)")
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    Spacer()
+                                                    if let rt = epMeta?.runtime, rt > 0 {
+                                                        Text("\(rt)m").font(.caption).foregroundStyle(.secondary)
+                                                    }
+                                                }
+                                                if let epOv = epMeta?.overview, !epOv.isEmpty {
+                                                    Text(epOv)
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(2)
+                                                }
+                                            }
+                                            .frame(width: 244, alignment: .leading)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            Button(epWatched ? "Mark as Unwatched" : "Mark as Watched") { library.toggleWatched(for: ep) }
+                                            if epProg > 0 { Button("Reset Progress") { library.resetProgress(for: ep) } }
+                                            if !ep.isRemote {
+                                                Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([ep.url]) }
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        .padding(.horizontal, 40)
+                    }
+
+                    // 2. Collection / Franchise Ahead (Movies)
+                    if collectionMovies.count >= 2 {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(match?.collection_name ?? "In This Collection")
+                                .font(.title3.bold())
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(alignment: .top, spacing: 16) {
+                                    ForEach(collectionMovies) { item in
+                                        let p = library.isWatched(item) ? 100.0 : (library.progress[item.id] ?? 0)
+                                        LibraryTile(
+                                            film: item,
+                                            hit: library.info[item.id],
+                                            selected: item == film,
+                                            progress: p,
+                                            badgeText: item == film ? "Viewing" : nil
+                                        ) {
+                                            if item != film { onOpenFilm(item) }
+                                        }
+                                        .frame(width: 142)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        .padding(.horizontal, 40)
+                    }
+
+                    // 3. Cast & Crew with Circular Headshots
+                    if !castList.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Cast & Crew").font(.title3.bold())
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(alignment: .top, spacing: 18) {
+                                    ForEach(Array(castList.enumerated()), id: \.offset) { _, person in
+                                        Button {
+                                            onFilterPerson(person.name)
+                                        } label: {
+                                            VStack(spacing: 7) {
+                                                Group {
+                                                    if let pp = person.photo, let req = ArtworkRequests.request(pp, size: "w185") {
+                                                        AsyncImage(request: req) { phase in
+                                                            if let img = phase.image {
+                                                                img.resizable().scaledToFill()
+                                                            } else {
+                                                                LiquidShimmer(cornerRadius: 42)
+                                                            }
+                                                        }
+                                                    } else {
+                                                        ZStack {
+                                                            Color.primary.opacity(0.08)
+                                                            Text(String(person.name.prefix(1)))
+                                                                .font(.title2.bold())
+                                                                .foregroundStyle(.secondary)
+                                                        }
+                                                    }
+                                                }
+                                                .frame(width: 82, height: 82)
+                                                .clipShape(Circle())
+                                                .overlay(Circle().strokeBorder(.primary.opacity(0.14), lineWidth: 1))
+
+                                                Text(person.name)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                if !person.role.isEmpty {
+                                                    Text(person.role)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            .frame(width: 92)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Filter library by \(person.name)")
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        .padding(.horizontal, 40)
+                    }
+
+                    // 4. Trailers
+                    if let trailers = match?.trailers, !trailers.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Trailers").font(.title3.bold())
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(spacing: 16) {
+                                    ForEach(trailers) { tr in
+                                        Button {
+                                            if let u = URL(string: "https://www.youtube.com/watch?v=\(tr.key)") {
+                                                NSWorkspace.shared.open(u)
+                                            }
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                ZStack {
+                                                    if let thumbURL = URL(string: "https://i.ytimg.com/vi/\(tr.key)/hqdefault.jpg") {
+                                                        AsyncImage(url: thumbURL) { phase in
+                                                            if let img = phase.image {
+                                                                img.resizable().scaledToFill()
+                                                            } else {
+                                                                LiquidShimmer(cornerRadius: 11)
+                                                            }
+                                                        }
+                                                    }
+                                                    Image(systemName: "play.fill")
+                                                        .font(.title3)
+                                                        .foregroundStyle(.white)
+                                                        .frame(width: 44, height: 44)
+                                                        .glassEffect(.regular, in: Circle())
+                                                }
+                                                .frame(width: 236, height: 132)
+                                                .clipShape(RoundedRectangle(cornerRadius: 11))
+                                                .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(.primary.opacity(0.12), lineWidth: 1))
+
+                                                Text(tr.name)
+                                                    .font(.caption.weight(.medium))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                            }
+                                            .frame(width: 236, alignment: .leading)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        .padding(.horizontal, 40)
+                    }
+
+                    // 5. Extras or Blu-ray Playlists
+                    if !film.extras.isEmpty || (film.isBluRayDisc && film.bluRayTitles.count > 1) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(film.isBluRayDisc ? "Disc Titles & Extras" : "Bonus Extras").font(.title3.bold())
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(spacing: 12) {
+                                    if film.isBluRayDisc {
+                                        ForEach(film.bluRayTitles) { bd in
+                                            Button {
+                                                library.play(film, restart: !bd.isMainFeature, bluRayTitle: bd)
+                                            } label: {
+                                                HStack(spacing: 10) {
+                                                    Image(systemName: bd.isMainFeature ? "opticaldisc.fill" : "film")
+                                                        .foregroundStyle(bd.isMainFeature ? amber : .secondary)
+                                                    Text(bd.name).font(.subheadline.weight(.medium))
+                                                }
+                                                .padding(.horizontal, 14)
+                                                .padding(.vertical, 10)
+                                                .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    ForEach(film.extras, id: \.self) { ex in
+                                        Button {
+                                            library.play(Film(ex), restart: true)
+                                        } label: {
+                                            HStack(spacing: 10) {
+                                                Image(systemName: "film.stack").foregroundStyle(amber)
+                                                Text(ex.deletingPathExtension().lastPathComponent).font(.subheadline.weight(.medium)).lineLimit(1)
+                                            }
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 10)
+                                            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 40)
+                    }
+
+                    // 6. You Might Also Like (Matched to Your Library)
+                    if !similarInLibrary.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("You Might Also Like").font(.title3.bold())
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(alignment: .top, spacing: 16) {
+                                    ForEach(similarInLibrary) { item in
+                                        let p = library.isWatched(item) ? 100.0 : (library.progress[item.id] ?? 0)
+                                        LibraryTile(
+                                            film: item,
+                                            hit: library.info[item.id],
+                                            selected: false,
+                                            progress: p,
+                                            badgeText: item.episode != nil ? "TV" : nil
+                                        ) {
+                                            onOpenFilm(item)
+                                        }
+                                        .frame(width: 142)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        .padding(.horizontal, 40)
+                    }
+
+                    // 7. Subtle Technical File Specs Bar (works for matched & unmatched local files)
+                    if film.url.isFileURL {
+                        HStack(spacing: 12) {
+                            if let tech = techInfo {
+                                Text(tech.fileName)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Text(tech.summaryParts.joined(separator: "  ·  "))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            } else if loadingTech {
+                                LiquidShimmer(cornerRadius: 6).frame(width: 240, height: 14)
+                                Spacer()
+                                LiquidShimmer(cornerRadius: 6).frame(width: 260, height: 14)
+                            }
+                        }
+                        .padding(.horizontal, 40)
+                        .padding(.top, 4)
+                    }
+                }
+                .padding(.bottom, 42)
+            }
+
+        }
+        .background(canvasColor)
+        .ignoresSafeArea(.container, edges: .top)
+        .onExitCommand(perform: onBack)
+        .background(SwipeBackGestureMonitor(onBack: onBack).allowsHitTesting(false))
+        .sheet(isPresented: $artworkPickerOpen) {
+            ArtworkPickerSheet(library: library, film: film)
+        }
+        .confirmationDialog(
+            "Move \"\(match?.title ?? match?.name ?? film.title)\" to Trash?",
+            isPresented: $deletePromptOpen,
+            titleVisibility: .visible
+        ) {
+            Button("Move to Trash", role: .destructive) {
+                library.deleteFilms(pendingDelete)
+                pendingDelete = []
+                onBack()
+            }
+            Button("Cancel", role: .cancel) { pendingDelete = [] }
+        }
+        .onAppear {
+            if useMatchedTransition {
+                detailContentRevealed = false
+                withAnimation(.spring(response: 0.48, dampingFraction: 0.86).delay(0.06)) {
+                    detailContentRevealed = true
+                }
+            } else {
+                detailContentRevealed = true
+            }
+        }
+        .task(id: film.id) {
+            library.select(film)
+            selectedSeason = film.season ?? seasons.first ?? 1
+            await library.metadata(film)
+            if let sec = await Artwork.shared.duration(target), !Task.isCancelled {
+                durationSeconds = sec
+            }
+            loadingTech = true
+            techInfo = await MediaTechProbe.shared.probe(target)
+            loadingTech = false
+        }
+        .task(id: "\(film.id)-\(selectedSeason)-\(match?.id ?? 0)") {
+            guard isShow, let showID = match?.id, showID > 0 else { return }
+            loadingSeason = true
+            seasonDetails = await Artwork.shared.seasonEpisodes(showID: showID, season: selectedSeason, token: Vault.read("tmdb"))
+            loadingSeason = false
+        }
+    }
+}
+
 
 struct Home: View {
     @ObservedObject var library: Library
@@ -1621,23 +2944,43 @@ struct Home: View {
     private var canvasColor: Color {
         colorScheme == .dark ? ink : Color(nsColor: .windowBackgroundColor)
     }
+
     @State private var ratingOpen = false
-    @State private var episodesOpen = false
-    @State private var bluRayOpen = false
-    @State private var extrasOpen = false
     @State private var artworkPickerFilm: Film?
     @State private var queueOpen = false
     @State private var addProfileOpen = false
     @State private var statsOpen = false
     @State private var newProfileName = ""
-    @State private var castOpen = false
-    @State private var overviewOpen = false
-    @State private var profileFlipAngle: Double = 0
-    @State private var activeCollection: (id: Int, name: String)?
+    @Namespace private var heroNamespace
+    @State private var detailFilm: Film?
+    @State private var animateHeroTransition = false
+
+    private func openDetail(_ film: Film, fromSelectedHome: Bool = false) {
+        let shouldAnimate = fromSelectedHome && filter == "Home" && library.selected == film && detailFilm == nil
+        animateHeroTransition = shouldAnimate
+        library.select(film)
+        if shouldAnimate {
+            withAnimation(.spring(response: 0.46, dampingFraction: 0.86)) {
+                detailFilm = film
+            }
+        } else {
+            detailFilm = film
+        }
+    }
+
+    private func closeDetail() {
+        if animateHeroTransition && filter == "Home" {
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) {
+                detailFilm = nil
+            }
+        } else {
+            detailFilm = nil
+        }
+    }
     @State private var pendingDelete: [Film] = []
     @State private var pendingDeleteTitle = ""
     @State private var deletePromptOpen = false
-    @State private var filter = "Library"
+    @State private var filter = "Home"
     @State private var sortBy = "title"
     @State private var search = ""
     @State private var durations = [String: Double]()
@@ -1645,38 +2988,107 @@ struct Home: View {
     @State private var newlyAddedIDs = Set<String>()
     @State private var seededKnownIDs = false
     @State private var preloadTask: Task<Void, Never>?
+    @State private var homeSnowBox = SnowLedgeBox()
+    @State private var snowEnabled: Bool = WinterSnowOverlay.isWinterDate
+    @State private var moviesBackdropID: String?
+    @State private var tvBackdropID: String?
+    @State private var homeBgColor: Color?
+    @State private var moviesBgColor: Color?
+    @State private var moviesBgBrightness: Double = 0.35
+    @State private var tvBgColor: Color?
+    @State private var tvBgBrightness: Double = 0.35
+    @State private var personFilter: String?
+    @State private var hoveredHeroBtn: String?
+    @State private var hoveredTileID: String?
+    @State private var profileFlipAngle: Double = 0
+
+    private var generation: Int { library.generation }
+
+    private func prepareTabBackdropsIfNeeded(from list: [Film]) {
+        let movies = list.filter { $0.episode == nil && library.isAllowedForActiveProfile($0) }
+        if moviesBackdropID == nil || !movies.contains(where: { $0.id == moviesBackdropID }) {
+            let withBD = movies.filter { !(library.info[$0.id]?.backdrop_path ?? "").isEmpty }
+            if let pick = withBD.randomElement() ?? movies.first {
+                moviesBackdropID = pick.id
+            }
+        }
+        let shows = list.filter { $0.episode != nil && library.isAllowedForActiveProfile($0) }
+        if tvBackdropID == nil || !shows.contains(where: { $0.id == tvBackdropID }) {
+            let withBD = shows.filter { !(library.info[$0.id]?.backdrop_path ?? "").isEmpty }
+            if let pick = withBD.randomElement() ?? shows.first {
+                tvBackdropID = pick.id
+            }
+        }
+    }
 
     private func preloadLibraryAssets(_ list: [Film]) {
         preloadTask?.cancel()
-        let targets = Array(list.prefix(24))
+        prepareTabBackdropsIfNeeded(from: list)
+        // Deduplicate TV shows so we don't redundantly fetch the same show artwork 20 times
+        var seenShows = Set<String>()
+        var targets = [Film]()
+        for f in list {
+            if f.episode != nil {
+                let k = f.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if seenShows.insert(k).inserted { targets.append(f) }
+            } else {
+                targets.append(f)
+            }
+        }
+        let batch = Array(targets.prefix(60))
         preloadTask = Task(priority: .utility) {
-            for film in targets {
+            // Phase 1: Ensure TMDB metadata for every title is ready before user switches to Movies/TV
+            for film in batch {
                 if Task.isCancelled { return }
                 await library.metadata(film)
+            }
+            if Task.isCancelled { return }
+            prepareTabBackdropsIfNeeded(from: list)
+
+            // Phase 2: Concurrently warm posters (w342), backdrops (w1280), trimmed logos (w500), durations & ratings
+            for film in batch {
+                if Task.isCancelled { return }
                 if durations[film.id] == nil, let sec = await Artwork.shared.duration(film), !Task.isCancelled {
                     durations[film.id] = sec
                 }
-                if let hit = library.info[film.id] {
-                    _ = await RatingLookup.ratings(id: hit.id, movie: film.episode == nil)
-                    if let bd = hit.backdrop_path, !bd.hasPrefix("file://"),
-                       let req = ArtworkRequests.request(bd, wide: true),
-                       ArtworkRequests.session.configuration.urlCache?.cachedResponse(for: req) == nil {
-                        _ = try? await ArtworkRequests.session.data(for: req)
-                    }
-                    if let lg = hit.logo_path, !lg.hasPrefix("file://") {
-                        let resolved = lg.lowercased().hasSuffix(".svg") ? String(lg.dropLast(4)) + ".png" : lg
-                        if let req = ArtworkRequests.request(resolved, size: "w500"),
-                           ArtworkRequests.session.configuration.urlCache?.cachedResponse(for: req) == nil {
-                            _ = try? await ArtworkRequests.session.data(for: req)
+                guard let hit = library.info[film.id] else { continue }
+                _ = await RatingLookup.ratings(id: hit.id, movie: film.episode == nil)
+                let session = ArtworkRequests.session
+                let cache = session.configuration.urlCache
+
+                if let poster = hit.poster_path, !poster.hasPrefix("file://"),
+                   let req = ArtworkRequests.request(poster, wide: false),
+                   cache?.cachedResponse(for: req) == nil {
+                    _ = try? await session.data(for: req)
+                }
+                if let bd = hit.backdrop_path, !bd.hasPrefix("file://"),
+                   let req = ArtworkRequests.request(bd, wide: true),
+                   cache?.cachedResponse(for: req) == nil {
+                    _ = try? await session.data(for: req)
+                }
+                if let lg = hit.logo_path, !lg.hasPrefix("file://") {
+                    let resolved = lg.lowercased().hasSuffix(".svg") ? String(lg.dropLast(4)) + ".png" : lg
+                    if TrimmedTitleLogoCache.cached(resolved) == nil,
+                       let req = ArtworkRequests.request(resolved, size: "w500") {
+                        let data: Data? = {
+                            if let c = cache?.cachedResponse(for: req) { return c.data }
+                            return nil
+                        }()
+                        let raw: Data?
+                        if let data { raw = data }
+                        else if let (d, r) = try? await session.data(for: req), (r as? HTTPURLResponse)?.statusCode == 200 { raw = d }
+                        else { raw = nil }
+                        if let raw, let trimmed = await Task.detached(priority: .utility, operation: {
+                            TrimmedTitleLogoCache.trimTransparentPadding(from: raw)
+                        }).value {
+                            TrimmedTitleLogoCache.store(trimmed, for: resolved)
                         }
                     }
                 }
             }
         }
     }
-    private var generation: Int { library.generation }
 
-    /// Smart library search: matches titles, cast, directors, genres, years, and natural phrases.
     private func matchesSearch(_ film: Film, query rawQuery: String) -> Bool {
         let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return true }
@@ -1697,33 +3109,22 @@ struct Home: View {
         var matchedSmart = false
         for token in tokens {
             if token == "unwatched" || token == "new" {
-                if watched { return false }
-                matchedSmart = true
+                if watched { return false }; matchedSmart = true
             } else if token == "watched" || token == "finished" {
-                if !watched { return false }
-                matchedSmart = true
+                if !watched { return false }; matchedSmart = true
             } else if token == "short" {
-                if durSec <= 0 || durSec > 6300 { return false }
-                matchedSmart = true
+                if durSec <= 0 || durSec > 6300 { return false }; matchedSmart = true
             } else if token == "long" {
-                if durSec < 8100 { return false }
-                matchedSmart = true
+                if durSec < 8100 { return false }; matchedSmart = true
             } else if token == "4k" || token == "uhd" {
-                if !film.url.lastPathComponent.lowercased().contains("2160") &&
-                   !film.url.lastPathComponent.lowercased().contains("4k") { return false }
-                matchedSmart = true
-            } else if token == "bluray" || token == "blu-ray" || token == "bdmv" {
-                if !film.isBluRayDisc { return false }
+                if !film.url.lastPathComponent.lowercased().contains("2160") && !film.url.lastPathComponent.lowercased().contains("4k") { return false }
                 matchedSmart = true
             } else if token == "top" || token == "best" || token == "rated" {
-                if (match?.vote_average ?? 0) < 7.5 { return false }
-                matchedSmart = true
+                if (match?.vote_average ?? 0) < 7.5 { return false }; matchedSmart = true
             } else if token == "continue" || token == "resume" {
-                if prog <= 0 || prog >= 95 { return false }
-                matchedSmart = true
+                if prog <= 0 || prog >= 95 { return false }; matchedSmart = true
             } else if token.count == 4, Int(token) != nil {
-                if year != token { return false }
-                matchedSmart = true
+                if year != token { return false }; matchedSmart = true
             } else if genres.contains(where: { $0.contains(token) }) || people.contains(where: { $0.contains(token) }) {
                 matchedSmart = true
             } else if title.contains(token) || (match?.overview?.lowercased().contains(token) == true) {
@@ -1735,44 +3136,12 @@ struct Home: View {
         return matchedSmart
     }
 
-    private var tabItems: [Film] {
-        library.films.filter { f in
-            let progress = library.progress[f.id] ?? 0
-            return filter == "Library"
-                || (filter == "Movies" && f.episode == nil)
-                || (filter == "TV" && f.episode != nil)
-                || (filter == "Continue" && progress > 0 && progress < 95)
-        }
+    private var allowedFilms: [Film] {
+        library.films.filter { library.isAllowedForActiveProfile($0) }
     }
 
-    var visible: [Film] {
-        tabItems.filter { film in
-            if let col = activeCollection {
-                guard library.info[film.id]?.collection_id == col.id else { return false }
-            }
-            return matchesSearch(film, query: search)
-        }
-    }
-
-    /// Returns the collection (id, name, count) if the selected movie belongs to a TMDB collection with 2+ titles in the library.
-    private func collectionFor(_ film: Film) -> (id: Int, name: String, count: Int)? {
-        guard let m = library.info[film.id],
-              let cid = m.collection_id,
-              let cname = m.collection_name, !cname.isEmpty else { return nil }
-        let count = library.films.filter { library.info[$0.id]?.collection_id == cid }.count
-        return count >= 2 ? (cid, cname, count) : nil
-    }
-
-    private var emptyTabMessage: String {
-        if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "No matching titles"
-        }
-        switch filter {
-        case "Continue": return "Nothing in Continue Watching"
-        case "Movies": return "No movies in your library"
-        case "TV": return "No TV shows in your library"
-        default: return "No matching titles"
-        }
+    private var searchedAllowed: [Film] {
+        allowedFilms.filter { matchesSearch($0, query: search) }
     }
 
     private func movieVersionKey(for film: Film) -> String {
@@ -1782,38 +3151,14 @@ struct Home: View {
         return "mv::\(normTitle)|\(yr)"
     }
 
-    private func versionLabel(for film: Film) -> String {
-        let name = (film.bdmvRoot ?? film.url).lastPathComponent.lowercased()
-        var tags = [String]()
-        if film.isBluRayDisc { tags.append("Blu-ray") }
-        if name.contains("2160") || name.contains("4k") || name.contains("uhd") { tags.append("4K") }
-        else if name.contains("1080") { tags.append("1080p") }
-        else if name.contains("720") { tags.append("720p") }
-        if name.contains("dovi") || name.contains("dv.") || name.contains("dolby.vision") { tags.append("DV") }
-        else if name.contains("hdr10+") || name.contains("hdr10plus") { tags.append("HDR10+") }
-        else if name.contains("hdr") { tags.append("HDR") }
-        if name.contains("remux") { tags.append("Remux") }
-        if name.contains("director") { tags.append("Director's Cut") }
-        else if name.contains("extended") { tags.append("Extended") }
-        else if name.contains("imax") { tags.append("IMAX") }
-        return tags.isEmpty ? film.url.deletingPathExtension().lastPathComponent : tags.joined(separator: " · ")
-    }
-
-    private func movieVersions(for film: Film) -> [Film] {
-        guard film.episode == nil else { return [] }
-        let key = movieVersionKey(for: film)
-        return library.films.filter { $0.episode == nil && movieVersionKey(for: $0) == key }
-    }
-
-    /// Groups episodes of the same TV show and multi-version editions of the same movie into one poster card.
-    private var groupedVisible: [LibraryGroup] {
+    private func groupFilms(_ source: [Film]) -> [LibraryGroup] {
         var result = [LibraryGroup]()
         var showBuckets = [String: [Film]]()
         var showOrder = [String]()
         var movieBuckets = [String: [Film]]()
         var movieOrder = [String]()
 
-        for film in visible {
+        for film in source {
             if film.episode != nil {
                 let key = film.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if showBuckets[key] == nil { showOrder.append(key) }
@@ -1827,12 +3172,8 @@ struct Home: View {
 
         for key in movieOrder {
             guard let versions = movieBuckets[key], !versions.isEmpty else { continue }
-            if versions.count == 1 {
-                result.append(LibraryGroup(id: versions[0].id, isShow: false, episodes: versions, active: versions[0]))
-            } else {
-                let active = (library.selected.flatMap { sel in versions.first { $0 == sel } }) ?? versions[0]
-                result.append(LibraryGroup(id: "ver::\(key)", isShow: false, episodes: versions, active: active))
-            }
+            let active = (library.selected.flatMap { sel in versions.first { $0 == sel } }) ?? versions[0]
+            result.append(LibraryGroup(id: versions.count == 1 ? versions[0].id : "ver::\(key)", isShow: false, episodes: versions, active: active))
         }
 
         for key in showOrder {
@@ -1842,24 +3183,17 @@ struct Home: View {
                 return ($0.episode ?? 0) < ($1.episode ?? 0)
             }
             let active: Film
-            if let sel = library.selected, sorted.contains(sel) {
-                active = sel
-            } else if let inProgress = sorted.first(where: { let p = library.progress[$0.id] ?? 0; return p > 0 && p < 95 }) {
-                active = inProgress
-            } else if let unwatched = sorted.first(where: { !library.isWatched($0) }) {
-                active = unwatched
-            } else {
-                active = sorted[0]
-            }
+            if let sel = library.selected, sorted.contains(sel) { active = sel }
+            else if let inProg = sorted.first(where: { let p = library.progress[$0.id] ?? 0; return p > 0 && p < 95 }) { active = inProg }
+            else if let unwatched = sorted.first(where: { !library.isWatched($0) }) { active = unwatched }
+            else { active = sorted[0] }
             result.append(LibraryGroup(id: "show::\(key)", isShow: true, episodes: sorted, active: active))
         }
+        return result
+    }
 
-        return result.sorted { a, b in
-            if filter == "Continue" {
-                let la = a.episodes.map { library.lastWatchedDate(for: $0) }.max() ?? 0
-                let lb = b.episodes.map { library.lastWatchedDate(for: $0) }.max() ?? 0
-                if abs(la - lb) > 0.5 { return la > lb }
-            }
+    private func sortGroups(_ groups: [LibraryGroup]) -> [LibraryGroup] {
+        groups.sorted { a, b in
             switch sortBy {
             case "recent":
                 if a.active.addedDate != b.active.addedDate { return a.active.addedDate > b.active.addedDate }
@@ -1878,19 +3212,15 @@ struct Home: View {
                 let sb = db > 0 ? db : Double.greatestFiniteMagnitude
                 if abs(sa - sb) > 1 { return sa < sb }
             case "resolution":
-                func qualityRank(_ f: Film) -> Int {
+                func qRank(_ f: Film) -> Int {
                     let n = (f.bdmvRoot ?? f.url).lastPathComponent.lowercased()
-                    var score = 0
-                    if n.contains("2160") || n.contains("4k") || n.contains("uhd") { score += 400 }
-                    else if n.contains("1080") { score += 200 }
-                    else if n.contains("720") { score += 100 }
+                    var score = n.contains("2160") || n.contains("4k") || n.contains("uhd") ? 400 : (n.contains("1080") ? 200 : 100)
                     if f.isBluRayDisc || n.contains("remux") { score += 40 }
                     if n.contains("dovi") || n.contains("dv.") || n.contains("dolby") { score += 25 }
                     else if n.contains("hdr") { score += 15 }
                     return score
                 }
-                let qa = qualityRank(a.active)
-                let qb = qualityRank(b.active)
+                let qa = qRank(a.active), qb = qRank(b.active)
                 if qa != qb { return qa > qb }
             default:
                 break
@@ -1899,356 +3229,297 @@ struct Home: View {
         }
     }
 
-    private func showEpisodes(for film: Film) -> [Film] {
-        guard film.episode != nil else { return [] }
-        let key = film.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return library.films
-            .filter { $0.episode != nil && $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }
-            .sorted {
-                if ($0.season ?? 0) != ($1.season ?? 0) { return ($0.season ?? 0) < ($1.season ?? 0) }
-                return ($0.episode ?? 0) < ($1.episode ?? 0)
+    /// Home Tab: strictly unfiltered continuous horizontal stream = Continue Watching -> Start Watching.
+    private var homeStream: (continueItems: [LibraryGroup], startItems: [LibraryGroup]) {
+        let all = groupFilms(allowedFilms)
+        let cont = all
+            .filter { g in g.episodes.contains { let p = library.progress[$0.id] ?? 0; return p > 0 && p < 95 } }
+            .sorted { a, b in
+                let la = a.episodes.map { library.lastWatchedDate(for: $0) }.max() ?? 0
+                let lb = b.episodes.map { library.lastWatchedDate(for: $0) }.max() ?? 0
+                return la > lb
             }
+        let contIDs = Set(cont.map(\.id))
+
+        // Build personal taste profile from watched genres & directors
+        var genreWeight = [String: Double]()
+        var directorWeight = [String: Double]()
+        for f in allowedFilms where library.isWatched(f) {
+            if let m = library.info[f.id] {
+                for g in m.genreNames { genreWeight[g, default: 0] += 1.0 }
+                if let d = m.director { directorWeight[d, default: 0] += 2.5 }
+            }
+        }
+
+        let startCandidates = all.filter { !contIDs.contains($0.id) }
+        var startScores = [String: Double](minimumCapacity: startCandidates.count)
+        let now = Date()
+        for g in startCandidates {
+            let f = g.active
+            let m = library.info[f.id]
+            var score = 0.0
+            if !library.isWatched(f) { score += 20.0 }
+            if let id = m?.id, library.traktWatchlistTMDB.contains(id) { score += 14.0 }
+            if let m {
+                score += (m.vote_average ?? 0) * 1.4
+                for gName in m.genreNames { score += (genreWeight[gName] ?? 0) * 2.2 }
+                if let dir = m.director { score += (directorWeight[dir] ?? 0) * 2.5 }
+            } else {
+                score += 8.0
+            }
+            let ageDays = max(0, now.timeIntervalSince(f.addedDate) / 86400.0)
+            if ageDays < 14 { score += max(0, 6.0 - ageDays * 0.4) }
+            startScores[g.id] = score
+        }
+        let start = startCandidates.sorted { a, b in
+            let sa = startScores[a.id] ?? 0
+            let sb = startScores[b.id] ?? 0
+            if abs(sa - sb) > 0.05 { return sa > sb }
+            return a.active.addedDate > b.active.addedDate
+        }
+        return (cont, start)
     }
 
-    private func stepSelection(by delta: Int) {
-        let groups = groupedVisible
-        guard !groups.isEmpty else { return }
-        let currentIndex = groups.firstIndex { group in
-            group.active == library.selected || (library.selected != nil && group.episodes.contains(library.selected!))
-        } ?? 0
-        let nextIndex = min(groups.count - 1, max(0, currentIndex + delta))
-        library.select(groups[nextIndex].active)
+    private var movieGroups: [LibraryGroup] {
+        sortGroups(groupFilms(searchedAllowed.filter { $0.episode == nil }))
+    }
+
+    private var tvGroups: [LibraryGroup] {
+        sortGroups(groupFilms(searchedAllowed.filter { $0.episode != nil }))
+    }
+
+    private var libraryFilteredFilms: [Film] {
+        allowedFilms.filter { film in
+            if let pf = personFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !pf.isEmpty {
+                let m = library.info[film.id]
+                let dirMatch = m?.director?.lowercased().contains(pf) == true
+                let castMatch = m?.cast?.contains(where: { $0.lowercased().contains(pf) }) == true
+                    || m?.cast_members?.contains(where: { $0.name.lowercased().contains(pf) }) == true
+                if !dirMatch && !castMatch { return false }
+            }
+            return matchesSearch(film, query: search)
+        }
+    }
+
+    private var allLibraryGroups: [LibraryGroup] {
+        sortGroups(groupFilms(libraryFilteredFilms))
+    }
+
+    private var activeTabGroups: [LibraryGroup] {
+        switch filter {
+        case "Home":
+            let st = homeStream
+            return st.continueItems + st.startItems
+        case "Movies": return movieGroups
+        case "TV": return tvGroups
+        default: return allLibraryGroups
+        }
+    }
+
+    private func activeHeroFilm() -> Film? {
+        let pool = activeTabGroups
+        if let sel = library.selected, pool.contains(where: { $0.active == sel || $0.episodes.contains(sel) }) {
+            return sel
+        }
+        return pool.first?.active
     }
 
     private func pickSurprise() {
-        let pool = groupedVisible.map(\.active).filter { $0 != library.selected }
+        let pool = activeTabGroups.map(\.active).filter { $0 != library.selected }
         let unwatched = pool.filter { !library.isWatched($0) }
         if let choice = (unwatched.isEmpty ? pool : unwatched).randomElement() {
             library.select(choice)
         }
     }
 
-    func icon(_ symbol: String) -> some View {
-        Image(systemName: symbol).frame(width: 24, height: 24)
+    private func stepSelection(by delta: Int) {
+        let groups = activeTabGroups
+        guard !groups.isEmpty else { return }
+        let idx = groups.firstIndex { g in
+            g.active == library.selected || (library.selected != nil && g.episodes.contains(library.selected!))
+        } ?? 0
+        let next = min(groups.count - 1, max(0, idx + delta))
+        library.select(groups[next].active)
     }
 
     private func formatDuration(_ seconds: Double) -> String? {
         let totalMinutes = Int((seconds / 60).rounded())
         guard totalMinutes > 0 else { return nil }
-        let hours = totalMinutes / 60
-        let minutes = totalMinutes % 60
-        if hours > 0 && minutes > 0 { return "\(hours)h \(minutes)m" }
-        if hours > 0 { return "\(hours)h" }
-        return "\(minutes)m"
+        let h = totalMinutes / 60, m = totalMinutes % 60
+        if h > 0 && m > 0 { return "\(h)h \(m)m" }
+        return h > 0 ? "\(h)h" : "\(m)m"
     }
 
     private func heroMeta(for film: Film, match: Match?) -> String {
         var parts = [String]()
-        if film.isBluRayDisc { parts.append("Blu-ray Disc") }
-        if let genres = match?.genreNames, !genres.isEmpty {
-            parts.append(genres.joined(separator: ", "))
-        }
-        let rawDate = match?.release_date ?? match?.first_air_date ?? ""
-        let prefix = String(rawDate.prefix(4))
-        if prefix.count == 4, Int(prefix) != nil {
-            parts.append(prefix)
-        } else if !film.year.isEmpty {
-            parts.append(film.year)
-        }
+        if film.isBluRayDisc { parts.append("Blu-ray") }
+        if let genres = match?.genreNames, !genres.isEmpty { parts.append(genres.joined(separator: ", ")) }
+        let prefix = String((match?.release_date ?? match?.first_air_date ?? film.year).prefix(4))
+        if !prefix.isEmpty { parts.append(prefix) }
         let stored = defaults.double(forKey: "duration." + film.key)
         let seconds = durations[film.id] ?? (stored > 0 ? stored : film.remoteDuration)
-        if let seconds, let formatted = formatDuration(seconds) {
-            parts.append(formatted)
-        }
+        if let seconds, let formatted = formatDuration(seconds) { parts.append(formatted) }
         return parts.joined(separator: "  ·  ")
     }
 
-    func hero(_ film: Film) -> some View {
+    @ViewBuilder
+    private func tileContextMenu(for group: LibraryGroup) -> some View {
+        let film = group.active
+        let tileWatched = library.isWatched(film)
+        Button { openDetail(film) } label: {
+            Label("View Details", systemImage: "info.circle")
+        }
+        Button { library.play(film) } label: {
+            Label((library.progress[film.id] ?? 0) > 0 ? "Resume" : "Play", systemImage: "play.fill")
+        }
+        Button { library.enqueueNext(film) } label: {
+            Label("Play Next", systemImage: "text.insert")
+        }
+        Button { library.toggleWatched(for: film) } label: {
+            Label(tileWatched ? "Mark as Unwatched" : "Mark as Watched",
+                  systemImage: tileWatched ? "eye.slash" : "checkmark.circle")
+        }
+        if !film.isRemote {
+            Button { NSWorkspace.shared.activateFileViewerSelecting([film.bdmvRoot ?? film.dvdRoot ?? film.url]) } label: {
+                Label("Reveal in Finder", systemImage: "folder")
+            }
+        }
+        Button { library.refreshMetadata(for: film) } label: {
+            Label("Refresh Artwork & Info", systemImage: "arrow.clockwise")
+        }
+        if (library.info[film.id]?.id ?? 0) > 0 {
+            Button { artworkPickerFilm = film } label: {
+                Label("Choose Artwork…", systemImage: "photo.on.rectangle.angled")
+            }
+        }
+        Divider()
+        Button(role: .destructive) {
+            pendingDelete = group.episodes
+            let name = library.info[film.id]?.title ?? library.info[film.id]?.name ?? film.title
+            pendingDeleteTitle = group.isShow && group.episodes.count > 1 ? "\(name) (\(group.episodes.count) episodes)" : name
+            deletePromptOpen = true
+        } label: {
+            Label(film.isRemote ? "Remove from Library" : "Move to Trash…", systemImage: "trash")
+        }
+    }
+
+    private func hero(_ film: Film, compact: Bool = false) -> some View {
         let match = library.info[film.id]
         let position = library.progress[film.id] ?? 0
         let resume = position > 0 && position < 95
         let watched = library.isWatched(film)
         let rewatch = watched && !resume
         let meta = heroMeta(for: film, match: match)
-        let episodes = showEpisodes(for: film)
-        let versions = movieVersions(for: film)
         let primaryLabel = film.episode != nil
             ? (resume ? "Resume \(film.label)" : (rewatch ? "Rewatch \(film.label)" : "Play \(film.label)"))
             : (resume ? "Resume" : (rewatch ? "Rewatch" : "Play"))
-        let buttonMode: ResumeProgressButton.FillMode = resume
-            ? .progress(position)
-            : (rewatch ? .full : .empty)
+        let buttonMode: ResumeProgressButton.FillMode = resume ? .progress(position) : (rewatch ? .full : .empty)
 
-        return VStack(alignment: .leading, spacing: 14) {
-            TitleLogo(path: match?.logo_path, title: match?.title ?? match?.name ?? film.title)
-                .padding(.bottom, 10)
-            VStack(alignment: .leading, spacing: 8) {
-                if film.episode != nil || !meta.isEmpty {
-                    HStack(spacing: 8) {
-                        if film.episode != nil {
-                            Text(film.label).foregroundStyle(amber)
-                            if !meta.isEmpty { Text("·").foregroundStyle(.white.opacity(0.45)) }
-                        }
-                        if !meta.isEmpty {
-                            Text(meta).foregroundStyle(.white.opacity(0.75))
-                        }
+        return VStack(alignment: .leading, spacing: compact ? 12 : 16) {
+            Button { openDetail(film, fromSelectedHome: true) } label: {
+                TitleLogo(path: match?.logo_path, title: match?.title ?? match?.name ?? film.title)
+            }
+            .buttonStyle(.plain)
+            .matchedGeometryEffect(id: "hero-logo-\(film.id)", in: heroNamespace)
+            .padding(.bottom, compact ? 10 : 18)
+
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    if film.episode != nil {
+                        Text(film.label).foregroundStyle(amber)
+                        if !meta.isEmpty { Text("·").foregroundStyle(.white.opacity(0.45)) }
                     }
-                    .font(.subheadline.weight(.medium))
-                    .shadow(color: .black.opacity(0.7), radius: 4, y: 1)
+                    if !meta.isEmpty { Text(meta).foregroundStyle(.white.opacity(0.78)) }
                 }
+                .font(.subheadline.weight(.medium))
+                .shadow(color: .black.opacity(0.7), radius: 4, y: 1)
+
                 if let overview = match?.overview, !overview.isEmpty {
-                    Button { overviewOpen.toggle() } label: {
-                        Text(overview).font(.system(size: 18)).lineSpacing(3)
-                            .lineLimit(2).foregroundStyle(.white.opacity(0.9))
+                    Button { openDetail(film, fromSelectedHome: true) } label: {
+                        Text(overview)
+                            .font(.system(size: compact ? 16 : 17.5))
+                            .lineSpacing(3)
+                            .lineLimit(2)
+                            .foregroundStyle(.white.opacity(0.90))
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: 640, alignment: .leading)
-                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Click to read full description")
-                    .popover(isPresented: $overviewOpen) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(match?.title ?? match?.name ?? film.title)
-                                .font(.headline)
-                            ScrollView {
-                                Text(overview)
-                                    .font(.body)
-                                    .lineSpacing(4)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .textSelection(.enabled)
-                            }
-                            .frame(maxHeight: 240)
-                        }
-                        .padding(16)
-                        .frame(width: 400)
-                    }
-                }
-                if let match, (match.director != nil || !(match.cast ?? []).isEmpty) {
-                    let creditRole = film.episode == nil ? "Directed by" : "Created by"
-                    let creditParts: [String] = {
-                        var items = [String]()
-                        if let dir = match.director, !dir.isEmpty { items.append("\(creditRole) \(dir)") }
-                        if let cast = match.cast, !cast.isEmpty { items.append(cast.prefix(3).joined(separator: ", ")) }
-                        return items
-                    }()
-                    Button { castOpen.toggle() } label: {
-                        Text(creditParts.joined(separator: "  ·  "))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.62))
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.plain)
-                    .help("View cast & crew or filter library by person")
-                    .popover(isPresented: $castOpen) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            if let dir = match.director, !dir.isEmpty {
-                                Text(film.episode == nil ? "Director" : "Creator")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                Button {
-                                    search = dir
-                                    castOpen = false
-                                } label: {
-                                    Label(dir, systemImage: "megaphone.fill")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            if let cast = match.cast, !cast.isEmpty {
-                                Text("Cast · Click to filter library")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 5) {
-                                    ForEach(cast, id: \.self) { person in
-                                        Button {
-                                            search = person
-                                            castOpen = false
-                                        } label: {
-                                            HStack {
-                                                Text(person)
-                                                Spacer()
-                                                Image(systemName: "magnifyingglass")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                            if let key = match.trailer_key, let url = URL(string: "https://www.youtube.com/watch?v=\(key)") {
-                                Divider()
-                                Link(destination: url) {
-                                    Label("Watch Official Trailer", systemImage: "play.tv")
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                            }
-                        }
-                        .padding(14)
-                        .frame(width: 244)
-                        .tint(.orange)
-                    }
+                    .help("Open full details")
                 }
             }
+
             HStack(spacing: 12) {
-                ResumeProgressButton(title: primaryLabel, mode: buttonMode) {
+                ResumeProgressButton(title: primaryLabel, mode: buttonMode, onHoverChange: { h in
+                    hoveredHeroBtn = h ? "btn-play" : (hoveredHeroBtn == "btn-play" ? nil : hoveredHeroBtn)
+                }) {
                     library.play(film, restart: rewatch)
                 }
-                if versions.count > 1 {
-                    Menu {
-                        ForEach(versions) { ver in
-                            Button {
-                                library.select(ver)
-                            } label: {
-                                if ver == film {
-                                    Label(versionLabel(for: ver), systemImage: "checkmark")
-                                } else {
-                                    Text(versionLabel(for: ver))
-                                }
-                            }
-                        }
-                    } label: {
-                        Label(versionLabel(for: film), systemImage: "square.on.square")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 36)
-                            .glassEffect(.regular.interactive(), in: Capsule())
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("Switch movie version or cut")
+                .matchedGeometryEffect(id: "hero-play-\(film.id)", in: heroNamespace)
+                .snowCatcher(id: "btn-play", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-play", hoverScale: 1.02)
+
+                Button { openDetail(film, fromSelectedHome: true) } label: {
+                    Image(systemName: "info.circle").frame(width: 24, height: 24)
                 }
-                if let col = collectionFor(film) {
-                    let filtering = activeCollection?.id == col.id
-                    Button {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            activeCollection = filtering ? nil : (col.id, col.name)
-                        }
-                    } label: {
-                        Label(filtering ? "All Titles" : "\(col.count) in Series",
-                              systemImage: filtering ? "xmark" : "square.stack.3d.up")
-                            .frame(minHeight: 24)
-                    }
-                    .buttonStyle(.glass).buttonBorderShape(.capsule)
-                    .help(filtering ? "Exit \(col.name)" : "Show all \(col.count) movies in \(col.name)")
-                }
-                if !film.extras.isEmpty {
-                    Button { extrasOpen = true } label: {
-                        Label("Extras", systemImage: "film.stack")
-                            .frame(minHeight: 24)
-                    }
-                    .buttonStyle(.glass).buttonBorderShape(.capsule)
-                    .help("Watch bonus featurettes & deleted scenes")
-                    .sheet(isPresented: $extrasOpen) {
-                        ExtrasDrawer(
-                            library: library,
-                            movieTitle: match?.title ?? match?.name ?? film.title,
-                            extras: film.extras
-                        )
-                    }
-                }
-                if film.isBluRayDisc && film.bluRayTitles.count > 1 {
-                    Button { bluRayOpen = true } label: {
-                        Label("Titles", systemImage: "opticaldisc")
-                            .frame(minHeight: 24)
-                    }
-                    .buttonStyle(.glass).buttonBorderShape(.capsule)
-                    .help("Choose Main Feature, Alternate Cuts, or Extras")
-                    .sheet(isPresented: $bluRayOpen) {
-                        BluRayDrawer(
-                            library: library,
-                            film: film,
-                            discTitle: match?.title ?? match?.name ?? film.title
-                        )
-                    }
-                }
-                if episodes.count > 1 {
-                    Button { episodesOpen = true } label: {
-                        Label("Episodes", systemImage: "list.bullet.rectangle")
-                            .frame(minHeight: 24)
-                    }
-                    .buttonStyle(.glass).buttonBorderShape(.capsule)
-                    .help("Browse seasons and episodes")
-                    .sheet(isPresented: $episodesOpen) {
-                        EpisodeDrawer(library: library,
-                                      showTitle: match?.name ?? match?.title ?? film.title,
-                                      episodes: episodes)
-                    }
-                }
-                if resume {
-                    Button { library.play(film, restart: true) } label: { icon("arrow.counterclockwise") }
-                        .help("Restart").accessibilityLabel("Restart")
-                }
+                .scaleEffect(hoveredHeroBtn == "btn-details" ? 1.05 : 1.0)
+                .animation(.easeOut(duration: 0.14), value: hoveredHeroBtn == "btn-details")
+                .onHover { h in hoveredHeroBtn = h ? "btn-details" : (hoveredHeroBtn == "btn-details" ? nil : hoveredHeroBtn) }
+                .snowCatcher(id: "btn-details", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-details", hoverScale: 1.05)
+                .help("Details")
+
                 Button { ratingOpen.toggle() } label: {
-                    icon(library.rating > 0 ? "star.fill" : "star")
+                    Image(systemName: library.rating > 0 ? "star.fill" : "star").frame(width: 24, height: 24)
                 }
-                .accessibilityLabel("Rate").help("Rate")
+                .scaleEffect(hoveredHeroBtn == "btn-rate" ? 1.05 : 1.0)
+                .animation(.easeOut(duration: 0.14), value: hoveredHeroBtn == "btn-rate")
+                .onHover { h in hoveredHeroBtn = h ? "btn-rate" : (hoveredHeroBtn == "btn-rate" ? nil : hoveredHeroBtn) }
+                .matchedGeometryEffect(id: "hero-rate-\(film.id)", in: heroNamespace)
+                .snowCatcher(id: "btn-rate", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-rate", hoverScale: 1.05)
+                .help("Rate")
                 .popover(isPresented: $ratingOpen) {
                     RatingPopover(library: library, film: film, match: match, isPresented: $ratingOpen)
                 }
-                Button {
-                    let panel = NSOpenPanel()
-                    panel.allowedContentTypes = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"].compactMap { UTType(filenameExtension: $0) }
-                    if panel.runModal() == .OK { library.play(film, subtitle: panel.url) }
-                } label: { icon("captions.bubble") }
-                .help("Play with a subtitle file").disabled(library.playing)
+
                 GlassIconMenuButton(systemImage: "ellipsis", tintColor: .white, helpText: "More options") {
                     var items = [NativeMenuEntry]()
+                    items.append(.item("View Details", symbol: "info.circle") { openDetail(film, fromSelectedHome: true) })
                     items.append(.item("Play Next", symbol: "text.insert") { library.enqueueNext(film) })
-                    if let col = collectionFor(film) {
-                        items.append(.item("Queue \(col.name)", symbol: "square.stack.3d.up") {
-                            let seriesFilms = library.films.filter { library.info[$0.id]?.collection_id == col.id }
-                            library.enqueueCollection(seriesFilms)
-                        })
-                    }
                     items.append(.item(watched ? "Mark as Unwatched" : "Mark as Watched",
                                        symbol: watched ? "eye.slash" : "checkmark.circle") {
                         library.toggleWatched(for: film)
                     })
-                    if let key = match?.trailer_key, let url = URL(string: "https://www.youtube.com/watch?v=\(key)") {
-                        items.append(.item("Watch Trailer", symbol: "play.tv") { NSWorkspace.shared.open(url) })
-                    }
                     if !film.isRemote {
                         items.append(.item("Reveal in Finder", symbol: "folder") {
                             NSWorkspace.shared.activateFileViewerSelecting([film.bdmvRoot ?? film.dvdRoot ?? film.url])
                         })
                     }
                     items.append(.item("Refresh Artwork & Info", symbol: "arrow.clockwise") { library.refreshMetadata(for: film) })
-                    if (library.info[film.id]?.id ?? 0) > 0 {
+                    if (match?.id ?? 0) > 0 {
                         items.append(.item("Choose Artwork…", symbol: "photo.on.rectangle.angled") { artworkPickerFilm = film })
                     }
-                    if position > 0 || watched {
-                        items.append(.item("Reset Watch Progress", symbol: "arrow.counterclockwise") { library.resetProgress(for: film) })
-                    }
                     items.append(.separator)
-                    if episodes.count > 1 {
-                        items.append(.item("Move \(film.label) to Trash…", symbol: "trash", destructive: true) {
-                            pendingDelete = [film]
-                            pendingDeleteTitle = "\(match?.name ?? film.title) · \(film.label)"
-                            deletePromptOpen = true
-                        })
-                        items.append(.item("Move Entire Show to Trash…", symbol: "trash.fill", destructive: true) {
-                            pendingDelete = episodes
-                            pendingDeleteTitle = "\(match?.name ?? film.title) (\(episodes.count) episodes)"
-                            deletePromptOpen = true
-                        })
-                    } else {
-                        items.append(.item(film.isRemote ? "Remove from Library" : "Move to Trash…", symbol: "trash", destructive: true) {
-                            pendingDelete = [film]
-                            pendingDeleteTitle = match?.title ?? match?.name ?? film.title
-                            deletePromptOpen = true
-                        })
-                    }
+                    items.append(.item(film.isRemote ? "Remove from Library" : "Move to Trash…", symbol: "trash", destructive: true) {
+                        pendingDelete = [film]
+                        pendingDeleteTitle = match?.title ?? match?.name ?? film.title
+                        deletePromptOpen = true
+                    })
                     return items
+                } onHoverChange: { h in
+                    hoveredHeroBtn = h ? "btn-more" : (hoveredHeroBtn == "btn-more" ? nil : hoveredHeroBtn)
                 }
+                .scaleEffect(hoveredHeroBtn == "btn-more" ? 1.05 : 1.0)
+                .animation(.easeOut(duration: 0.14), value: hoveredHeroBtn == "btn-more")
+                .matchedGeometryEffect(id: "hero-more-\(film.id)", in: heroNamespace)
+                .snowCatcher(id: "btn-more", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-more", hoverScale: 1.05)
+
                 if let match {
                     RatingStrip(match: match, movie: film.episode == nil, generation: generation)
+                        .matchedGeometryEffect(id: "hero-ratings-\(film.id)", in: heroNamespace)
                 }
                 if library.rating > 0 {
-                    Label(String(library.rating), systemImage: "star.fill").foregroundStyle(.orange)
+                    Label(String(library.rating), systemImage: "star.fill")
+                        .foregroundStyle(amber)
+                        .matchedGeometryEffect(id: "hero-myrating-\(film.id)", in: heroNamespace)
                 }
             }
             .buttonStyle(.glass)
@@ -2258,188 +3529,622 @@ struct Home: View {
             .font(.headline)
             .padding(.top, 4)
         }
-        .frame(maxWidth: 800, alignment: .leading)
+        .frame(maxWidth: 820, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 40).padding(.bottom, 30)
-        .id(film.id)
-        .transition(.opacity.combined(with: .offset(y: 6)))
-        .animation(.easeOut(duration: 0.24), value: film.id)
+        .padding(.horizontal, 40)
+        .padding(.bottom, compact ? 20 : 28)
+        .animation(.spring(response: 0.36, dampingFraction: 0.82), value: film.id)
         .task(id: film.id + String(generation)) {
             await library.metadata(film)
-            if durations[film.id] == nil,
-               let seconds = await Artwork.shared.duration(film),
-               !Task.isCancelled {
+            if durations[film.id] == nil, let seconds = await Artwork.shared.duration(film), !Task.isCancelled {
                 durations[film.id] = seconds
             }
         }
     }
 
-    private var content: some View {
-        GeometryReader { rect in
-            VStack(spacing: 0) {
-                if !library.message.isEmpty {
-                    Text(library.message).foregroundStyle(amber).padding(.top, 64)
-                }
-                Spacer(minLength: 0)
-                if !library.initialScanDone {
-                    Color.clear
-                    Spacer()
-                } else if library.films.isEmpty {
-                    Button("Add movies or folders", action: library.browse)
-                        .buttonStyle(.borderedProminent).tint(amber).foregroundStyle(.black).controlSize(.large)
-                    Spacer()
-                } else if visible.isEmpty {
-                    Text(emptyTabMessage).font(.title2).foregroundStyle(.secondary)
-                    Spacer()
-                } else if let film = library.selected {
-                    hero(film)
-                    let shelfHeight = min(320, rect.size.height * 0.38)
-                    let width = floor((shelfHeight - 76) / 1.5)
-                    let horizontalPadding: CGFloat = 40
-                    let availableWidth = max(width, rect.size.width - horizontalPadding * 2)
-                    let minGap: CGFloat = 16
-                    let columnsCount = max(1, Int(floor((availableWidth + minGap) / (width + minGap))))
-                    let dynamicGap: CGFloat = columnsCount > 1
-                        ? max(minGap, (availableWidth - CGFloat(columnsCount) * width) / CGFloat(columnsCount - 1))
-                        : minGap
-                    let gridColumns = Array(
-                        repeating: GridItem(.fixed(width), spacing: dynamicGap, alignment: .top),
-                        count: columnsCount
-                    )
-                    ScrollView {
-                        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 24) {
-                            ForEach(groupedVisible) { group in
-                                let film = group.active
-                                let isSelected = library.selected == film ||
-                                    (library.selected != nil && group.episodes.contains(library.selected!))
-                                let tileWatched = library.isWatched(film)
-                                let rawProgress = library.progress[film.id] ?? 0
-                                let tileProgress = (tileWatched && !(rawProgress > 0 && rawProgress < 95)) ? 100.0 : rawProgress
-                                LibraryTile(film: film,
-                                            hit: library.info[film.id],
-                                            selected: isSelected,
-                                            progress: tileProgress,
-                                            badgeText: group.badgeText) {
-                                    library.select(film)
-                                }
-                                .modifier(LiquidTileRevealModifier(isNew: newlyAddedIDs.contains(film.id)))
-                                .contextMenu {
-                                    Button {
-                                        library.play(film)
-                                    } label: {
-                                        Label((library.progress[film.id] ?? 0) > 0 ? "Resume" : "Play", systemImage: "play.fill")
-                                    }
-                                    Button {
-                                        library.enqueueNext(film)
-                                    } label: {
-                                        Label("Play Next", systemImage: "text.insert")
-                                    }
-                                    Button {
-                                        library.toggleWatched(for: film)
-                                    } label: {
-                                        Label(tileWatched ? "Mark as Unwatched" : "Mark as Watched",
-                                              systemImage: tileWatched ? "eye.slash" : "checkmark.circle")
-                                    }
-                                    if !film.isRemote {
-                                        Button {
-                                            NSWorkspace.shared.activateFileViewerSelecting([film.bdmvRoot ?? film.url])
-                                        } label: {
-                                            Label("Reveal in Finder", systemImage: "folder")
-                                        }
-                                    }
-                                    Button {
-                                        library.refreshMetadata(for: film)
-                                    } label: {
-                                        Label("Refresh Artwork & Info", systemImage: "arrow.clockwise")
-                                    }
-                                    if (library.info[film.id]?.id ?? 0) > 0 {
-                                        Button {
-                                            artworkPickerFilm = film
-                                        } label: {
-                                            Label("Choose Artwork…", systemImage: "photo.on.rectangle.angled")
-                                        }
-                                    }
-                                    Divider()
-                                    Button(role: .destructive) {
-                                        pendingDelete = group.episodes
-                                        let name = library.info[film.id]?.title ?? library.info[film.id]?.name ?? film.title
-                                        pendingDeleteTitle = group.isShow && group.episodes.count > 1
-                                            ? "\(name) (\(group.episodes.count) episodes)"
-                                            : name
-                                        deletePromptOpen = true
-                                    } label: {
-                                        Label(
-                                            film.isRemote
-                                                ? "Remove from Library"
-                                                : (group.isShow && group.episodes.count > 1 ? "Move Show to Trash…" : "Move to Trash…"),
-                                            systemImage: "trash"
-                                        )
-                                    }
-                                }
-                                .task(id: generation) { await library.metadata(film) }
+    private func horizontalRow(title: String, groups: [LibraryGroup], cardWidth: CGFloat = 152, openOnTap: Bool = true) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.title3.bold())
+                .padding(.horizontal, 40)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 18) {
+                    ForEach(groups) { group in
+                        let film = group.active
+                        let tileWatched = library.isWatched(film)
+                        let rawP = library.progress[film.id] ?? 0
+                        let p = (tileWatched && !(rawP > 0 && rawP < 95)) ? 100.0 : rawP
+                        LibraryTile(
+                            film: film,
+                            hit: library.info[film.id],
+                            selected: !openOnTap && (library.selected == film || (library.selected != nil && group.episodes.contains(library.selected!))),
+                            progress: p,
+                            badgeText: group.badgeText
+                        ) {
+                            if openOnTap {
+                                openDetail(film)
+                            } else if library.selected == film {
+                                detailFilm = film
+                            } else {
+                                library.select(film)
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, horizontalPadding)
-                        .padding(.vertical, 8)
-                        .animation(.spring(response: 0.52, dampingFraction: 0.82), value: groupedVisible.map(\.id))
+                        .frame(width: cardWidth)
+                        .id("\(title)::\(group.id)")
+                        .modifier(LiquidTileRevealModifier(isNew: newlyAddedIDs.contains(film.id)))
+                        .contextMenu { tileContextMenu(for: group) }
+                        .task(id: "\(group.id)-\(generation)") {
+                            if library.info[film.id] == nil { await library.metadata(film) }
+                        }
                     }
-                    .frame(height: shelfHeight)
+                }
+                .padding(.horizontal, 40)
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: 14) {
+            if !library.initialScanDone {
+                Color.clear
+            } else if library.films.isEmpty {
+                Button("Add movies or folders", action: library.browse)
+                    .buttonStyle(.borderedProminent).tint(amber).foregroundStyle(.black).controlSize(.large)
+            } else {
+                Text(!search.isEmpty ? "No matching titles" : (library.activeProfile.effectiveMaturity != .all ? "No titles match this profile's age rating" : "Nothing here yet"))
+                    .font(.title2).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // Tab 1: Home — Full-bleed Hero + Single Continuous Poster Strip (Divider only, no text headers)
+    private var homeTabContent: some View {
+        GeometryReader { rect in
+            let st = homeStream
+            let combined = st.continueItems + st.startItems
+            ZStack {
+                if combined.isEmpty {
+                    emptyStateView
+                } else if let heroFilm = activeHeroFilm() {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        hero(heroFilm)
+
+                        let shelfH = min(286, max(206, rect.size.height * 0.35))
+                        let cardW = floor((shelfH - 28) / 1.5)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .center, spacing: 16) {
+                                ForEach(st.continueItems) { group in
+                                    homeTile(group: group, width: cardW)
+                                }
+                                if !st.continueItems.isEmpty && !st.startItems.isEmpty {
+                                    Capsule()
+                                        .fill(Color.primary.opacity(0.22))
+                                        .frame(width: 2, height: cardW * 1.15)
+                                        .padding(.horizontal, 6)
+                                }
+                                ForEach(st.startItems) { group in
+                                    homeTile(group: group, width: cardW)
+                                }
+                            }
+                            .padding(.horizontal, 40)
+                            .padding(.vertical, 8)
+                            .animation(.spring(response: 0.52, dampingFraction: 0.82), value: combined.map(\.id))
+                        }
+                        .frame(height: shelfH)
+                        .padding(.bottom, 12)
+                    }
+                    .frame(width: rect.size.width, height: rect.size.height)
+                    .background(alignment: .top) {
+                        let bg = homeBgColor ?? canvasColor
+                        let bdHeight = max(540, rect.size.width * 0.5625)
+                        heroBackdropLayer(for: heroFilm, fadeTo: bg) { col, _ in
+                            withAnimation(.easeInOut(duration: 0.45)) { homeBgColor = col }
+                        }
+                        .frame(width: rect.size.width, height: bdHeight, alignment: .top)
+                        .matchedGeometryEffect(id: "hero-backdrop-\(heroFilm.id)", in: heroNamespace, properties: .frame)
+                    }
+
+                    WinterSnowOverlay(ledgeBox: homeSnowBox, enabled: snowEnabled)
                 }
             }
-            .frame(width: rect.size.width, height: rect.size.height)
-            .background {
-                if let film = library.selected, !visible.isEmpty {
-                    let heroVeil = colorScheme == .dark ? ink : Color.black
-                    HeroBackdrop(film: film, remote: library.info[film.id]?.backdrop_path)
-                        .overlay(LinearGradient(colors: [heroVeil.opacity(colorScheme == .dark ? 0.84 : 0.68), .clear], startPoint: .leading, endPoint: .trailing))
-                        .overlay(LinearGradient(stops: [
-                            .init(color: heroVeil.opacity(0.24), location: 0),
-                            .init(color: .clear, location: 0.24),
-                            .init(color: heroVeil.opacity(colorScheme == .dark ? 0.55 : 0.38), location: 0.58),
-                            .init(color: canvasColor, location: 0.80)
-                        ], startPoint: .top, endPoint: .bottom))
-                        .allowsHitTesting(false)
+            .coordinateSpace(name: "mavloSnowSpace")
+            .onPreferenceChange(SnowCatcherPreferenceKey.self) { ledges in
+                if !ledges.isEmpty { homeSnowBox.ledges = ledges }
+            }
+        }
+        .background(homeBgColor ?? canvasColor)
+        .ignoresSafeArea(.container, edges: .top)
+    }
+
+    private func homeTile(group: LibraryGroup, width: CGFloat) -> some View {
+        let film = group.active
+        let isSelected = library.selected == film || (library.selected != nil && group.episodes.contains(library.selected!))
+        let tileWatched = library.isWatched(film)
+        let rawProgress = library.progress[film.id] ?? 0
+        let tileProgress = (tileWatched && !(rawProgress > 0 && rawProgress < 95)) ? 100.0 : rawProgress
+        return LibraryTile(
+            film: film,
+            hit: library.info[film.id],
+            selected: isSelected,
+            progress: tileProgress,
+            badgeText: group.badgeText,
+            showLabels: false,
+            onHoverChange: { h in
+                hoveredTileID = h ? group.id : (hoveredTileID == group.id ? nil : hoveredTileID)
+            }
+        ) {
+            if isSelected {
+                openDetail(film, fromSelectedHome: true)
+            } else {
+                library.select(film)
+            }
+        }
+        .frame(width: width)
+        .snowCatcher(id: "tile-\(group.id)", cornerRadius: 11, isScrolling: true, isHovered: hoveredTileID == group.id, hoverScale: 1.02)
+        .modifier(LiquidTileRevealModifier(isNew: newlyAddedIDs.contains(film.id)))
+        .contextMenu { tileContextMenu(for: group) }
+        .task(id: "\(group.id)-\(generation)") {
+            if library.info[film.id] == nil { await library.metadata(film) }
+        }
+    }
+
+    // Tab 2: Movies — Pure Curated Rows over a Tall Random Movie Backdrop + Darkened Prominent Color
+    private var moviesTabContent: some View {
+        let groups = movieGroups
+        let bg = moviesBgColor ?? canvasColor
+        return GeometryReader { rect in
+        ZStack(alignment: .top) {
+            if groups.isEmpty {
+                emptyStateView
+            } else {
+                let bgFilm = groups.first(where: { $0.active.id == moviesBackdropID })?.active ?? groups[0].active
+                let recent = groups.sorted { a, b in
+                    if a.active.addedDate != b.active.addedDate { return a.active.addedDate > b.active.addedDate }
+                    return a.active.title.localizedStandardCompare(b.active.title) == .orderedAscending
                 }
+                let topRated = groups
+                    .filter { (library.info[$0.active.id]?.vote_average ?? 0) >= 7.0 }
+                    .sorted { a, b in
+                        let ra = library.info[a.active.id]?.vote_average ?? 0
+                        let rb = library.info[b.active.id]?.vote_average ?? 0
+                        if abs(ra - rb) > 0.01 { return ra > rb }
+                        return a.active.title.localizedStandardCompare(b.active.title) == .orderedAscending
+                    }
+                let unmatched = groups.filter { library.info[$0.active.id] == nil }
+
+                let collections: [(name: String, items: [LibraryGroup])] = {
+                    var map = [Int: (String, [LibraryGroup])]()
+                    for g in groups {
+                        if let m = library.info[g.active.id], let cid = m.collection_id, let cname = m.collection_name {
+                            var entry = map[cid] ?? (cname, [])
+                            entry.1.append(g)
+                            map[cid] = entry
+                        }
+                    }
+                    return map.values
+                        .filter { $0.1.count >= 2 }
+                        .map { (name, items) in
+                            let ordered = items.sorted {
+                                let d0 = library.info[$0.active.id]?.release_date ?? $0.active.year
+                                let d1 = library.info[$1.active.id]?.release_date ?? $1.active.year
+                                return d0 < d1
+                            }
+                            return (name, ordered)
+                        }
+                        .sorted { $0.0.localizedStandardCompare($1.0) == .orderedAscending }
+                }()
+
+                let genreRows: [(String, [LibraryGroup])] = {
+                    var buckets = [String: [LibraryGroup]]()
+                    for g in groups {
+                        for gName in (library.info[g.active.id]?.genreNames ?? []) {
+                            buckets[gName, default: []].append(g)
+                        }
+                    }
+                    return buckets
+                        .filter { $0.value.count >= 2 }
+                        .sorted { a, b in
+                            if a.value.count != b.value.count { return a.value.count > b.value.count }
+                            return a.key.localizedStandardCompare(b.key) == .orderedAscending
+                        }
+                        .prefix(6)
+                        .map { ($0.key, $0.value.sorted { $0.active.title.localizedStandardCompare($1.active.title) == .orderedAscending }) }
+                }()
+
+                heroBackdropLayer(for: bgFilm, fadeTo: bg, immersive: true, brightness: moviesBgBrightness) { col, bri in
+                    withAnimation(.easeInOut(duration: 0.45)) {
+                        moviesBgColor = col
+                        moviesBgBrightness = bri
+                    }
+                }
+                .frame(width: rect.size.width, height: max(520, rect.size.height * 0.72))
+                .allowsHitTesting(false)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 28) {
+                        if !recent.isEmpty {
+                            horizontalRow(title: "Recently Added", groups: Array(recent.prefix(16)))
+                        }
+                        ForEach(collections, id: \.name) { col in
+                            horizontalRow(title: col.name, groups: col.items)
+                        }
+                        if topRated.count >= 2 {
+                            horizontalRow(title: "Critically Acclaimed", groups: Array(topRated.prefix(16)))
+                        }
+                        ForEach(genreRows, id: \.0) { genreName, items in
+                            horizontalRow(title: genreName, groups: items)
+                        }
+                        if !unmatched.isEmpty {
+                            horizontalRow(title: "Local Videos", groups: unmatched)
+                        }
+                    }
+                    .padding(.top, 108)
+                    .padding(.bottom, 42)
+                }
+            }
+        }
+        }
+        .onAppear {
+            if moviesBackdropID == nil, let pick = groups.filter({ library.info[$0.active.id]?.backdrop_path != nil }).randomElement() ?? groups.randomElement() {
+                moviesBackdropID = pick.active.id
+            }
+        }
+        .background(bg)
+        .ignoresSafeArea(.container, edges: .top)
+    }
+
+    // Tab 3: TV Shows — Pure Curated Rows over a Tall Random Show Backdrop + Darkened Prominent Color
+    private var tvTabContent: some View {
+        let groups = tvGroups
+        let bg = tvBgColor ?? canvasColor
+        return GeometryReader { rect in
+        ZStack(alignment: .top) {
+            if groups.isEmpty {
+                emptyStateView
+            } else {
+                let bgFilm = groups.first(where: { $0.active.id == tvBackdropID })?.active ?? groups[0].active
+                let cont = groups.filter { g in g.episodes.contains { let p = library.progress[$0.id] ?? 0; return p > 0 && p < 95 } }
+                let recent = groups.sorted { a, b in
+                    if a.active.addedDate != b.active.addedDate { return a.active.addedDate > b.active.addedDate }
+                    return a.active.title.localizedStandardCompare(b.active.title) == .orderedAscending
+                }
+                let topRated = groups
+                    .filter { (library.info[$0.active.id]?.vote_average ?? 0) >= 7.0 }
+                    .sorted { a, b in
+                        let ra = library.info[a.active.id]?.vote_average ?? 0
+                        let rb = library.info[b.active.id]?.vote_average ?? 0
+                        if abs(ra - rb) > 0.01 { return ra > rb }
+                        return a.active.title.localizedStandardCompare(b.active.title) == .orderedAscending
+                    }
+                let genreRows: [(String, [LibraryGroup])] = {
+                    var buckets = [String: [LibraryGroup]]()
+                    for g in groups {
+                        for gName in (library.info[g.active.id]?.genreNames ?? []) {
+                            buckets[gName, default: []].append(g)
+                        }
+                    }
+                    return buckets
+                        .filter { $0.value.count >= 2 }
+                        .sorted { a, b in
+                            if a.value.count != b.value.count { return a.value.count > b.value.count }
+                            return a.key.localizedStandardCompare(b.key) == .orderedAscending
+                        }
+                        .prefix(5)
+                        .map { ($0.key, $0.value.sorted { $0.active.title.localizedStandardCompare($1.active.title) == .orderedAscending }) }
+                }()
+
+                heroBackdropLayer(for: bgFilm, fadeTo: bg, immersive: true, brightness: tvBgBrightness) { col, bri in
+                    withAnimation(.easeInOut(duration: 0.45)) {
+                        tvBgColor = col
+                        tvBgBrightness = bri
+                    }
+                }
+                .frame(width: rect.size.width, height: max(520, rect.size.height * 0.72))
+                .allowsHitTesting(false)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 28) {
+                        if !cont.isEmpty { horizontalRow(title: "Continue Series", groups: cont) }
+                        if !recent.isEmpty { horizontalRow(title: "Recently Added", groups: Array(recent.prefix(16))) }
+                        if topRated.count >= 2 { horizontalRow(title: "Top Rated Series", groups: Array(topRated.prefix(16))) }
+                        ForEach(genreRows, id: \.0) { gName, items in
+                            horizontalRow(title: gName, groups: items)
+                        }
+                    }
+                    .padding(.top, 108)
+                    .padding(.bottom, 42)
+                }
+            }
+        }
+        }
+        .onAppear {
+            if tvBackdropID == nil, let pick = groups.filter({ library.info[$0.active.id]?.backdrop_path != nil }).randomElement() ?? groups.randomElement() {
+                tvBackdropID = pick.active.id
+            }
+        }
+        .background(bg)
+        .ignoresSafeArea(.container, edges: .top)
+    }
+
+    // Tab 4: Library — Complete Full Grid with Removable Active Filters Bar at Top
+    private var hasActiveLibraryFilters: Bool {
+        let hasPerson = !(personFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasSearch = !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasPerson || hasSearch
+    }
+
+    @ViewBuilder
+    private var activeFiltersBar: some View {
+        if hasActiveLibraryFilters {
+            HStack(spacing: 8) {
+                Text("Filters")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if let pf = personFilter, !pf.isEmpty {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) { personFilter = nil }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "person.fill").font(.caption2).foregroundStyle(amber)
+                            Text(pf).font(.caption.weight(.semibold))
+                            Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove person filter")
+                }
+                let cleanSearch = search.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanSearch.isEmpty {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) { search = "" }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass").font(.caption2).foregroundStyle(amber)
+                            Text(cleanSearch).font(.caption.weight(.semibold))
+                            Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear search filter")
+                }
+                if personFilter != nil && !cleanSearch.isEmpty {
+                    Button("Clear All") {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            personFilter = nil
+                            search = ""
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(amber)
+                    .padding(.leading, 4)
+                }
+                Spacer()
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    private var libraryGridContent: some View {
+        GeometryReader { rect in
+            let groups = allLibraryGroups
+            let horizontalPadding: CGFloat = 40
+            let cardW: CGFloat = 158
+            let minGap: CGFloat = 18
+            let avail = max(cardW, rect.size.width - horizontalPadding * 2)
+            let colsCount = max(1, Int(floor((avail + minGap) / (cardW + minGap))))
+            let dynGap: CGFloat = colsCount > 1
+                ? max(minGap, (avail - CGFloat(colsCount) * cardW) / CGFloat(colsCount - 1))
+                : minGap
+            let gridColumns = Array(repeating: GridItem(.fixed(cardW), spacing: dynGap, alignment: .top), count: colsCount)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text("All Titles").font(.title2.bold())
+                        Text("(\(groups.count))").font(.title3).foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.top, 64)
+
+                    activeFiltersBar
+
+                    if groups.isEmpty {
+                        VStack(spacing: 12) {
+                            Spacer(minLength: 80)
+                            Text(hasActiveLibraryFilters ? "No titles match your active filters" : "Nothing in your library yet")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                            if hasActiveLibraryFilters {
+                                Button("Clear Filters") {
+                                    personFilter = nil
+                                    search = ""
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    } else {
+                        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 24) {
+                            ForEach(groups) { group in
+                                let film = group.active
+                                let tileWatched = library.isWatched(film)
+                                let rawP = library.progress[film.id] ?? 0
+                                let tileP = (tileWatched && !(rawP > 0 && rawP < 95)) ? 100.0 : rawP
+                                LibraryTile(
+                                    film: film,
+                                    hit: library.info[film.id],
+                                    selected: false,
+                                    progress: tileP,
+                                    badgeText: group.badgeText
+                                ) {
+                                    openDetail(film)
+                                }
+                                .modifier(LiquidTileRevealModifier(isNew: newlyAddedIDs.contains(film.id)))
+                                .contextMenu { tileContextMenu(for: group) }
+                                .task(id: "\(group.id)-\(generation)") {
+                                    if library.info[film.id] == nil { await library.metadata(film) }
+                                }
+                            }
+                        }
+                        .animation(.spring(response: 0.52, dampingFraction: 0.82), value: groups.map(\.id))
+                    }
+                }
+                .padding(.horizontal, horizontalPadding)
+                .padding(.bottom, 36)
             }
         }
         .background(canvasColor)
         .ignoresSafeArea(.container, edges: .top)
     }
 
+    private func heroBackdropLayer(for film: Film,
+                                   fadeTo: Color,
+                                   immersive: Bool = false,
+                                   brightness: Double = 0.35,
+                                   onColor: ((Color, Double) -> Void)? = nil) -> some View {
+        let heroVeil = colorScheme == .dark ? fadeTo : Color.black
+        let brightExcess = max(0.0, brightness - 0.32)
+        let immersiveBlur: CGFloat = immersive ? CGFloat(14.0 + min(14.0, brightExcess * 32.0)) : 0.0
+        let immersiveDarken: Double = immersive ? min(0.72, 0.40 + brightExcess * 0.65) : 0.0
+        return HeroBackdrop(film: film, remote: library.info[film.id]?.backdrop_path, onColorExtracted: onColor)
+            .scaleEffect(immersive ? 1.08 : 1.0)
+            .blur(radius: immersiveBlur)
+            .clipped()
+            .overlay(immersive ? Color.black.opacity(immersiveDarken) : Color.clear)
+            .overlay(LinearGradient(
+                colors: [heroVeil.opacity(immersive ? 0.34 : (colorScheme == .dark ? 0.80 : 0.66)), .clear],
+                startPoint: .leading,
+                endPoint: .trailing
+            ))
+            .overlay(LinearGradient(stops: immersive ? [
+                .init(color: heroVeil.opacity(0.36), location: 0.0),
+                .init(color: .clear, location: 0.24),
+                .init(color: fadeTo.opacity(0.50), location: 0.60),
+                .init(color: fadeTo.opacity(0.90), location: 0.85),
+                .init(color: fadeTo, location: 1.0)
+            ] : [
+                .init(color: heroVeil.opacity(0.22), location: 0.0),
+                .init(color: .clear, location: 0.24),
+                .init(color: fadeTo.opacity(colorScheme == .dark ? 0.58 : 0.40), location: 0.58),
+                .init(color: fadeTo, location: 0.84)
+            ], startPoint: .top, endPoint: .bottom))
+            .allowsHitTesting(false)
+    }
+
     var body: some View {
-        TabView(selection: $filter) {
-            Tab("Library", systemImage: "square.grid.2x2", value: "Library") { content }
-            Tab("Continue", systemImage: "play.circle", value: "Continue") { content }
-            Tab("Movies", systemImage: "film", value: "Movies") { content }
-            Tab("TV", systemImage: "tv", value: "TV") { content }
+        let activeBackdropBg: Color = {
+            if detailFilm != nil { return homeBgColor ?? canvasColor }
+            switch filter {
+            case "Home": return homeBgColor ?? canvasColor
+            case "Movies": return moviesBgColor ?? canvasColor
+            case "TV": return tvBgColor ?? canvasColor
+            default: return canvasColor
+            }
+        }()
+        ZStack {
+            activeBackdropBg.ignoresSafeArea()
+
+            // Persistent Home backdrop underlay eliminates the 1-frame AppKit NSTabView rebuild black flash on Detail -> Home back.
+            if filter == "Home", let heroFilm = activeHeroFilm() {
+                GeometryReader { bgGeo in
+                    let bg = homeBgColor ?? canvasColor
+                    let bdHeight = max(540, bgGeo.size.width * 0.5625)
+                    heroBackdropLayer(for: heroFilm, fadeTo: bg)
+                        .frame(width: bgGeo.size.width, height: bdHeight, alignment: .top)
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
+
+            if let openFilm = detailFilm {
+                MediaDetailPage(
+                    library: library,
+                    film: openFilm,
+                    heroNamespace: heroNamespace,
+                    useMatchedTransition: animateHeroTransition,
+                    initialBgColor: animateHeroTransition ? homeBgColor : nil,
+                    onBack: { closeDetail() },
+                    onOpenFilm: { next in openDetail(next) },
+                    onFilterPerson: { person in
+                        personFilter = person
+                        search = ""
+                        filter = "Library"
+                        closeDetail()
+                    }
+                )
+                .zIndex(2)
+                .transition(.opacity)
+            } else {
+                TabView(selection: $filter) {
+                    Tab("Home", systemImage: "house", value: "Home") { homeTabContent }
+                    Tab("Movies", systemImage: "film", value: "Movies") { moviesTabContent }
+                    Tab("TV", systemImage: "tv", value: "TV") { tvTabContent }
+                    Tab("Library", systemImage: "square.grid.2x2", value: "Library") { libraryGridContent }
+                }
+                .tabViewStyle(.tabBarOnly)
+                .transition(.identity)
+            }
         }
-        .tabViewStyle(.tabBarOnly)
         .asyncImageURLSession(ArtworkRequests.session)
         .navigationTitle("")
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
-            if (!tabItems.isEmpty || !search.isEmpty) && groupedVisible.count > 1 {
+            if detailFilm != nil {
+                ToolbarItem(placement: .navigation) {
+                    Button(action: closeDetail) {
+                        Label("Back", systemImage: "chevron.left")
+                    }
+                    .help("Back")
+                }
+                ToolbarItem(placement: .principal) {
+                    Color.clear.frame(width: 1, height: 36)
+                }
+            }
+            if detailFilm == nil && (!allowedFilms.isEmpty || !search.isEmpty) {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Menu {
-                        Picker("Sort By", selection: $sortBy) {
-                            Text("Title (A–Z)").tag("title")
-                            Text("Recently Added").tag("recent")
-                            Text("Highest Rated").tag("rating")
-                            Text("Release Year").tag("year")
-                            Text("Shortest First").tag("duration")
-                            Text("Resolution (4K First)").tag("resolution")
+                    if filter == "Library" || filter == "Movies" || filter == "TV" {
+                        Menu {
+                            Picker("Sort By", selection: $sortBy) {
+                                Text("Title (A–Z)").tag("title")
+                                Text("Recently Added").tag("recent")
+                                Text("Highest Rated").tag("rating")
+                                Text("Release Year").tag("year")
+                                Text("Shortest First").tag("duration")
+                                Text("Resolution (4K First)").tag("resolution")
+                            }
+                            .pickerStyle(.inline)
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
                         }
-                        .pickerStyle(.inline)
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down")
+                        .help("Sort titles")
                     }
-                    .help("Sort library")
 
-                    Button(action: pickSurprise) {
-                        Image(systemName: "shuffle")
+                    if filter == "Home" && WinterSnowOverlay.isWinterDate {
+                        Button {
+                            snowEnabled.toggle()
+                        } label: {
+                            Image(systemName: "snowflake")
+                                .foregroundStyle(snowEnabled ? amber : .secondary)
+                        }
+                        .help(snowEnabled ? "Pause winter snow" : "Turn on winter snow")
                     }
-                    .help("Pick a random unwatched title")
+
+                    if filter == "Home" {
+                        Button(action: pickSurprise) {
+                            Image(systemName: "shuffle")
+                        }
+                        .help("Pick a random unwatched title")
+                    }
 
                     if !library.upNextQueue.isEmpty {
                         Button { queueOpen.toggle() } label: {
@@ -2455,12 +4160,13 @@ struct Home: View {
                                         .buttonStyle(.plain).font(.caption).foregroundStyle(.orange)
                                 }
                                 ForEach(library.upNextQueue) { qFilm in
+                                    let qTitle: String = library.info[qFilm.id]?.title ?? qFilm.title
                                     HStack(spacing: 8) {
                                         Button {
                                             queueOpen = false
                                             library.play(qFilm)
                                         } label: {
-                                            Text(library.info[qFilm.id]?.title ?? qFilm.title)
+                                            Text(qTitle)
                                                 .lineLimit(1)
                                                 .frame(maxWidth: .infinity, alignment: .leading)
                                         }
@@ -2500,9 +4206,7 @@ struct Home: View {
                             }
                         }
                         Divider()
-                        Button {
-                            statsOpen = true
-                        } label: {
+                        Button { statsOpen = true } label: {
                             Label("Watch Stats…", systemImage: "chart.bar.xaxis")
                         }
                         Button {
@@ -2530,9 +4234,7 @@ struct Home: View {
                     }
                 }
                 ToolbarSpacer(.fixed, placement: .primaryAction)
-            }
 
-            if !tabItems.isEmpty || !search.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
                     MavloSearchField(query: $search).frame(width: 204)
                 }
@@ -2540,10 +4242,12 @@ struct Home: View {
             }
         }
         .onKeyPress(.leftArrow) {
+            guard detailFilm == nil else { return .ignored }
             stepSelection(by: -1)
             return .handled
         }
         .onKeyPress(.rightArrow) {
+            guard detailFilm == nil else { return .ignored }
             stepSelection(by: 1)
             return .handled
         }
@@ -2552,42 +4256,38 @@ struct Home: View {
                 knownFilmIDs = Set(library.films.map(\.id))
                 seededKnownIDs = true
             }
-            if !library.films.isEmpty {
-                preloadLibraryAssets(library.films)
-            }
+            if !library.films.isEmpty { preloadLibraryAssets(library.films) }
         }
         .onChange(of: library.initialScanDone) { _, done in
             if done && !seededKnownIDs {
                 knownFilmIDs = Set(library.films.map(\.id))
                 seededKnownIDs = true
             }
-            if done && !library.films.isEmpty {
-                preloadLibraryAssets(library.films)
-            }
+            if done && !library.films.isEmpty { preloadLibraryAssets(library.films) }
         }
         .onChange(of: library.films) { _, updated in
             let nextIDs = Set(updated.map(\.id))
             guard seededKnownIDs else {
-                if library.initialScanDone {
-                    knownFilmIDs = nextIDs
-                    seededKnownIDs = true
-                }
+                if library.initialScanDone { knownFilmIDs = nextIDs; seededKnownIDs = true }
                 return
             }
             let added = nextIDs.subtracting(knownFilmIDs)
             knownFilmIDs = nextIDs
             if !added.isEmpty {
                 newlyAddedIDs.formUnion(added)
-                let addedFilms = updated.filter { added.contains($0.id) }
-                preloadLibraryAssets(addedFilms + updated)
+                preloadLibraryAssets(updated.filter { added.contains($0.id) } + updated)
                 Task {
                     try? await Task.sleep(for: .milliseconds(1400))
                     newlyAddedIDs.subtract(added)
                 }
             }
         }
-        .onChange(of: visible) { _, list in
-            if let first = list.first, !list.contains(where: { $0 == library.selected }) { library.select(first) }
+        .onChange(of: search) { _, q in
+            let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if detailFilm != nil { detailFilm = nil }
+                if filter == "Home" { filter = "Library" }
+            }
         }
         .sheet(item: $artworkPickerFilm) { target in
             ArtworkPickerSheet(library: library, film: target)
@@ -2600,7 +4300,7 @@ struct Home: View {
             Button("Create") { library.addProfile(name: newProfileName) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Keeps watch progress and ratings separate without touching your primary profile or Trakt.")
+            Text("Keeps watch history, ratings, age filter, subtitles, and Trakt separate per viewer.")
         }
         .confirmationDialog(
             pendingDelete.first?.isRemote == true
@@ -2653,6 +4353,7 @@ struct Preferences: View {
     @AppStorage("enableLoudnessNorm") var enableLoudnessNorm = false
     @AppStorage("lpcmLfeBoost") var lpcmLfeBoost = 0
     @AppStorage("enableCloudSync") var enableCloudSync = true
+    @AppStorage("remoteStreamQuality") var remoteStreamQuality = "original"
     @AppStorage("audioLanguage") var audioLanguage = "eng,en"
     @AppStorage("language") var language = "eng,en"
     @AppStorage("size") var size = 28
@@ -2660,6 +4361,9 @@ struct Preferences: View {
     @AppStorage("subPosPercentPicture") var subPosPicture = 4.0
     @AppStorage("subPosPercentScreen") var subPosScreen = 5.0
     @AppStorage("subBackdrop") var subBackdrop = false
+    @AppStorage("cleanSDHSubs") var cleanSDHSubs = false
+    @AppStorage("subFontDesign") var subFontDesign = "sans"
+    @AppStorage("subColorPreset") var subColorPreset = "white"
     @AppStorage("hideSubs") var hide = false
     @AppStorage("smartForcedSubs") var smartForcedSubs = false
     @State var audioDevices = [CoreAudioDevice]()
@@ -2691,7 +4395,7 @@ struct Preferences: View {
             token = cleanToken
             omdb = cleanOMDb
             if cleanClient != defaults.string(forKey: "client") {
-                if trakt.connected { try Vault.save("oauth", ""); trakt.connected = false }
+                if trakt.connected { try trakt.disconnect() }
                 RatingLookup.clearMemory()
             }
             if cleanToken != Vault.read("tmdb") { try Vault.save("tmdb", cleanToken); library.info.removeAll() }
@@ -3104,7 +4808,24 @@ struct Preferences: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 46, alignment: .trailing)
                 }
+                Picker("Font style", selection: $subFontDesign) {
+                    Text("Sans").tag("sans")
+                    Text("Serif").tag("serif")
+                    Text("Rounded").tag("rounded")
+                }
+                .pickerStyle(.segmented)
+                Picker("Text color", selection: $subColorPreset) {
+                    Text("Crisp White").tag("white")
+                    Text("Cinema Yellow").tag("yellow")
+                    Text("Soft Ivory").tag("ivory")
+                }
+                .pickerStyle(.segmented)
                 Toggle("Readable dark backdrop", isOn: $subBackdrop)
+                optionToggle(
+                    "Hide non-dialogue sound cues (SDH)",
+                    subtitle: "Strips [music playing], (sighs), and sound descriptions while keeping spoken dialogue.",
+                    isOn: $cleanSDHSubs
+                )
                 Toggle("Auto-download missing subtitles", isOn: $autoFetchMissingSubs)
                 optionToggle(
                     "Auto-sync to voices",
@@ -3204,6 +4925,18 @@ struct Preferences: View {
                             .textFieldStyle(.roundedBorder)
                         }
 
+                        Picker("Age Rating", selection: Binding(
+                            get: { prof.effectiveMaturity },
+                            set: { library.setProfileMaturity(prof.id, limit: $0) }
+                        )) {
+                            ForEach(MaturityLimit.allCases) { limit in
+                                Text(limit.shortBadge).tag(limit)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 68)
+                        .help("Age maturity filter for \(prof.name)")
+
                         if library.activeProfileID == prof.id {
                             Text("Active")
                                 .font(.caption.weight(.semibold))
@@ -3238,7 +4971,7 @@ struct Preferences: View {
             } header: {
                 Text("Viewer Profiles")
             } footer: {
-                Text("Rename your primary profile, import custom avatar photos, or switch to Guest so visitors never affect your watch history or Trakt.")
+                Text("Each profile keeps its own age rating filter, watch history, ratings, Watch Stats, subtitle preferences, and Trakt account.")
             }
 
             Section {
@@ -3296,16 +5029,20 @@ struct Preferences: View {
                 TextField("Client ID", text: $client)
                     .disabled(trakt.connecting)
                 HStack {
-                    if trakt.connected {
+                    if library.isGuestProfile {
+                        Text("Trakt is disabled in Guest profile.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if trakt.connected {
                         Button("Disconnect Trakt") {
-                            do { try Vault.save("oauth", ""); trakt.connected = false; trakt.status = "" }
+                            do { try trakt.disconnect() }
                             catch { self.error = error.localizedDescription }
                         }
                         Button("Sync History") {
                             library.syncTraktNow()
                         }
                     } else {
-                        Button("Connect Trakt") {
+                        Button("Connect Trakt (\(library.activeProfile.name))") {
                             client = client.trimmingCharacters(in: .whitespacesAndNewlines)
                             if save() {
                                 Task {
@@ -3336,7 +5073,7 @@ struct Preferences: View {
                             try Vault.restore()
                             token = Vault.read("tmdb")
                             omdb = Vault.read("omdb")
-                            trakt.connected = !Vault.read("oauth").isEmpty
+                            trakt.refreshConnectionState()
                             library.info.removeAll()
                             RatingLookup.clearMemory()
                             library.generation += 1
@@ -3474,6 +5211,13 @@ struct Preferences: View {
                 }
                 .disabled(newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                           (needsKey && newServerKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                if library.servers.contains(where: { $0.kind == .plex || $0.kind == .jellyfin || $0.kind == .emby }) {
+                    Picker("Default remote stream quality", selection: $remoteStreamQuality) {
+                        ForEach(RemoteStreamQuality.allCases) { q in
+                            Text(q.label).tag(q.rawValue)
+                        }
+                    }
+                }
             } header: {
                 Text("Media Servers, SMB Shares & Playlists")
             }

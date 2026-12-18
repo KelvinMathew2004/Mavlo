@@ -272,6 +272,118 @@ struct Film: Identifiable, Hashable, Sendable {
     }
 }
 
+enum RemoteStreamQuality: String, Codable, CaseIterable, Identifiable, Sendable {
+    case original = "original"
+    case hd1080High = "1080p12"
+    case hd1080Med = "1080p6"
+    case hd720 = "720p3"
+    case sd480 = "480p1"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .original: return "Original (Direct Play)"
+        case .hd1080High: return "1080p · 12 Mbps"
+        case .hd1080Med: return "1080p · 6 Mbps"
+        case .hd720: return "720p · 3 Mbps"
+        case .sd480: return "480p · 1.5 Mbps"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .original: return "Original"
+        case .hd1080High: return "1080p 12M"
+        case .hd1080Med: return "1080p 6M"
+        case .hd720: return "720p"
+        case .sd480: return "480p"
+        }
+    }
+
+    var maxBitrateBps: Int {
+        switch self {
+        case .original: return 0
+        case .hd1080High: return 12_000_000
+        case .hd1080Med: return 6_000_000
+        case .hd720: return 3_000_000
+        case .sd480: return 1_500_000
+        }
+    }
+
+    var maxDimensions: (w: Int, h: Int) {
+        switch self {
+        case .original: return (0, 0)
+        case .hd1080High, .hd1080Med: return (1920, 1080)
+        case .hd720: return (1280, 720)
+        case .sd480: return (854, 480)
+        }
+    }
+}
+
+enum RemoteStreamTranscoder {
+    static func supportsTranscoding(_ film: Film, servers: [MediaServer]) -> Bool {
+        guard film.isRemote,
+              let sid = film.remoteServerID,
+              let itemID = film.remoteItemID, !itemID.isEmpty,
+              let server = servers.first(where: { $0.id == sid }) else { return false }
+        return server.kind == .plex || server.kind == .jellyfin || server.kind == .emby
+    }
+
+    static func streamURL(for film: Film, servers: [MediaServer], quality: RemoteStreamQuality) -> URL {
+        guard quality != .original,
+              let sid = film.remoteServerID,
+              let itemID = film.remoteItemID, !itemID.isEmpty,
+              let server = servers.first(where: { $0.id == sid }) else { return film.url }
+
+        var base = server.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !base.contains("://") { base = "http://" + base }
+        while base.hasSuffix("/") { base.removeLast() }
+        let key = server.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, !key.isEmpty else { return film.url }
+        let dims = quality.maxDimensions
+
+        switch server.kind {
+        case .jellyfin, .emby:
+            guard var comps = URLComponents(string: "\(base)/Videos/\(itemID)/stream.mp4") else { return film.url }
+            comps.queryItems = [
+                URLQueryItem(name: "static", value: "false"),
+                URLQueryItem(name: "videoCodec", value: "h264"),
+                URLQueryItem(name: "audioCodec", value: "aac"),
+                URLQueryItem(name: "maxStreamingBitrate", value: String(quality.maxBitrateBps)),
+                URLQueryItem(name: "maxWidth", value: String(dims.w)),
+                URLQueryItem(name: "maxHeight", value: String(dims.h)),
+                URLQueryItem(name: "audioBitRate", value: "192000"),
+                URLQueryItem(name: "maxAudioChannels", value: "2"),
+                URLQueryItem(name: "api_key", value: key)
+            ]
+            return comps.url ?? film.url
+
+        case .plex:
+            guard var comps = URLComponents(string: "\(base)/video/:/transcode/universal/start.m3u8") else { return film.url }
+            comps.queryItems = [
+                URLQueryItem(name: "path", value: "/library/metadata/\(itemID)"),
+                URLQueryItem(name: "mediaIndex", value: "0"),
+                URLQueryItem(name: "partIndex", value: "0"),
+                URLQueryItem(name: "protocol", value: "hls"),
+                URLQueryItem(name: "directPlay", value: "0"),
+                URLQueryItem(name: "directStream", value: "0"),
+                URLQueryItem(name: "videoQuality", value: "75"),
+                URLQueryItem(name: "maxVideoBitrate", value: String(quality.maxBitrateBps / 1000)),
+                URLQueryItem(name: "videoResolution", value: "\(dims.w)x\(dims.h)"),
+                URLQueryItem(name: "X-Plex-Client-Identifier", value: "mavlo-macos"),
+                URLQueryItem(name: "X-Plex-Product", value: "Mavlo"),
+                URLQueryItem(name: "X-Plex-Platform", value: "macOS"),
+                URLQueryItem(name: "X-Plex-Token", value: key)
+            ]
+            return comps.url ?? film.url
+
+        default:
+            return film.url
+        }
+    }
+}
+
 struct MediaServer: Identifiable, Codable, Hashable, Sendable {
     enum Kind: String, Codable, CaseIterable, Sendable {
         case jellyfin = "Jellyfin"
@@ -539,6 +651,35 @@ actor MediaServerClient {
     }
 }
 
+struct CastMember: Codable, Hashable, Identifiable, Sendable {
+    let name: String
+    let character: String?
+    let profile_path: String?
+    var id: String { "\(name)|\(character ?? "")" }
+}
+
+struct TrailerVideo: Codable, Hashable, Identifiable, Sendable {
+    let key: String
+    let name: String
+    let official: Bool?
+    var id: String { key }
+}
+
+struct StudioBrand: Codable, Hashable, Identifiable, Sendable {
+    let name: String
+    let logo_path: String?
+    var id: String { name }
+}
+
+struct EpisodeDetails: Codable, Hashable, Sendable {
+    let episode_number: Int
+    let name: String?
+    let overview: String?
+    let still_path: String?
+    let air_date: String?
+    let runtime: Int?
+}
+
 struct Match: Codable {
     var title: String?
     var name: String?
@@ -565,6 +706,17 @@ struct Match: Codable {
     var has_mid_credits: Bool?
     var has_post_credits: Bool?
     var stingers_checked: Bool?
+    var tagline: String?
+    var certification: String?
+    var original_language: String?
+    var budget: Int64?
+    var revenue: Int64?
+    var director_profile_path: String?
+    var cast_members: [CastMember]?
+    var trailers: [TrailerVideo]?
+    var studios: [StudioBrand]?
+    var recommendation_ids: [Int]?
+    var rich_version: Int?
 
     var genreNames: [String] {
         if let genres, !genres.isEmpty {
@@ -698,33 +850,59 @@ actor Artwork {
         let overview: String?
         let genres: [String]?
         let director: String?
+        let directorProfilePath: String?
         let cast: [String]?
+        let castMembers: [CastMember]?
         let trailer: String?
+        let trailers: [TrailerVideo]?
         let collectionID: Int?
         let collectionName: String?
         let hasMidCredits: Bool
         let hasPostCredits: Bool
+        let tagline: String?
+        let certification: String?
+        let originalLanguage: String?
+        let budget: Int64?
+        let revenue: Int64?
+        let studios: [StudioBrand]?
+        let recommendationIDs: [Int]?
         let checked: Bool
 
         static let empty = TMDBDetailsPayload(
-            overview: nil, genres: nil, director: nil, cast: nil, trailer: nil,
-            collectionID: nil, collectionName: nil, hasMidCredits: false, hasPostCredits: false, checked: false
+            overview: nil, genres: nil, director: nil, directorProfilePath: nil,
+            cast: nil, castMembers: nil, trailer: nil, trailers: nil,
+            collectionID: nil, collectionName: nil, hasMidCredits: false, hasPostCredits: false,
+            tagline: nil, certification: nil, originalLanguage: nil, budget: nil, revenue: nil,
+            studios: nil, recommendationIDs: nil, checked: false
         )
     }
 
-    /// Fetches genres, director/creator, top cast, trailer, collection, and mid/post-credits keywords in one request.
+    /// Fetches all rich metadata (credits with headshots, trailers, studios, budget/revenue,
+    /// US certification, stinger keywords, collection, and recommendations) in one TMDB request.
     private func fetchDetails(id: Int, movie: Bool, token: String) async -> TMDBDetailsPayload {
         struct Details: Decodable {
             struct Genre: Decodable { let name: String }
-            struct Creator: Decodable { let name: String }
+            struct Creator: Decodable { let name: String; let profile_path: String? }
             struct Collection: Decodable { let id: Int; let name: String }
+            struct Company: Decodable { let name: String; let logo_path: String? }
             struct Credits: Decodable {
-                struct Person: Decodable { let name: String; let job: String? }
+                struct Person: Decodable {
+                    let name: String
+                    let job: String?
+                    let character: String?
+                    let profile_path: String?
+                }
                 let cast: [Person]?
                 let crew: [Person]?
             }
             struct Videos: Decodable {
-                struct Item: Decodable { let key: String; let site: String?; let type: String?; let official: Bool? }
+                struct Item: Decodable {
+                    let key: String
+                    let name: String?
+                    let site: String?
+                    let type: String?
+                    let official: Bool?
+                }
                 let results: [Item]?
             }
             struct KeywordWrap: Decodable {
@@ -732,18 +910,46 @@ actor Artwork {
                 let keywords: [Tag]?
                 let results: [Tag]?
             }
+            struct ReleaseDatesWrap: Decodable {
+                struct Country: Decodable {
+                    struct Entry: Decodable { let certification: String? }
+                    let iso_3166_1: String
+                    let release_dates: [Entry]?
+                }
+                let results: [Country]?
+            }
+            struct ContentRatingsWrap: Decodable {
+                struct Country: Decodable { let iso_3166_1: String; let rating: String? }
+                let results: [Country]?
+            }
+            struct RecWrap: Decodable {
+                struct Item: Decodable { let id: Int }
+                let results: [Item]?
+            }
             let overview: String?
+            let tagline: String?
+            let original_language: String?
+            let budget: Int64?
+            let revenue: Int64?
             let genres: [Genre]?
             let created_by: [Creator]?
             let belongs_to_collection: Collection?
+            let production_companies: [Company]?
+            let networks: [Company]?
             let credits: Credits?
             let videos: Videos?
             let keywords: KeywordWrap?
+            let release_dates: ReleaseDatesWrap?
+            let content_ratings: ContentRatingsWrap?
+            let recommendations: RecWrap?
         }
+        let append = movie
+            ? "credits,videos,keywords,release_dates,recommendations"
+            : "credits,videos,keywords,content_ratings,recommendations"
         guard !token.isEmpty,
-              let url = URL(string: "https://api.themoviedb.org/3/\(movie ? "movie" : "tv")/\(id)?append_to_response=credits,videos,keywords")
+              let url = URL(string: "https://api.themoviedb.org/3/\(movie ? "movie" : "tv")/\(id)?append_to_response=\(append)")
         else { return .empty }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, timeoutInterval: 10)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
@@ -751,32 +957,109 @@ actor Artwork {
         else { return .empty }
 
         let names = (details.genres ?? []).map { $0.name == "Science Fiction" ? "Sci-Fi" : $0.name }
-        let director: String? = movie
-            ? details.credits?.crew?.first(where: { $0.job == "Director" })?.name
-            : (details.created_by?.first?.name ?? details.credits?.crew?.first(where: { $0.job == "Executive Producer" })?.name)
-        let cast = (details.credits?.cast ?? []).prefix(6).map(\.name)
+        let dirPerson = movie
+            ? details.credits?.crew?.first(where: { $0.job == "Director" })
+            : details.credits?.crew?.first(where: { $0.job == "Executive Producer" })
+        let director = movie
+            ? dirPerson?.name
+            : (details.created_by?.first?.name ?? dirPerson?.name)
+        let directorPhoto = movie
+            ? dirPerson?.profile_path
+            : (details.created_by?.first?.profile_path ?? dirPerson?.profile_path)
+
+        let rawCast = details.credits?.cast ?? []
+        let castNames = Array(rawCast.prefix(6).map(\.name))
+        let castMembers = Array(rawCast.prefix(14).map {
+            CastMember(name: $0.name, character: $0.character, profile_path: $0.profile_path)
+        })
+
         let ytVideos = (details.videos?.results ?? []).filter { ($0.site ?? "").lowercased() == "youtube" }
-        let trailer = ytVideos.first(where: { $0.type == "Trailer" && $0.official == true })?.key
-            ?? ytVideos.first(where: { $0.type == "Trailer" })?.key
-            ?? ytVideos.first?.key
+        let orderedYT = ytVideos.sorted { a, b in
+            let scoreA = (a.type == "Trailer" ? 4 : (a.type == "Teaser" ? 2 : 0)) + (a.official == true ? 1 : 0)
+            let scoreB = (b.type == "Trailer" ? 4 : (b.type == "Teaser" ? 2 : 0)) + (b.official == true ? 1 : 0)
+            return scoreA > scoreB
+        }
+        let trailer = orderedYT.first?.key
+        let trailers = Array(orderedYT.prefix(5).map {
+            TrailerVideo(key: $0.key, name: ($0.name ?? "Trailer"), official: $0.official)
+        })
+
         let ov = (details.overview ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let tag = (details.tagline ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         let tags = (details.keywords?.keywords ?? []) + (details.keywords?.results ?? [])
         let hasMid = tags.contains { $0.id == 179431 || $0.name.lowercased() == "duringcreditsstinger" }
         let hasPost = tags.contains { $0.id == 179430 || $0.name.lowercased() == "aftercreditsstinger" }
 
+        let cert: String? = {
+            if movie {
+                let countries = details.release_dates?.results ?? []
+                if let us = countries.first(where: { $0.iso_3166_1 == "US" }),
+                   let val = us.release_dates?.compactMap({ $0.certification?.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
+                    return val
+                }
+                return countries.compactMap { c in
+                    c.release_dates?.compactMap({ $0.certification?.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty })
+                }.first
+            } else {
+                let countries = details.content_ratings?.results ?? []
+                if let us = countries.first(where: { $0.iso_3166_1 == "US" }),
+                   let val = us.rating?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                    return val
+                }
+                return countries.compactMap { $0.rating?.trimmingCharacters(in: .whitespacesAndNewlines) }.first(where: { !$0.isEmpty })
+            }
+        }()
+
+        let rawCompanies = (movie ? details.production_companies : (details.networks ?? details.production_companies)) ?? []
+        let studios = Array(rawCompanies.filter { ($0.logo_path ?? "").isEmpty == false }.prefix(3).map {
+            StudioBrand(name: $0.name, logo_path: $0.logo_path)
+        })
+        let recIDs = Array((details.recommendations?.results ?? []).prefix(16).map(\.id))
+
         return TMDBDetailsPayload(
             overview: ov.isEmpty ? nil : ov,
             genres: names,
             director: director,
-            cast: cast.isEmpty ? nil : Array(cast),
+            directorProfilePath: directorPhoto,
+            cast: castNames.isEmpty ? nil : castNames,
+            castMembers: castMembers.isEmpty ? nil : castMembers,
             trailer: trailer,
+            trailers: trailers.isEmpty ? nil : trailers,
             collectionID: details.belongs_to_collection?.id,
             collectionName: details.belongs_to_collection?.name,
             hasMidCredits: hasMid,
             hasPostCredits: hasPost,
+            tagline: tag.isEmpty ? nil : tag,
+            certification: cert,
+            originalLanguage: details.original_language,
+            budget: (details.budget ?? 0) > 0 ? details.budget : nil,
+            revenue: (details.revenue ?? 0) > 0 ? details.revenue : nil,
+            studios: studios.isEmpty ? nil : studios,
+            recommendationIDs: recIDs.isEmpty ? nil : recIDs,
             checked: true
         )
+    }
+
+    func seasonEpisodes(showID: Int, season: Int, token: String) async -> [Int: EpisodeDetails] {
+        struct SeasonResp: Decodable { let episodes: [EpisodeDetails]? }
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard showID > 0, season >= 0 else { return [:] }
+        let file = cache.appendingPathComponent("season-\(showID)-\(season).json")
+        if let data = try? Data(contentsOf: file),
+           let cached = try? JSONDecoder().decode([EpisodeDetails].self, from: data) {
+            return Dictionary(uniqueKeysWithValues: cached.map { ($0.episode_number, $0) })
+        }
+        guard !cleanToken.isEmpty,
+              let url = URL(string: "https://api.themoviedb.org/3/tv/\(showID)/season/\(season)") else { return [:] }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue("Bearer " + cleanToken, forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(SeasonResp.self, from: data),
+              let eps = decoded.episodes else { return [:] }
+        try? JSONEncoder().encode(eps).write(to: file, options: .atomic)
+        return Dictionary(uniqueKeysWithValues: eps.map { ($0.episode_number, $0) })
     }
 
     private func overlayLocalSidecar(_ base: Match?, film: Film) -> Match? {
@@ -806,7 +1089,7 @@ actor Artwork {
                     changed = true
                 }
             }
-            if ((hit.genreNames.isEmpty && hit.details_checked != true) || hit.credits_checked != true || (movie && (hit.collection_checked != true || hit.stingers_checked != true))), !token.isEmpty {
+            if ((hit.genreNames.isEmpty && hit.details_checked != true) || hit.credits_checked != true || hit.rich_version != 3 || (movie && (hit.collection_checked != true || hit.stingers_checked != true))), !token.isEmpty {
                 let details = await fetchDetails(id: hit.id, movie: movie, token: token)
                 if details.checked {
                     if (hit.overview ?? "").isEmpty, let ov = details.overview { hit.overview = ov }
@@ -822,6 +1105,17 @@ actor Artwork {
                     hit.has_mid_credits = details.hasMidCredits
                     hit.has_post_credits = details.hasPostCredits
                     hit.stingers_checked = true
+                    hit.tagline = details.tagline
+                    hit.certification = details.certification
+                    hit.original_language = details.originalLanguage
+                    hit.budget = details.budget
+                    hit.revenue = details.revenue
+                    hit.director_profile_path = details.directorProfilePath
+                    hit.cast_members = details.castMembers
+                    hit.trailers = details.trailers
+                    hit.studios = details.studios
+                    hit.recommendation_ids = details.recommendationIDs
+                    hit.rich_version = 3
                     changed = true
                 }
             }
@@ -875,6 +1169,17 @@ actor Artwork {
             hit.has_mid_credits = details.hasMidCredits
             hit.has_post_credits = details.hasPostCredits
             hit.stingers_checked = true
+            hit.tagline = details.tagline
+            hit.certification = details.certification
+            hit.original_language = details.originalLanguage
+            hit.budget = details.budget
+            hit.revenue = details.revenue
+            hit.director_profile_path = details.directorProfilePath
+            hit.cast_members = details.castMembers
+            hit.trailers = details.trailers
+            hit.studios = details.studios
+            hit.recommendation_ids = details.recommendationIDs
+            hit.rich_version = 3
         }
         try JSONEncoder().encode(hit).write(to: file, options: .atomic)
         return overlayLocalSidecar(hit, film: film)

@@ -59,18 +59,32 @@ enum DisplayClass: String, Sendable {
         }
         let name = (screen?.localizedName ?? "").lowercased()
         let projectorTokens = [
-            "epson", "710ui", "eb-", "eh-", "ls12000", "ls11000", "benq", "optoma", "jvc",
-            "xgimi", "valerion", "formovie", "awol", "hisense laser", "projector", "vpl-",
+            "epson", "epson pj", "seiko", "710ui", "eb-", "eh-", "ls12000", "ls11000", "benq", "optoma", "jvc",
+            "xgimi", "valerion", "formovie", "awol", "hisense laser", "hisense px", "projector", "vpl-",
+            "sony vpl", "panasonic pt", "christie", "barco", "leica cine",
             "viewsonic", "anker", "nebula", "jmgo", "dangbei", "wuxga"
         ]
         if projectorTokens.contains(where: { name.contains($0) }) {
             return .projector
         }
+        // Standard PNP/EDID vendor IDs for dedicated projector manufacturers (Epson 0x1613, Optoma 0x3e14, JVC 0x2ac3)
+        // survive HDMI soundbar/AVR passthrough even when the display name string is generic.
+        let vendorID = CGDisplayVendorNumber(displayID)
+        if potentialEDR < 1.4 && (vendorID == 0x1613 || vendorID == 0x3e14 || vendorID == 0x2ac3) {
+            return .projector
+        }
         // Physical diagonal size in mm from EDID (> 1400mm on SDR external strongly indicates a projection screen),
-        // and 1920x1200 (WUXGA) via HDMI (even when routed through a soundbar like an Onn 5.1.2) is a classic UST projector timing.
+        // and 1920x1200 (WUXGA) in the full EDID mode list (even when running at 1920x1080p through an HDMI soundbar)
+        // reliably identifies UST/16:10 projectors.
         let mm = CGDisplayScreenSize(displayID)
         let diagMM = hypot(mm.width, mm.height)
-        if potentialEDR < 1.4 && (diagMM >= 1400 || (pixelWidth == 1920 && pixelHeight == 1200)) {
+        let hasWUXGAMode: Bool = {
+            guard potentialEDR < 1.4 else { return false }
+            let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+            guard let modes = CGDisplayCopyAllDisplayModes(displayID, opts) as? [CGDisplayMode] else { return false }
+            return modes.contains { $0.pixelWidth == 1920 && $0.pixelHeight == 1200 }
+        }()
+        if potentialEDR < 1.4 && (diagMM >= 1400 || (pixelWidth == 1920 && pixelHeight == 1200) || hasWUXGAMode) {
             return .projector
         }
         let oledTokens = ["oled", "qd-oled", "lg tv", "bravia xr", "s90c", "s90d", "s95c", "s95d", "a95k", "a95l", "a80", "aw3225", "pg32ucdm", "fo32u2"]
@@ -197,6 +211,8 @@ final class Library: ObservableObject {
     @Published var upNextQueue = [Film]()
     @Published var privateFolders: Set<String> = Set(defaults.stringArray(forKey: "privateFolders") ?? [])
     @Published var privateFoldersUnlocked = false
+    @Published var traktWatchlistTMDB = Set<Int>()
+    @Published var unmatchedIDs = Set<String>()
 
     func togglePrivateFolder(_ path: String) {
         if privateFolders.contains(path) {
@@ -251,16 +267,101 @@ final class Library: ObservableObject {
         activeProfileID == "default" ? (base + filmKey) : ("prof.\(activeProfileID)." + base + filmKey)
     }
 
+    private func mediaIdentityKey(for film: Film, match: Match? = nil) -> String? {
+        guard let tid = (match ?? info[film.id])?.id ?? film.remoteTMDBID, tid > 0 else { return nil }
+        if let s = film.season, let e = film.episode { return "tmdb.tv.\(tid).S\(s)E\(e)" }
+        return "tmdb.mv.\(tid)"
+    }
+
+    private func mirrorStateByMediaID(_ film: Film, progress pct: Double?, watched: Bool?, lastWatched: Double?, rating val: Int? = nil) {
+        guard let mid = mediaIdentityKey(for: film) else { return }
+        if let pct { defaults.set(pct, forKey: pKey("resume.", mid)) }
+        if let watched { defaults.set(watched, forKey: pKey("watched.", mid)) }
+        if let lastWatched { defaults.set(lastWatched, forKey: pKey("lastWatched.", mid)) }
+        if let val {
+            if val > 0 { defaults.set(val, forKey: pKey("rating.", mid)) }
+            else { defaults.removeObject(forKey: pKey("rating.", mid)) }
+        }
+    }
+
+    private func restoreStateFromMediaIDIfNeeded(_ film: Film, match: Match?) {
+        guard let mid = mediaIdentityKey(for: film, match: match) else { return }
+        let localProg = progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key))
+        let localWatched = defaults.bool(forKey: pKey("watched.", film.key))
+        if localProg <= 0.1 && !localWatched {
+            let savedProg = defaults.double(forKey: pKey("resume.", mid))
+            let savedWatched = defaults.bool(forKey: pKey("watched.", mid))
+            let savedTS = defaults.double(forKey: pKey("lastWatched.", mid))
+            if savedProg > 0.1 || savedWatched {
+                progress[film.id] = savedProg
+                defaults.set(savedProg, forKey: pKey("resume.", film.key))
+                if savedWatched { defaults.set(true, forKey: pKey("watched.", film.key)) }
+                if savedTS > 0 { defaults.set(savedTS, forKey: pKey("lastWatched.", film.key)) }
+            }
+        }
+        if defaults.integer(forKey: pKey("rating.", film.key)) == 0 {
+            let savedRating = defaults.integer(forKey: pKey("rating.", mid))
+            if savedRating > 0 {
+                defaults.set(savedRating, forKey: pKey("rating.", film.key))
+                if selected == film { rating = savedRating }
+            }
+        }
+    }
+
+    private static let perProfilePrefKeys = [
+        "audioLanguage", "language", "subFontDesign", "subColorPreset", "cleanSDHSubs", "autoSkipCredits"
+    ]
+
+    private func savePerProfilePreferences(for profileID: String) {
+        guard profileID != "guest" else { return }
+        var bag = [String: Any]()
+        for k in Self.perProfilePrefKeys {
+            if let v = defaults.object(forKey: k) { bag[k] = v }
+        }
+        defaults.set(bag, forKey: "profPrefs." + profileID)
+        defaults.set(upNextQueue.map(\.id), forKey: "profQueue." + profileID)
+    }
+
+    private func restorePerProfilePreferences(for profileID: String) {
+        if let bag = defaults.dictionary(forKey: "profPrefs." + profileID) {
+            for (k, v) in bag { defaults.set(v, forKey: k) }
+        }
+        let qIDs = defaults.stringArray(forKey: "profQueue." + profileID) ?? []
+        upNextQueue = qIDs.compactMap { id in films.first(where: { $0.id == id }) }
+    }
+
+    func setProfileMaturity(_ id: String, limit: MaturityLimit) {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
+        profiles[idx].maturityLimit = limit
+        ViewerProfile.saveAll(profiles)
+    }
+
+    func isAllowedForActiveProfile(_ film: Film) -> Bool {
+        let limit = activeProfile.effectiveMaturity
+        if limit == .all { return true }
+        let hit = info[film.id]
+        let isUnmatched = (hit == nil)
+        return limit.allows(certification: hit?.certification, isUnmatched: isUnmatched)
+    }
+
     func switchProfile(to id: String) {
         guard profiles.contains(where: { $0.id == id }), id != activeProfileID else { return }
+        savePerProfilePreferences(for: activeProfileID)
         activeProfileID = id
         defaults.set(id, forKey: "activeProfileID")
+        restorePerProfilePreferences(for: id)
+        WatchStatsStore.shared.switchProfile(to: id)
+        trakt.setProfile(id)
+        traktSnapshot = nil
+        traktWatchlistTMDB = []
         progress = Dictionary(uniqueKeysWithValues: films.map { ($0.id, defaults.double(forKey: pKey("resume.", $0.key))) })
         rating = selected.map { defaults.integer(forKey: pKey("rating.", $0.key)) } ?? 0
-        if activeProfileID == "default" {
-            let currentFilms = films
+        let currentFilms = films
+        if !isGuestProfile {
             Task {
-                await syncFromCloud(library: currentFilms)
+                if activeProfileID == "default" {
+                    await syncFromCloud(library: currentFilms)
+                }
                 await syncFromTrakt(library: currentFilms)
             }
         }
@@ -270,7 +371,7 @@ final class Library: ObservableObject {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let nextPreset = ViewerProfile.presets[profiles.count % ViewerProfile.presets.count].id
-        let prof = ViewerProfile(id: UUID().uuidString.prefix(8).lowercased(), name: trimmed, isGuest: false, avatarSymbol: nil, avatarPresetID: nextPreset, avatarImagePath: nil)
+        let prof = ViewerProfile(id: String(UUID().uuidString.prefix(8)).lowercased(), name: trimmed, isGuest: false, avatarSymbol: nil, avatarPresetID: nextPreset, avatarImagePath: nil)
         profiles.insert(prof, at: max(1, profiles.count - 1))
         ViewerProfile.saveAll(profiles)
         switchProfile(to: prof.id)
@@ -616,46 +717,51 @@ final class Library: ObservableObject {
 
     private func applyTraktSnapshot(_ snap: TraktHistorySync.Snapshot, to film: Film) {
         guard let entry = lookupTraktEntry(for: film, in: snap) else { return }
-        let localTS = defaults.double(forKey: "lastWatched." + film.key)
-        let localProg = progress[film.id] ?? defaults.double(forKey: "resume." + film.key)
+        let localTS = defaults.double(forKey: pKey("lastWatched.", film.key))
+        let localProg = progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key))
         let shouldAdoptProgress = localTS <= 0 || entry.updatedAt > localTS + 5.0 || (localProg <= 0.5 && (entry.progress != nil || entry.watched))
 
         if shouldAdoptProgress {
             if let p = entry.progress, p > 0.5 && p < 95.0 {
                 progress[film.id] = p
-                defaults.set(p, forKey: "resume." + film.key)
+                defaults.set(p, forKey: pKey("resume.", film.key))
                 if entry.updatedAt > 0 {
-                    defaults.set(max(localTS, entry.updatedAt), forKey: "lastWatched." + film.key)
+                    defaults.set(max(localTS, entry.updatedAt), forKey: pKey("lastWatched.", film.key))
                 }
             } else if entry.watched {
                 progress[film.id] = 100.0
-                defaults.set(100.0, forKey: "resume." + film.key)
-                defaults.set(true, forKey: "watched." + film.key)
+                defaults.set(100.0, forKey: pKey("resume.", film.key))
+                defaults.set(true, forKey: pKey("watched.", film.key))
                 if entry.updatedAt > 0 {
-                    defaults.set(max(localTS, entry.updatedAt), forKey: "lastWatched." + film.key)
+                    defaults.set(max(localTS, entry.updatedAt), forKey: pKey("lastWatched.", film.key))
                 }
             }
         }
 
         if let r = entry.rating, r > 0 {
-            let localRating = defaults.integer(forKey: "rating." + film.key)
+            let localRating = defaults.integer(forKey: pKey("rating.", film.key))
             if localRating == 0 || entry.updatedAt > localTS + 5.0 {
-                defaults.set(r, forKey: "rating." + film.key)
+                defaults.set(r, forKey: pKey("rating.", film.key))
                 if selected == film { rating = r }
             }
         }
     }
 
     private func syncFromTrakt(library: [Film]) async {
-        guard activeProfileID == "default", trakt.connected, !library.isEmpty else { return }
+        guard !isGuestProfile, trakt.connected, !library.isEmpty else { return }
         let clientID = defaults.string(forKey: "client") ?? ""
-        let rawOAuth = Vault.read("oauth")
+        let rawOAuth = trakt.currentOAuthRaw
         guard !clientID.isEmpty, !rawOAuth.isEmpty else { return }
-        guard let snap = await TraktHistorySync.shared.fetch(clientID: clientID, rawOAuth: rawOAuth),
-              !Task.isCancelled else { return }
-        traktSnapshot = snap
-        for film in library {
-            applyTraktSnapshot(snap, to: film)
+        async let histTask = TraktHistorySync.shared.fetch(clientID: clientID, rawOAuth: rawOAuth)
+        async let wlTask = trakt.fetchWatchlistTMDBIDs()
+        let (snap, wl) = await (histTask, wlTask)
+        guard !Task.isCancelled else { return }
+        traktWatchlistTMDB = wl
+        if let snap {
+            traktSnapshot = snap
+            for film in library {
+                applyTraktSnapshot(snap, to: film)
+            }
         }
     }
 
@@ -849,6 +955,11 @@ final class Library: ObservableObject {
         defaults.removeObject(forKey: pKey("resume.", film.key))
         defaults.removeObject(forKey: pKey("watched.", film.key))
         defaults.removeObject(forKey: pKey("lastWatched.", film.key))
+        if let mid = mediaIdentityKey(for: film) {
+            defaults.removeObject(forKey: pKey("resume.", mid))
+            defaults.removeObject(forKey: pKey("watched.", mid))
+            defaults.removeObject(forKey: pKey("lastWatched.", mid))
+        }
         pushCloudState(for: film)
     }
 
@@ -856,11 +967,13 @@ final class Library: ObservableObject {
         if isWatched(film) {
             resetProgress(for: film)
         } else {
+            let ts = Date().timeIntervalSinceReferenceDate
             progress[film.id] = 100
             defaults.set(100.0, forKey: pKey("resume.", film.key))
             defaults.set(true, forKey: pKey("watched.", film.key))
-            defaults.set(Date().timeIntervalSinceReferenceDate, forKey: pKey("lastWatched.", film.key))
-            if activeProfileID == "default", trakt.connected {
+            defaults.set(ts, forKey: pKey("lastWatched.", film.key))
+            mirrorStateByMediaID(film, progress: 100.0, watched: true, lastWatched: ts)
+            if !isGuestProfile, trakt.connected {
                 trakt.send(film, info[film.id], event: "stop", progress: 100)
             }
             pushCloudState(for: film)
@@ -899,6 +1012,7 @@ final class Library: ObservableObject {
         try? fm.removeItem(at: cache.appendingPathComponent(film.key + "-ratings.json"))
         try? fm.removeItem(at: film.frame)
         info.removeValue(forKey: film.id)
+        unmatchedIDs.remove(film.id)
         generation += 1
         Task { await metadata(film) }
     }
@@ -966,16 +1080,22 @@ final class Library: ObservableObject {
     }
 
     func metadata(_ film: Film) async {
-        guard info[film.id] == nil else { return }
+        guard info[film.id] == nil, !unmatchedIDs.contains(film.id) else { return }
         let token = Vault.read("tmdb")
 
         do {
             let hit = try await Artwork.shared.match(film, token: token)
-            info[film.id] = hit
-            if let snap = traktSnapshot {
-                applyTraktSnapshot(snap, to: film)
+            if let hit {
+                info[film.id] = hit
+                unmatchedIDs.remove(film.id)
+                restoreStateFromMediaIDIfNeeded(film, match: hit)
+                if let snap = traktSnapshot {
+                    applyTraktSnapshot(snap, to: film)
+                }
+                SpotlightIndexer.index(films: [film], info: info)
+            } else {
+                unmatchedIDs.insert(film.id)
             }
-            if hit != nil { SpotlightIndexer.index(films: [film], info: info) }
         } catch {
             if !Task.isCancelled { message = "TMDB lookup failed. Check your read token and network." }
         }
@@ -989,7 +1109,8 @@ final class Library: ObservableObject {
             return
         }
         defaults.set(value, forKey: pKey("rating.", film.key))
-        if activeProfileID == "default", trakt.connected {
+        mirrorStateByMediaID(film, progress: nil, watched: nil, lastWatched: nil, rating: value)
+        if !isGuestProfile, trakt.connected {
             if !isWatched(film) {
                 defaults.set(true, forKey: pKey("watched.", film.key))
                 trakt.send(film, info[film.id], event: "stop", progress: 100)
@@ -1037,6 +1158,7 @@ final class Library: ObservableObject {
             film: film,
             match: info[film.id],
             nextEpisode: upNext,
+            servers: servers,
             offset: offset,
             resumeRewindSeconds: resumeRewind,
             subtitle: subtitle,
@@ -1054,41 +1176,50 @@ final class Library: ObservableObject {
             if event == "credits" {
                 creditsCompleted = true
                 if !self.isGuestProfile { WatchStatsStore.shared.recordCompletion(filmKey: film.key) }
+                let ts = Date().timeIntervalSinceReferenceDate
                 progress[film.id] = 100
                 defaults.set(100.0, forKey: pKey("resume.", film.key))
                 defaults.set(true, forKey: pKey("watched.", film.key))
-                defaults.set(Date().timeIntervalSinceReferenceDate, forKey: pKey("lastWatched.", film.key))
-                if activeProfileID == "default" {
-                    trakt.send(film, info[film.id], event: "stop", progress: 100)
-                    self.pushCloudState(for: film)
-                    let svs = self.servers
-                    let dur = self.playback?.duration ?? 0
-                    Task { await MediaServerScrobbler.shared.push(film: film, servers: svs, event: "credits", progress: 100, duration: dur) }
+                defaults.set(ts, forKey: pKey("lastWatched.", film.key))
+                mirrorStateByMediaID(film, progress: 100.0, watched: true, lastWatched: ts)
+                if !isGuestProfile {
+                    if trakt.connected { trakt.send(film, info[film.id], event: "stop", progress: 100) }
+                    if activeProfileID == "default" {
+                        self.pushCloudState(for: film)
+                        let svs = self.servers
+                        let dur = self.playback?.duration ?? 0
+                        Task { await MediaServerScrobbler.shared.push(film: film, servers: svs, event: "credits", progress: 100, duration: dur) }
+                    }
                 }
                 return
             }
             if event != "error" && event != "cancel" {
                 let effectiveValue = (creditsCompleted && event == "stop") ? 100.0 : value
+                let ts = Date().timeIntervalSinceReferenceDate
                 progress[film.id] = effectiveValue
                 defaults.set(effectiveValue, forKey: pKey("resume.", film.key))
-                defaults.set(Date().timeIntervalSinceReferenceDate, forKey: pKey("lastWatched.", film.key))
-                if effectiveValue >= 80 {
+                defaults.set(ts, forKey: pKey("lastWatched.", film.key))
+                let done = effectiveValue >= 80
+                if done {
                     defaults.set(true, forKey: pKey("watched.", film.key))
                     if !self.isGuestProfile { WatchStatsStore.shared.recordCompletion(filmKey: film.key) }
                 }
+                mirrorStateByMediaID(film, progress: effectiveValue, watched: done ? true : nil, lastWatched: ts)
                 if !self.isGuestProfile {
                     if event == "progress" { WatchStatsStore.shared.recordPlaybackSeconds(3.0) }
                     else if event == "pause" || event == "stop" { WatchStatsStore.shared.flush() }
                 }
                 if event != "progress" {
-                    if activeProfileID == "default" {
-                        if !(creditsCompleted && event == "stop") {
+                    if !isGuestProfile {
+                        if trakt.connected && !(creditsCompleted && event == "stop") {
                             trakt.send(film, info[film.id], event: event, progress: effectiveValue)
                         }
-                        self.pushCloudState(for: film)
-                        let svs = self.servers
-                        let dur = self.playback?.duration ?? 0
-                        Task { await MediaServerScrobbler.shared.push(film: film, servers: svs, event: event, progress: effectiveValue, duration: dur) }
+                        if activeProfileID == "default" {
+                            self.pushCloudState(for: film)
+                            let svs = self.servers
+                            let dur = self.playback?.duration ?? 0
+                            Task { await MediaServerScrobbler.shared.push(film: film, servers: svs, event: event, progress: effectiveValue, duration: dur) }
+                        }
                     }
                 }
             }

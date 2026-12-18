@@ -422,9 +422,9 @@ actor DynamicHDRAnalyzer {
             do { try task.run() } catch { return nil }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()
-            guard task.terminationStatus == 0,
-                  let decoded = try? JSONDecoder().decode(ProbeStreamResponse.self, from: data),
-                  let sideData = decoded.streams?.first?.side_data_list else { return nil }
+            guard task.terminationStatus == 0 else { return nil }
+            let sideData = (try? JSONDecoder().decode(ProbeStreamResponse.self, from: data))?
+                .streams?.first?.side_data_list ?? []
 
             var dvProfile: Int?
             var hasRPU = false
@@ -466,15 +466,15 @@ actor DynamicHDRAnalyzer {
                 }
             }
 
-            if !hasHDR10Plus && !hasRPU {
+            if !hasHDR10Plus || !hasRPU || dvProfile == nil || displayInfo == nil {
                 let fTask = Process()
                 fTask.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
                 fTask.qualityOfService = .utility
                 fTask.arguments = [
                     "-v", "error", "-select_streams", "v:0",
-                    "-read_intervals", "%+#2",
+                    "-read_intervals", "%+#3",
                     "-show_entries", "frame=side_data_list",
-                    "-of", "default=noprint_wrappers=1", mediaPath
+                    "-of", "json", mediaPath
                 ]
                 let fPipe = Pipe()
                 fTask.standardOutput = fPipe
@@ -483,12 +483,55 @@ actor DynamicHDRAnalyzer {
                     let fData = fPipe.fileHandleForReading.readDataToEndOfFile()
                     fTask.waitUntilExit()
                     if let text = String(data: fData, encoding: .utf8)?.lowercased() {
-                        if text.contains("2094-40") || text.contains("dynamic hdr") { hasHDR10Plus = true }
-                        if text.contains("dolby vision rpu") { hasRPU = true }
+                        if text.contains("2094-40") || text.contains("hdr10+") || text.contains("dynamic hdr") { hasHDR10Plus = true }
+                        if text.contains("dolby vision rpu") || text.contains("dovi") { hasRPU = true }
+                    }
+                    if let root = try? JSONSerialization.jsonObject(with: fData) as? [String: Any],
+                       let frames = root["frames"] as? [[String: Any]] {
+                        for frame in frames {
+                            for sd in (frame["side_data_list"] as? [[String: Any]] ?? []) {
+                                let kind = (sd["side_data_type"] as? String ?? "").lowercased()
+                                if kind.contains("dovi") || kind.contains("dolby vision") {
+                                    hasRPU = true
+                                    if let p = sd["dv_profile"] as? Int { dvProfile = p }
+                                    else if let p = sd["rpu_type"] as? Int, dvProfile == nil, p == 2 {
+                                        // RPU type 2 with HDR10/HDR10+ base is Profile 8.1
+                                        if hasHDR10Plus || maxLuma >= 100 { dvProfile = 8 }
+                                    }
+                                } else if kind.contains("2094-40") || kind.contains("hdr10+") || kind.contains("dynamic hdr") {
+                                    hasHDR10Plus = true
+                                } else if kind.contains("mastering display"), displayInfo == nil {
+                                    if let mn = Self.parseRational(sd["min_luminance"] as? String), mn >= 0 { minLuma = mn }
+                                    if let mx = Self.parseRational(sd["max_luminance"] as? String), mx >= 100 { maxLuma = mx }
+                                    if let rx = Self.parseRational(sd["red_x"] as? String), let ry = Self.parseRational(sd["red_y"] as? String),
+                                       let gx = Self.parseRational(sd["green_x"] as? String), let gy = Self.parseRational(sd["green_y"] as? String),
+                                       let bx = Self.parseRational(sd["blue_x"] as? String), let by = Self.parseRational(sd["blue_y"] as? String),
+                                       let wx = Self.parseRational(sd["white_point_x"] as? String), let wy = Self.parseRational(sd["white_point_y"] as? String),
+                                       rx > 0, gy > 0, by > 0, wx > 0 {
+                                        displayInfo = Self.encodeST2086DisplayInfo(
+                                            gx: gx, gy: gy, bx: bx, by: by,
+                                            rx: rx, ry: ry, wx: wx, wy: wy,
+                                            maxLuma: maxLuma, minLuma: minLuma
+                                        )
+                                    }
+                                } else if kind.contains("content light level"), contentInfo == nil {
+                                    if let cll = sd["max_content"] as? Double, cll > 0 { maxCLL = cll }
+                                    else if let cll = sd["max_content"] as? Int, cll > 0 { maxCLL = Double(cll) }
+                                    if let fall = sd["max_average"] as? Double, fall > 0 { maxFALL = fall }
+                                    else if let fall = sd["max_average"] as? Int, fall > 0 { maxFALL = Double(fall) }
+                                    if let cll = maxCLL, cll > 0 {
+                                        contentInfo = Self.encodeContentLightInfo(maxCLL: cll, maxFALL: maxFALL ?? min(cll, 400))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
 
+            guard hasRPU || hasHDR10Plus || dvProfile != nil || displayInfo != nil || contentInfo != nil else {
+                return nil
+            }
             return DynamicHDRProfile(
                 dvProfile: dvProfile,
                 hasDV_RPU: hasRPU,
@@ -858,10 +901,29 @@ final class SpatialAudioEngine: @unchecked Sendable {
     init() {
         let initial = AVSampleBufferAudioRenderer()
         initial.allowedAudioSpatializationFormats = .monoStereoAndMultichannel
-        initial.audioTimePitchAlgorithm = .timeDomain
+        initial.audioTimePitchAlgorithm = .spectral
         self.renderer = initial
         self.synchronizer.addRenderer(initial)
         installFlushObserverLocked(for: initial)
+    }
+
+    private func rampVolumeInLocked() {
+        let target = currentVolume
+        let myGen = generation
+        let targetRenderer = renderer
+        guard target > 0.01 else {
+            targetRenderer.volume = 0.0
+            return
+        }
+        targetRenderer.volume = 0.0
+        let steps: [(ms: Int, frac: Float)] = [(10, 0.35), (20, 0.72), (32, 1.0)]
+        for s in steps {
+            queue.asyncAfter(deadline: .now() + .milliseconds(s.ms)) { [weak self] in
+                guard let self, self.running, !self.pausedState, self.generation == myGen,
+                      self.renderer === targetRenderer else { return }
+                targetRenderer.volume = self.currentVolume * s.frac
+            }
+        }
     }
 
     private func installFlushObserverLocked(for target: AVSampleBufferAudioRenderer) {
@@ -894,7 +956,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
         let fresh = AVSampleBufferAudioRenderer()
         fresh.allowedAudioSpatializationFormats = .monoStereoAndMultichannel
-        fresh.audioTimePitchAlgorithm = .timeDomain
+        fresh.audioTimePitchAlgorithm = .spectral
         fresh.volume = currentVolume
         fresh.isMuted = false
         renderer = fresh
@@ -987,10 +1049,13 @@ final class SpatialAudioEngine: @unchecked Sendable {
                 return
             }
             let current = self.synchronizer.currentTime().seconds
-            // Keep Spatial Audio warm across short pauses without respawning FFmpeg (micro-rate lock handles <= 0.50s).
-            if !current.isFinite || abs(current - seconds) > 0.50 {
+            self.lastRestartAt = CACurrentMediaTime()
+            self.lastClockSampleWall = CACurrentMediaTime()
+            // Keep Spatial Audio warm across pauses without respawning FFmpeg (smooth video-clock lock pulls <= 1.10s cleanly).
+            if !current.isFinite || abs(current - seconds) > 1.10 {
                 self.restartLocked(at: max(0, seconds), preferPCMOnFailure: false)
             } else {
+                self.rampVolumeInLocked()
                 self.synchronizer.rate = self.targetRate
             }
         }
@@ -1095,7 +1160,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
     private func startProducerLocked() -> UInt64 {
         let sMode = sourceMode
-        let capacity = (sMode == .pcmPipe) ? 24 : 64
+        let capacity = (sMode == .pcmPipe) ? 28 : 96
         ringCond.lock()
         producerGeneration &+= 1
         let myProdGen = producerGeneration
@@ -1175,7 +1240,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
     }
 
     /// Builds FFmpeg input arguments supporting both single files and multi-segment seamless-branching Blu-ray discs.
-    private func ffmpegInputArgsLocked(startSeconds: Double, drcZero: Bool) -> [String]? {
+    private func ffmpegInputArgsLocked(startSeconds: Double, drcZero: Bool, isStreamCopy: Bool = false) -> [String]? {
         var args = ["-nostdin", "-v", "error"]
         if drcZero { args.append(contentsOf: ["-drc_scale", "0"]) }
         if currentMediaPaths.count > 1 {
@@ -1194,9 +1259,25 @@ final class SpatialAudioEngine: @unchecked Sendable {
             }
             args.append(contentsOf: ["-ss", String(format: "%.3f", max(0, startSeconds)),
                                      "-f", "concat", "-safe", "0", "-i", manifest.path])
+        } else if isStreamCopy {
+            // Input-only seek preserves intact E-AC-3 JOC Dolby Atmos syncframes without mid-substream slicing.
+            let target = max(0.0, startSeconds)
+            if target > 0.02 {
+                args.append(contentsOf: ["-ss", String(format: "%.3f", target)])
+            }
+            args.append(contentsOf: ["-i", currentMediaPath])
         } else {
-            args.append(contentsOf: ["-ss", String(format: "%.3f", max(0, startSeconds)),
-                                     "-i", currentMediaPath])
+            // Decoded PCM: hybrid fast pre-seek + sample-accurate post-seek prevents start/resume audio repetition.
+            let target = max(0.0, startSeconds)
+            let preSeek = max(0.0, target - 2.0)
+            let fineSeek = target - preSeek
+            if preSeek > 0.05 {
+                args.append(contentsOf: ["-ss", String(format: "%.3f", preSeek)])
+            }
+            args.append(contentsOf: ["-i", currentMediaPath])
+            if fineSeek > 0.01 {
+                args.append(contentsOf: ["-ss", String(format: "%.3f", fineSeek)])
+            }
         }
         return args
     }
@@ -1232,7 +1313,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
         if tryEC3 && isMP4Family && startNativeEC3Passthrough(path: currentMediaPath, startSeconds: seconds) {
             sourceMode = .mp4AssetEC3
-            primed = prebufferSamplesLocked(count: 16)
+            primed = prebufferSamplesLocked(count: 24)
             if !primed.isEmpty {
                 chosenMode = .ddPlusAtmos
             } else {
@@ -1244,7 +1325,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
         if chosenMode == .none && tryEC3 && !isMP4Family
             && startMKVEC3Passthrough(audioFFIndex: currentTrackFFIndex, startSeconds: seconds) {
             sourceMode = .fmp4PipeEC3
-            primed = prebufferSamplesLocked(count: 16)
+            primed = prebufferSamplesLocked(count: 24)
             if !primed.isEmpty {
                 chosenMode = .ddPlusAtmos
             } else {
@@ -1267,7 +1348,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
         guard chosenMode != .none, !primed.isEmpty else { return .none }
 
-        if !pausedState {
+        if !pausedState && sourceMode == .pcmPipe {
             let elapsed = CACurrentMediaTime() - prepStarted
             if elapsed > 0.04 && elapsed < 2.5 {
                 let targetSec = seconds + elapsed
@@ -1305,6 +1386,9 @@ final class SpatialAudioEngine: @unchecked Sendable {
         lastClockSampleTime = -1.0
         lastClockSampleWall = CACurrentMediaTime()
         beginPumping()
+        if !pausedState {
+            rampVolumeInLocked()
+        }
         synchronizer.setRate(pausedState ? 0.0 : targetRate, time: anchorTime)
         return chosenMode
     }
@@ -1489,13 +1573,14 @@ final class SpatialAudioEngine: @unchecked Sendable {
     }
 
     private func startMKVEC3Passthrough(audioFFIndex: Int?, startSeconds: Double) -> Bool {
-        guard var args = ffmpegInputArgsLocked(startSeconds: startSeconds, drcZero: false) else { return false }
+        guard var args = ffmpegInputArgsLocked(startSeconds: startSeconds, drcZero: false, isStreamCopy: true) else { return false }
         let map = audioFFIndex.map { "0:\($0)" } ?? "0:a:0"
         args.append(contentsOf: [
             "-map", map, "-vn", "-sn", "-dn",
             "-c:a", "copy",
             "-f", "mp4",
-            "-movflags", "frag_keyframe+empty_moov+default_base_moof+frag_every_frame",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-frag_duration", "250000",
             "-"
         ])
         let proc = Process()
@@ -1533,7 +1618,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
             mBytesPerPacket: 0,
             mFramesPerPacket: 1536,
             mBytesPerFrame: 0,
-            mChannelsPerFrame: 6,
+            mChannelsPerFrame: UInt32(channels),
             mBitsPerChannel: 0,
             mReserved: 0
         )
@@ -3064,6 +3149,7 @@ final class NativeAppleHDREngine: @unchecked Sendable {
     private var sourceMode: SourceMode = .none
     private var currentPath = ""
     private var currentIsDV = false
+    private var currentDVProfile: Int?
     private var currentDisplayInfo: Data?
     private var currentContentInfo: Data?
     private var pendingSamples = [VideoSampleEntry]()
@@ -3090,6 +3176,7 @@ final class NativeAppleHDREngine: @unchecked Sendable {
 
     func start(mediaPath: String,
                isDolbyVision: Bool,
+               dvProfile: Int? = nil,
                displayInfo: Data?,
                contentInfo: Data?,
                startSeconds: Double,
@@ -3103,6 +3190,7 @@ final class NativeAppleHDREngine: @unchecked Sendable {
         queue.sync {
             self.currentPath = mediaPath
             self.currentIsDV = isDolbyVision
+            self.currentDVProfile = dvProfile
             self.currentDisplayInfo = displayInfo
             self.currentContentInfo = contentInfo
             self.pausedState = paused
@@ -3140,7 +3228,7 @@ final class NativeAppleHDREngine: @unchecked Sendable {
                 self.synchronizer.rate = 0.0
             } else {
                 let current = self.synchronizer.currentTime().seconds
-                if !current.isFinite || abs(current - seconds) > 0.16 {
+                if !current.isFinite || abs(current - seconds) > 0.65 {
                     self.restartLocked(at: max(0, seconds))
                 } else {
                     self.synchronizer.rate = 1.0
@@ -3167,7 +3255,7 @@ final class NativeAppleHDREngine: @unchecked Sendable {
             guard now.isFinite else { return }
             let drift = now - seconds
             let absDrift = abs(drift)
-            if absDrift > 0.28 {
+            if absDrift > 0.85 {
                 self.restartLocked(at: max(0, seconds))
             } else if absDrift > 0.028 {
                 let nudge: Float = drift > 0 ? 0.996 : 1.004
@@ -3247,7 +3335,13 @@ final class NativeAppleHDREngine: @unchecked Sendable {
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
         guard let track = asset.tracks(withMediaType: .video).first else { return false }
         let descs = track.formatDescriptions as? [CMFormatDescription] ?? []
-        guard descs.contains(where: { CMFormatDescriptionGetMediaSubType($0) == kCMVideoCodecType_HEVC }) else {
+        let supportedSubtypes: Set<FourCharCode> = [
+            kCMVideoCodecType_HEVC, // 'hvc1'
+            0x68657631,             // 'hev1'
+            0x64766831,             // 'dvh1' (Dolby Vision HEVC)
+            0x64766865              // 'dvhe' (Dolby Vision HEVC)
+        ]
+        guard descs.contains(where: { supportedSubtypes.contains(CMFormatDescriptionGetMediaSubType($0)) }) else {
             return false
         }
         do {
@@ -3481,8 +3575,15 @@ final class NativeAppleHDREngine: @unchecked Sendable {
             return false
         }
 
+        let hasDVConfig = cfg.atoms["dvcC"] != nil || cfg.atoms["dvvC"] != nil
+        let useDVCodecType = isDV && hasDVConfig
+        // Dolby Vision requires kCMVideoCodecType_DolbyVisionHEVC ('dvh1' = 0x64766831) so VideoToolbox
+        // runs the native DV RPU pipeline instead of ignoring dvcC or decoding DV5 IPTPQc2 as purple YCbCr.
+        let codecFourCC: CMVideoCodecType = useDVCodecType ? CMVideoCodecType(0x64766831) : kCMVideoCodecType_HEVC
+
         var extensions: [String: Any] = [
             kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as String: cfg.atoms,
+            kCMFormatDescriptionExtension_FullRangeVideo as String: false,
             kCMFormatDescriptionExtension_ColorPrimaries as String: kCMFormatDescriptionColorPrimaries_ITU_R_2020,
             kCMFormatDescriptionExtension_TransferFunction as String: kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ,
             kCMFormatDescriptionExtension_YCbCrMatrix as String: kCMFormatDescriptionYCbCrMatrix_ITU_R_2020
@@ -3497,7 +3598,7 @@ final class NativeAppleHDREngine: @unchecked Sendable {
         var desc: CMVideoFormatDescription?
         let status = CMVideoFormatDescriptionCreate(
             allocator: kCFAllocatorDefault,
-            codecType: kCMVideoCodecType_HEVC,
+            codecType: codecFourCC,
             width: Int32(cfg.width),
             height: Int32(cfg.height),
             extensions: extensions as CFDictionary,
@@ -3655,7 +3756,7 @@ struct NativeHDRSurface: NSViewRepresentable {
 
     final class LayerHostView: NSView {
         let displayLayer: AVSampleBufferDisplayLayer
-        private let activeMask = CALayer()
+        private let clipLayer = CALayer()
         var cropInset = 0
         var cropHeight = 0
         var videoAspect = 16.0 / 9.0
@@ -3666,10 +3767,15 @@ struct NativeHDRSurface: NSViewRepresentable {
             self.displayLayer = displayLayer
             super.init(frame: .zero)
             wantsLayer = true
-            layer = CALayer()
-            layer?.backgroundColor = CGColor.clear
-            activeMask.backgroundColor = CGColor.white
-            layer?.addSublayer(displayLayer)
+            let root = CALayer()
+            root.backgroundColor = CGColor.clear
+            layer = root
+            // Use hardware masksToBounds on clipLayer instead of CALayer.mask so WindowServer
+            // never flattens AVSampleBufferDisplayLayer into an 8-bit SDR offscreen buffer.
+            clipLayer.backgroundColor = CGColor.clear
+            clipLayer.masksToBounds = true
+            clipLayer.addSublayer(displayLayer)
+            root.addSublayer(clipLayer)
         }
         required init?(coder: NSCoder) { fatalError() }
 
@@ -3700,19 +3806,17 @@ struct NativeHDRSurface: NSViewRepresentable {
             layer?.backgroundColor = ambientEnabled ? CGColor.clear : CGColor.black
             if hasCrop {
                 let fullH = th / max(0.2, hFrac)
+                clipLayer.frame = targetRect
                 displayLayer.videoGravity = .resizeAspect
-                displayLayer.frame = CGRect(x: (w - tw) / 2, y: (h - fullH) / 2, width: tw, height: fullH)
-                activeMask.frame = targetRect
-                layer?.mask = activeMask
+                displayLayer.frame = CGRect(x: 0, y: (th - fullH) / 2, width: tw, height: fullH)
             } else if ambientEnabled && !fillFrame {
+                clipLayer.frame = targetRect
                 displayLayer.videoGravity = .resizeAspect
-                displayLayer.frame = targetRect
-                activeMask.frame = targetRect
-                layer?.mask = activeMask
+                displayLayer.frame = CGRect(origin: .zero, size: targetRect.size)
             } else {
+                clipLayer.frame = bounds
                 displayLayer.videoGravity = fillFrame ? .resizeAspectFill : .resizeAspect
                 displayLayer.frame = bounds
-                layer?.mask = nil
             }
             CATransaction.commit()
         }

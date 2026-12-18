@@ -24,6 +24,8 @@ app="$stage/Mavlo.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"
 mkdir -p "$app/Frameworks"
 cp "$source_dir/build/libmpv.2.dylib" "$app/Frameworks/"
+if [ -d assets/avatars ]; then mkdir -p Mavlo.app/Contents/Resources/Avatars && cp -f assets/avatars/*.png Mavlo.app/Contents/Resources/Avatars/ 2>/dev/null || true; fi
+
 codesign --force --sign "$identity" "$app/Frameworks/libmpv.2.dylib"
 xcrun actool Mavlo.icon Ratings.xcassets --compile "$app/Resources" --app-icon Mavlo --platform macosx --minimum-deployment-target 27.0 --target-device mac --output-partial-info-plist "$stage/icon.plist"
 clang -fobjc-arc -DGL_SILENCE_DEPRECATION -I"$source_dir/include" -c MovieView.m -o "$stage/MovieView.o"
