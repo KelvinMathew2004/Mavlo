@@ -24,7 +24,7 @@ app="$stage/Mavlo.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"
 mkdir -p "$app/Frameworks"
 cp "$source_dir/build/libmpv.2.dylib" "$app/Frameworks/"
-if [ -d assets/avatars ]; then mkdir -p Mavlo.app/Contents/Resources/Avatars && cp -f assets/avatars/*.png Mavlo.app/Contents/Resources/Avatars/ 2>/dev/null || true; fi
+if [ -d assets/avatars ]; then mkdir -p "$app/Resources/Avatars" && cp -f assets/avatars/*.png "$app/Resources/Avatars/" 2>/dev/null || true; fi
 
 codesign --force --sign "$identity" "$app/Frameworks/libmpv.2.dylib"
 xcrun actool Mavlo.icon Ratings.xcassets --compile "$app/Resources" --app-icon Mavlo --platform macosx --minimum-deployment-target 27.0 --target-device mac --output-partial-info-plist "$stage/icon.plist"
@@ -75,6 +75,7 @@ cat > "$app/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 /usr/libexec/PlistBuddy -c "Merge $stage/icon.plist" "$app/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${MAVLO_VERSION:-1.0.0}" "$app/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${MAVLO_VERSION:-1.0.0}" "$app/Info.plist"
 codesign --force --sign "$identity" "$stage/Mavlo.app"
 if [ -d Mavlo.app ]; then
     mv Mavlo.app "$stage/previous.app"

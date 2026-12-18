@@ -72,7 +72,7 @@ actor Letterbox {
             let format: Format?
         }
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
+        task.executableURL = URL(fileURLWithPath: bundledToolPath("ffprobe"))
         task.qualityOfService = .utility
         task.arguments = ["-v", "error", "-select_streams", "v:0",
                           "-show_entries", "stream=index,width,height:format=duration",
@@ -182,7 +182,7 @@ actor Letterbox {
 
     private func probeFrame(_ url: URL, stream: Int?, height: Int, at timestamp: Double) -> (top: Int, bottom: Int)? {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
         task.qualityOfService = .utility
         let map = stream.map { "0:\($0)" } ?? "0:v:0"
         // Limited-range YUV black is Y=16; limit=24 absorbs H.264/HEVC compression ringing (Y=17..23)
@@ -220,7 +220,7 @@ actor Letterbox {
 
     private func scan(_ url: URL, stream: Int?, height: Int, duration: Double) -> Int? {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
         task.qualityOfService = .background
         let map = stream.map { "0:\($0)" } ?? "0:v:0"
         let filters = "scale=160:ih:flags=fast_bilinear,format=yuv420p,cropdetect=limit=24:round=2:skip=0:reset=1,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-:direct=1"

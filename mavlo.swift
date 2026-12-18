@@ -397,6 +397,16 @@ private struct LaunchSplashView: View {
         .task {
             try? await Task.sleep(for: .milliseconds(1980))
             triggerRevealIfReady()
+            try? await Task.sleep(for: .milliseconds(2200))
+            if !revealStarted {
+                revealStarted = true
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    bgOpacity = 0.0
+                    logoOpacity = 0.0
+                }
+                try? await Task.sleep(for: .milliseconds(380))
+                onFinished()
+            }
         }
         .onChange(of: isReady) { _, ready in
             if ready { triggerRevealIfReady() }

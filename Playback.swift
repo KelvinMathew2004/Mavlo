@@ -102,7 +102,7 @@ actor AudioSpeechEnvelope {
                 ? "pan=mono|c0=0.72*FC+0.14*FL+0.14*FR,highpass=f=220,lowpass=f=3400"
                 : "highpass=f=220,lowpass=f=3400"
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             task.qualityOfService = .utility
             task.arguments = [
                 "-nostdin", "-v", "error",
@@ -2301,7 +2301,7 @@ actor ThumbnailPreviewer {
 
     private static let hasZscaleTonemap: Bool = {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
         task.arguments = ["-hide_banner", "-filters"]
         let pipe = Pipe()
         task.standardOutput = pipe
@@ -2392,7 +2392,7 @@ actor ThumbnailPreviewer {
                     vfParts.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
                 }
                 let task = Process()
-                task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
                 task.qualityOfService = .background
                 task.arguments = [
                     "-nostdin", "-v", "error", "-an", "-sn", "-dn",
@@ -2462,7 +2462,7 @@ actor ThumbnailPreviewer {
                     vfParts.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
                 }
                 let task = Process()
-                task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
                 task.qualityOfService = .userInitiated
                 task.arguments = [
                     "-nostdin", "-v", "error", "-an", "-sn", "-dn",
@@ -2552,7 +2552,7 @@ actor SongIdentifier {
         let map = audioFFIndex.map { "0:\($0)" } ?? "0:a:0"
 
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
         task.qualityOfService = .userInitiated
         task.arguments = [
             "-nostdin", "-v", "error",
@@ -2827,7 +2827,7 @@ actor SubtitleSync {
         let temp = FileManager.default.temporaryDirectory
             .appendingPathComponent("mavlo-sync-\(UUID().uuidString).srt")
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
         task.qualityOfService = .utility
         task.arguments = ["-nostdin", "-v", "error", "-y", "-i", mediaPath,
                           "-map", "0:\(streamIndex)", "-c:s", "srt", temp.path]
@@ -2885,7 +2885,7 @@ actor SubtitleSync {
     private func extractSpeechEnvelope(mediaPath: String, audioFFIndex: Int?, start: Double, length: Double) -> [Float]? {
         let sampleRate = 4000
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
         task.qualityOfService = .utility
         let map = audioFFIndex.map { "0:\($0)" } ?? "0:a:0"
         task.arguments = ["-nostdin", "-v", "error", "-ss", String(format: "%.2f", start),
@@ -3016,7 +3016,7 @@ actor AudioTrackSync {
         return await Task.detached(priority: .utility) { () -> [Float]? in
             let sampleRate = 4000
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             task.qualityOfService = .utility
             task.arguments = [
                 "-nostdin", "-v", "error", "-drc_scale", "0",
@@ -6180,7 +6180,7 @@ final class Playback: ObservableObject {
         let reportStatus: @MainActor @Sendable (String) -> Void = { [weak self] msg in self?.showSyncStatus(msg) }
         Task.detached(priority: .userInitiated) {
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             task.qualityOfService = .userInitiated
             task.arguments = [
                 "-nostdin", "-v", "error", "-y",
@@ -6266,7 +6266,7 @@ final class Playback: ObservableObject {
             }
 
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             task.qualityOfService = .userInitiated
             var args = [
                 "-nostdin", "-v", "error", "-y",
@@ -6318,7 +6318,7 @@ final class Playback: ObservableObject {
                 }
                 vf.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=rgb24")
                 let task = Process()
-                task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
                 task.qualityOfService = .userInitiated
                 task.arguments = [
                     "-nostdin", "-v", "error", "-y", "-an", "-sn", "-dn",
@@ -6376,7 +6376,7 @@ final class Playback: ObservableObject {
             }
             vf.append("scale=1280:-2:flags=bilinear")
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             task.qualityOfService = .userInitiated
             task.arguments = [
                 "-nostdin", "-v", "error", "-an", "-sn", "-dn",
@@ -7491,7 +7491,7 @@ final class Playback: ObservableObject {
             telecineProbeTask = Task(priority: .utility) { [weak self] in
                 let isTelecine = await Task.detached(priority: .utility) { () -> Bool in
                     let task = Process()
-                    task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                    task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
                     task.qualityOfService = .utility
                     task.arguments = [
                         "-nostdin", "-v", "info", "-an", "-sn", "-dn",
@@ -9020,7 +9020,7 @@ private struct PausedLiveTextOverlay: NSViewRepresentable {
                     }
                     vf.append("scale=1280:-2:flags=bilinear")
                     let task = Process()
-                    task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                    task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
                     task.qualityOfService = .utility
                     task.arguments = [
                         "-nostdin", "-v", "error", "-an", "-sn", "-dn",

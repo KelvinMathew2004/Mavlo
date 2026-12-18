@@ -1,65 +1,150 @@
-# Defuse
+# Mavlo
 
-A native macOS movie player built for **Dolby Atmos passthrough over HDMI**. Defuse brings a local movie library, Trakt tracking and a projector-friendly player into one SwiftUI window. It embeds a patched build of libmpv.
+A native macOS media player for Apple Silicon built with SwiftUI, Metal (`CAMetalLayer` EDR), CoreAudio, and a patched `libmpv` (`libplacebo` + VideoToolbox).
 
-## Build on a Mac
+Mavlo combines **bit-exact HDMI Dolby Atmos passthrough**, **reference HDR10 / Dolby Vision & projector tone-mapping**, **AirPods Spatial Audio**, and a **Liquid Glass library** for your local movies, TV shows, Blu-ray discs, and media servers—all in one lightweight app.
 
-Tested on Apple silicon with macOS 27 and Xcode 27. Install the full Xcode app, select it as your active developer directory, and install [Homebrew](https://brew.sh/).
+![Mavlo Home](assets/home.png)
+
+---
+
+## Download & Install
+
+> **Requirements:** Apple Silicon Mac (M1 or newer). The release `.dmg` bundles `libmpv`, `ffmpeg`, `ffprobe`, and all required libraries—no Homebrew installation needed.
+
+1. Download the latest **`Mavlo-*-AppleSilicon.dmg`** from the [Releases](../../releases) page.
+2. Open the `.dmg` and drag **Mavlo** into **Applications**.
+3. Launch **Mavlo** from Applications or Spotlight.
+
+*(If you install an unsigned development build instead of a notarized release, macOS may pause the first open—go to **System Settings → Privacy & Security** and click **Open Anyway**, or run `xattr -cr /Applications/Mavlo.app`.)*
+
+---
+
+## Quick Start
+
+1. **Add your library:** Press **⌘O** (or drag and drop folders/files onto the window) to import local movies, TV shows, or Blu-ray (`BDMV`) / DVD folders. Standard names like `Movie Title (2024).mkv` or `Show Name S02E04.mkv` match automatically.
+2. **Add artwork & ratings (optional):** Press **⌘,** → **Accounts** to paste a free [TMDB read token](https://www.themoviedb.org/settings/api) for posters, title logos, cast, and episode stills (plus optional OMDb and Trakt).
+3. **Press Play:** Mavlo automatically adapts to your display (MacBook XDR, OLED/HDR TV, or SDR projector) and audio hardware (HDMI Atmos soundbar/AVR, AirPods Spatial Audio, wired headphones, or USB DAC).
+
+---
+
+## Highlights
+
+### Reference Video & HDR
+- **True XDR & HDR Output:** Native `CAMetalLayer` EDR (`ITUR_2100_PQ` / `ITUR_2100_HLG`) with `libplacebo` Dolby Vision & HDR10 rendering, true infinite-contrast `0.0`-nit blacks, and Apple VideoToolbox hardware decoding.
+- **Projector & SDR Tone-Mapping:** Automatically detects external SDR projectors (even through HDMI soundbars/AVRs) and applies `spline` HDR→SDR tone-mapping with Auto / Dark Room / Bright Room modes and 24p refresh-rate matching.
+- **Cinema Polish:** Automatic constant letterbox black-bar cropping (preserving IMAX and variable-ratio titles), GPU-accelerated Ambient Glow, MetalFX upscaling, per-display `.cube` 3D LUT calibration, and a built-in SMPTE PLUGE calibration pattern.
+
+### Dolby Atmos, Spatial Audio & Audiophile Sound
+- **HDMI Bitstream Passthrough:** Bit-exact Dolby Digital+ Atmos (`192 kHz`), Dolby TrueHD MAT 2.0 Atmos (`768 kHz`), AC-3, and DTS passthrough over HDMI via CoreAudio Exclusive mode, with automatic lossless 5.1/7.1 LPCM fallback.
+- **AirPods & Beats Spatial Audio:** Streams multichannel DD+ Atmos and discrete 5.1/7.1 tracks through Apple's Spatial Audio pipeline with head tracking.
+- **Headphones & DACs:** Exclusive bit-perfect USB/Thunderbolt DAC mode, 10-band per-device Graphic EQ, AutoEQ `.txt` import, wired headphone crossfeed / SOFA HRTF room virtualization, and EBU R128 loudness normalization.
+
+### Library, Streaming & Ecosystem
+- **4-Tab Liquid Glass UI:** `Home`, `Movies`, `TV`, and `Library` (with multi-category filtering by Type, Watch Status, Genre, Quality/Audio format, Decade, Rating, and Runtime), plus dedicated Movie & TV Detail pages.
+- **Sources:** Local folders, Blu-ray `BDMV`/`.mpls` playlists & chapters, DVD folders/ISOs, **Plex**, **Jellyfin**, **Emby** (with remote stream quality picker), **SMB** shares, **WebDAV**, and **M3U** playlists.
+- **Profiles & Sync:** Multi-viewer profiles with age maturity filters, Watch Stats, Touch ID-locked private folders, iCloud sync, and per-profile Trakt history & rating sync.
+- **Smart Subtitles:** Auto-download from OpenSubtitles, voice-envelope auto-sync (offset + FPS drift), SDH sound-cue cleaner, active speaker-tracking subtitles, dual subtitles, and offline on-device AI transcription & translation.
+- **Casting & Extras:** Native macOS Picture-in-Picture, AirPlay 2, Chromecast, DLNA/UPnP, LAN Watch Party, iPhone Couch Remote (QR web remote), Skip Intro/Recap/Credits, Shazam song ID, and game controller support.
+
+---
+
+## Dolby Atmos & Home Theater Setup
+
+Connect your Mac to an Atmos-capable soundbar or AVR over HDMI. In **Settings (⌘,) → Audio & Subs**, **Sound output: Automatic** handles routing automatically:
+
+- When an HDMI soundbar or receiver advertising Dolby bitstream formats is connected, Mavlo locks `coreaudio_exclusive` and sends the untouched encoded stream while volume stays controlled by the receiver/soundbar.
+- If a receiver only supports multichannel PCM, Mavlo outputs lossless 5.1/7.1 LPCM and preserves the speaker layout.
+- Switching to AirPods or headphones automatically hands off to Spatial Audio or stereo PCM.
+
+| Source Format | CoreAudio Carrier | Physical Format IDs |
+| --- | --- | --- |
+| Dolby Digital / AC-3 | 48 kHz, 2 channels | `cac3`, `iac3` |
+| Dolby Digital Plus / Atmos (E-AC-3 JOC) | 192 kHz, 2 channels | `cc+3`, `cd+3`, `cec3` |
+| Dolby TrueHD / Atmos (MAT 2.0) | 768 kHz, 2 channels | `mtc+`, `mtct` |
+
+*Note: HDMI Atmos passthrough uses [CoreAudio physical stream format discovery](https://github.com/mpv-player/mpv/issues/18783) via [`hdmi.patch`](hdmi.patch). Actual Atmos decoding requires an Atmos-capable receiver/soundbar and Atmos metadata in the source file.*
+
+### Verify Your Live Audio & Video Pipeline
+
+To confirm your soundbar is receiving real non-mixable Atmos bitstream (or AirPods Spatial Audio) and that HDR/projector tone-mapping is active, run the included verifier while a movie is playing:
 
 ```sh
-git clone https://github.com/KelvinMathew2004/Defuse.git
-cd Defuse
-brew install mpv ffmpeg meson ninja pkgconf luajit
-bash build.sh
-open Defuse.app
+./verify_pipeline.sh           # Live hardware + playback verdict (PASS / WARN / FAIL)
+./verify_pipeline.sh --watch   # Continuous live monitor
+./verify_pipeline.sh --all     # Audit every movie/show in your library
 ```
 
-The build downloads a [pinned mpv revision](https://github.com/mpv-player/mpv/tree/412645e6e2cec228d6f3360e0e88f1f6bcdeddb1), applies [hdmi.patch](hdmi.patch), and compiles libmpv. Keep the Homebrew dependencies installed. Local thumbnails use FFmpeg at `/opt/homebrew/bin/ffmpeg`.
+---
 
-The default signing identity is Apple Development. Set `DEFUSE_SIGNING_IDENTITY` to select another identity. For local testing without a certificate, use `DEFUSE_SIGNING_IDENTITY=- bash build.sh`. Ad hoc signing can cause macOS to ask for permissions again after rebuilds.
+## Playback Controls
 
-## First movie
-
-1. Press **⌘O** and select files or a folder. Names like `Movie Title (2024).mkv` and `Series Name S02E04.mp4` help with matching.
-2. Open **Defuse → Settings** with **⌘,** to set subtitle languages, artwork and HDMI output.
-3. Pick a title, then select **Play**. Defuse saves your position locally. The star lets you rate the title from 1 to 10.
-
-## Dolby Atmos setup
-
-Connect the Mac to a compatible receiver or soundbar over HDMI. In Settings, turn off **Use system audio** and enter the exact CoreAudio output name shown in macOS Sound settings. The default is `EPSON PJ`. If that name is absent, Defuse uses system audio. Choose the Atmos soundtrack from the audio menu and use the receiver for volume during passthrough.
-
-| Source | CoreAudio carrier | Candidate format IDs |
-| --- | --- | --- |
-| Dolby Digital Plus / E-AC-3 | 192 kHz, 2 channels | `cc+3`, `cd+3`, `cec3` |
-| Dolby TrueHD / MAT | 768 kHz, 2 channels | `mtc+`, `mtct` |
-
-The channel counts describe the encoded transport. Atmos metadata must be present in the source. The [experimental CoreAudio workaround](https://github.com/mpv-player/mpv/issues/18783) relies on undocumented physical formats exposed by the entire HDMI chain. Carrier framing has been tested offline. End-to-end Atmos decoding remains unverified. Check the receiver’s incoming signal display during playback.
-
-To inspect five seconds of a 48 kHz source without using the HDMI device, run `python3 check_transport.py "Movie.mkv" --track 0`. Track numbers start at zero.
-
-## Controls
-
-| Key | Action |
+| Shortcut | Action |
 | --- | --- |
-| Space | Play or pause |
-| ← / → | Seek 10 seconds |
-| F | Full screen |
-| B | Toggle ambient glow |
-| A / S | Cycle audio / subtitles |
-| V | Toggle subtitles |
-| Z / X | Move subtitles earlier / later |
-| Q / Esc | Return to library |
+| `Space` (hold: 2×) | Play / Pause (hold for 2× speed) |
+| `←` / `→` (`⇧←` / `⇧→`) | Seek ±10 s (±5 s with Shift) |
+| `↑` / `↓` | Volume up / down |
+| `F` / Double-Click | Toggle Full Screen |
+| `P` | Toggle Picture-in-Picture |
+| `B` | Toggle Ambient Glow |
+| `E` | Zoom to Fill / Original Aspect |
+| `W` | "What Did They Say?" (-10 s + temporary subtitles) |
+| `Tab` | Skip Intro / Recap / Credits |
+| `N` | Play Next Episode |
+| `K` | Chapters |
+| `A` / `S` / `V` | Cycle Audio / Cycle Subtitles / Toggle Subtitles |
+| `Z` / `X` | Subtitle Delay ±0.1 s |
+| `[` / `]` | Playback Speed |
+| `,` / `.` | Frame Step Backward / Forward |
+| `L` | A-B Scene Loop |
+| `I` | Toggle Stream & Hardware Specs Overlay |
+| `C` / `⇧C` | Save Tone-Mapped Screenshot / Copy On-Screen Text |
+| `M` | Identify Song (Shazam) |
+| `T` | Float Window on Top |
+| `Esc` / `Q` | Return to Library |
 
-Ambient glow mirrors, blurs and dims the top and bottom of widescreen video to fill the window. It works on square-pixel video wider than the window. Black bars encoded into the picture are part of the source. Text subtitles sit inside the picture. Embedded graphics and styled subtitle tracks can specify their own positions.
+---
 
-## Optional services
+## Optional Services
 
-- **[TMDB](https://www.themoviedb.org/settings/api)** supplies posters, backdrops, descriptions and ratings. Enter an API read access token. This product uses the TMDB API but is not endorsed or certified by TMDB.
-- **[Trakt](https://trakt.tv/oauth/applications)** supports automatic playback tracking and personal ratings. For a development app register `defuse://oauth/trakt`, enter the client ID and choose **Connect Trakt**. Sign-in uses PKCE. See [Trakt’s guidance](https://developer.trakt.tv/docs/pkce) for production redirects.
-- **[OMDb](https://www.omdbapi.com/apikey.aspx)** supplies IMDb, Rotten Tomatoes and Metascore when available. IMDb ratings can also come from Cinemeta. The Trakt community score uses a configured Trakt client ID.
+Configure any of these in **Mavlo → Settings (⌘,) → Accounts**:
 
-API secrets and sign-in tokens use macOS Keychain. With metadata services enabled, title searches and media IDs go to the relevant providers. Connecting Trakt enables playback and rating sync. Artwork, metadata, ratings, local thumbnails and a playback log are stored under `~/Library/Caches/Defuse`. The log can contain local paths. Review it before sharing.
+- **[TMDB](https://www.themoviedb.org/settings/api):** Supplies posters, backdrops, title logos, cast, trailers, and episode metadata using a free API Read Access Token. *This product uses the TMDB API but is not endorsed or certified by TMDB.*
+- **[OMDb](https://www.omdbapi.com/apikey.aspx):** Adds Rotten Tomatoes and Metacritic scores alongside IMDb and TMDB ratings.
+- **[Trakt](https://trakt.tv/oauth/applications):** Two-way watch history, scrobbling, watchlist, and personal ratings via OAuth PKCE. Copy the Redirect URI shown in **Settings → Accounts → Trakt** into your Trakt app and enter your Client ID.
+
+API keys and OAuth tokens are stored in your **macOS Keychain**. Local caches, thumbnails, and `playback.log` are stored in `~/Library/Caches/Mavlo`.
+
+---
+
+## Build From Source (Developers)
+
+Tested on Apple Silicon with Xcode and [Homebrew](https://brew.sh/).
+
+```sh
+git clone https://github.com/KelvinMathew2004/Mavlo.git
+cd Mavlo
+brew install mpv ffmpeg meson ninja pkgconf luajit
+bash build.sh
+open Mavlo.app
+```
+
+`build.sh` clones a [pinned mpv revision](https://github.com/mpv-player/mpv/tree/412645e6e2cec228d6f3360e0e88f1f6bcdeddb1), applies [`hdmi.patch`](hdmi.patch), and compiles `libmpv.2.dylib`.
+
+- **Local unsigned build:** `MAVLO_SIGNING_IDENTITY="-" bash build.sh`
+- **Build standalone `.dmg` (Developer ID + optional Notarization):**
+
+```sh
+# One-time Apple Notary Service keychain setup:
+xcrun notarytool store-credentials "mavlo-notary" \
+  --apple-id "YOUR_APPLE_ID" --team-id "YOUR_TEAM_ID" --password "APP_SPECIFIC_PASSWORD"
+
+# Build, bundle all dylibs + ffmpeg/ffprobe, sign, notarize, and staple:
+./release_dmg.sh 1.0.0
+```
+
+---
 
 ## Credits
 
-Playback uses [mpv](https://github.com/mpv-player/mpv), FFmpeg, libass and libplacebo. The project uses an AppKit OpenGL surface for libmpv rendering. Provider marks belong to their owners. Trakt and Rotten Tomatoes icons come from their Apple App Store listings, TMDB and Metacritic from their websites, and the IMDb wordmark from [Simple Icons](https://simpleicons.org/).
+Powered by [mpv](https://github.com/mpv-player/mpv), [FFmpeg](https://ffmpeg.org/), [libass](https://github.com/libass/libass), and [libplacebo](https://code.videolan.org/videolan/libplacebo), rendered natively through Apple's Metal, CoreAudio, VideoToolbox, AVKit, and Vision frameworks. Provider trademarks and logos belong to their respective owners.

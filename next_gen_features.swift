@@ -193,7 +193,7 @@ enum SubtitleCueIO {
                 } else {
                     let dst = FileManager.default.temporaryDirectory.appendingPathComponent("mavlo-cues-\(UUID().uuidString).srt")
                     let proc = Process()
-                    proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                    proc.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
                     proc.arguments = ["-nostdin", "-v", "error", "-y", "-i", subPath, "-c:s", "srt", dst.path]
                     proc.standardOutput = FileHandle.nullDevice
                     proc.standardError = FileHandle.nullDevice
@@ -205,7 +205,7 @@ enum SubtitleCueIO {
             } else if let idx = subFFIndex, FileManager.default.fileExists(atPath: mediaPath) {
                 let dst = FileManager.default.temporaryDirectory.appendingPathComponent("mavlo-cues-\(UUID().uuidString).srt")
                 let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                proc.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
                 proc.arguments = ["-nostdin", "-v", "error", "-y", "-i", mediaPath, "-map", "0:\(idx)", "-c:s", "srt", dst.path]
                 proc.standardOutput = FileHandle.nullDevice
                 proc.standardError = FileHandle.nullDevice
@@ -294,7 +294,7 @@ actor OnDeviceSubtitleGenerator {
                 ? "pan=mono|c0=0.72*FC+0.14*FL+0.14*FR,highpass=f=120"
                 : "highpass=f=120"
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            proc.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             proc.qualityOfService = .userInitiated
             proc.arguments = [
                 "-nostdin", "-v", "error", "-y", "-drc_scale", "0",
@@ -2070,7 +2070,7 @@ actor IntermissionDetector {
         let scanLen = duration * 0.20
         let found: Double? = await Task.detached(priority: .background) { () -> Double? in
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             task.qualityOfService = .background
             task.arguments = [
                 "-nostdin", "-v", "info", "-an", "-sn", "-dn",
@@ -2590,7 +2590,7 @@ final class ChromecastEngine: ObservableObject {
             ])
 
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            proc.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             proc.qualityOfService = .userInitiated
             proc.arguments = args
             proc.standardOutput = FileHandle.nullDevice
@@ -2861,7 +2861,7 @@ enum MonoChannelRepairProbe {
         return await Task.detached(priority: .utility) { () -> String? in
             let map = audioFFIndex.map { "0:\($0)" } ?? "0:a:0"
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             task.qualityOfService = .utility
             task.arguments = [
                 "-nostdin", "-v", "error", "-drc_scale", "0",
@@ -3371,7 +3371,7 @@ actor MediaTechProbe {
 
         let result: MediaTechInfo? = await Task.detached(priority: .utility) { () -> MediaTechInfo? in
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffprobe"))
             task.qualityOfService = .utility
             task.arguments = [
                 "-v", "error", "-print_format", "json",
@@ -4359,7 +4359,7 @@ final class DLNACastEngine: ObservableObject {
                     args.append(contentsOf: ["-f", "mpegts", outTS.path])
 
                     let proc = Process()
-                    proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+                    proc.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
                     proc.qualityOfService = .userInitiated
                     proc.arguments = args
                     proc.standardOutput = FileHandle.nullDevice

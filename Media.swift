@@ -2,6 +2,16 @@ import SwiftUI
 import CryptoKit
 
 let defaults = UserDefaults.standard
+
+func bundledToolPath(_ name: String) -> String {
+    let candidates = [
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/\(name)").path,
+        "/opt/homebrew/bin/\(name)",
+        "/usr/local/bin/\(name)"
+    ]
+    return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/opt/homebrew/bin/\(name)"
+}
+
 let cache: URL = {
     let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
     let mavloDir = base.appendingPathComponent("Mavlo")
@@ -787,7 +797,7 @@ actor Artwork {
         if cached > 0 { return cached }
         guard !film.isRemote else { return nil }
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
+        task.executableURL = URL(fileURLWithPath: bundledToolPath("ffprobe"))
         task.qualityOfService = .utility
         task.arguments = ["-v", "error", "-show_entries", "format=duration",
                           "-of", "default=noprint_wrappers=1:nokey=1", film.url.path]
@@ -809,7 +819,7 @@ actor Artwork {
         if let data = try? Data(contentsOf: film.frame) { return data }
         for time in ["75", "2", "0"] {
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             task.arguments = ["-nostdin", "-loglevel", "error", "-ss", time, "-i", film.url.path, "-frames:v", "1", "-vf", "scale=1280:-2", "-q:v", "3", "-y", film.frame.path]
             do { try task.run(); task.waitUntilExit() } catch { return nil }
             if let data = try? Data(contentsOf: film.frame), !data.isEmpty { return data }

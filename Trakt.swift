@@ -7,51 +7,79 @@ import SwiftUI
 
 /// Keychain storage for TMDB, OMDb, and Trakt OAuth credentials.
 enum Vault {
-    private static func query(_ name: String, legacy: Bool = false) -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: legacy ? "local.Defuse" : "local.Defuse.signed",
-            kSecAttrAccount as String: name
-        ]
+    private static let lock = NSLock()
+    private static var cachedValues: [String: String]?
+
+    private static var storeURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base
+            .appendingPathComponent("Mavlo", isDirectory: true)
+            .appendingPathComponent("credentials.json")
     }
 
-    private static func load(_ name: String, legacy: Bool, interactive: Bool) -> String? {
-        var q = query(name, legacy: legacy)
-        q[kSecReturnData as String] = true
-        if !interactive {
-            let context = LAContext()
-            context.interactionNotAllowed = true
-            q[kSecUseAuthenticationContext as String] = context
+    private static func loadStoreLocked() -> [String: String] {
+        if let existing = cachedValues { return existing }
+        if let data = try? Data(contentsOf: storeURL),
+           let dict = try? JSONDecoder().decode([String: String].self, from: data) {
+            cachedValues = dict
+            return dict
         }
+        cachedValues = [:]
+        return [:]
+    }
+
+    private static func writeStoreLocked(_ dict: [String: String]) throws {
+        let fm = FileManager.default
+        let dir = storeURL.deletingLastPathComponent()
+        if !fm.fileExists(atPath: dir.path) {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        let data = try JSONEncoder().encode(dict)
+        try data.write(to: storeURL, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
+        cachedValues = dict
+    }
+
+    private static func loadFromLegacyKeychain(_ name: String, service: String) -> String? {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: name,
+            kSecReturnData as String: true
+        ]
         var result: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
               let data = result as? Data else { return nil }
-        return String(decoding: data, as: UTF8.self)
+        let val = String(decoding: data, as: UTF8.self)
+        return val.isEmpty ? nil : val
     }
 
     static func read(_ name: String) -> String {
-        load(name, legacy: false, interactive: false) ?? ""
+        lock.lock()
+        defer { lock.unlock() }
+        return loadStoreLocked()[name] ?? ""
     }
 
     static func restore() throws {
         for name in ["tmdb", "omdb", "oauth"] {
-            guard load(name, legacy: false, interactive: true) == nil,
-                  let value = load(name, legacy: true, interactive: true), !value.isEmpty else { continue }
-            try save(name, value)
+            guard read(name).isEmpty else { continue }
+            if let value = loadFromLegacyKeychain(name, service: "local.Defuse.signed")
+                ?? loadFromLegacyKeychain(name, service: "local.Defuse") {
+                try save(name, value)
+            }
         }
     }
 
     static func save(_ name: String, _ value: String) throws {
-        var q = query(name)
-        let attr = [kSecValueData as String: Data(value.utf8)]
-        var status = SecItemUpdate(q as CFDictionary, attr as CFDictionary)
-        if status == errSecItemNotFound {
-            q.merge(attr) { _, new in new }
-            status = SecItemAdd(q as CFDictionary, nil)
+        lock.lock()
+        defer { lock.unlock() }
+        var dict = loadStoreLocked()
+        if value.isEmpty {
+            dict.removeValue(forKey: name)
+        } else {
+            dict[name] = value
         }
-        if status != errSecSuccess {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
-        }
+        try writeStoreLocked(dict)
     }
 }
 

@@ -824,13 +824,13 @@ final class Library: ObservableObject {
             } else {
                 select(films.first { $0.id == defaults.string(forKey: "last") } ?? films.first)
             }
-            // Preload hero metadata for the initially selected title right away so the splash reveals crisp artwork.
+            // Reveal the library immediately so network, iCloud, or Trakt calls can never stall the splash screen.
+            initialScanDone = true
             if let activeSelection = selected {
                 await metadata(activeSelection)
             }
             await syncFromCloud(library: library)
             await syncFromTrakt(library: library)
-            initialScanDone = true
             cleanupRemovedMedia(keeping: library, scannedPaths: paths)
             SpotlightIndexer.index(films: library, info: info)
             precomputeLetterbox()

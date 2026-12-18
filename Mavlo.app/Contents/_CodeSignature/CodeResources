@@ -6,7 +6,59 @@
 	<dict>
 		<key>Resources/Assets.car</key>
 		<data>
-		a+fiT2FsMI6v2/uddaobfEq26AA=
+		JPWX2ry02yoE9Aw3H335ESyOIxY=
+		</data>
+		<key>Resources/Avatars/alien.png</key>
+		<data>
+		o+cc0FdMjl2Czcn9K2aHkimHs9g=
+		</data>
+		<key>Resources/Avatars/astronaut.png</key>
+		<data>
+		obbTnZBrgfgKIkAAxe8KOG/3pZE=
+		</data>
+		<key>Resources/Avatars/bear.png</key>
+		<data>
+		Mgi6EmW2lLw1CGmY662Xkj8YJOM=
+		</data>
+		<key>Resources/Avatars/cat.png</key>
+		<data>
+		YQa713UFry4dW3cnqQd3QJYCG5c=
+		</data>
+		<key>Resources/Avatars/dragon.png</key>
+		<data>
+		Qn4+c4De7aCu2gomLYJTLIhqYXg=
+		</data>
+		<key>Resources/Avatars/fox.png</key>
+		<data>
+		6arRDItYW86rKMQbGtGLq1voTxI=
+		</data>
+		<key>Resources/Avatars/ghost.png</key>
+		<data>
+		in8zkQAA6orFuqwH5G/LWPw9KFs=
+		</data>
+		<key>Resources/Avatars/guest.png</key>
+		<data>
+		5TjXpfocpxTfyThmGMw0MMYiAeA=
+		</data>
+		<key>Resources/Avatars/ninja.png</key>
+		<data>
+		mQYnLPC4Q7qcZ3OiwusPo2q9aJc=
+		</data>
+		<key>Resources/Avatars/octopus.png</key>
+		<data>
+		mkEJ1IxTFM2Dv1HTlJPkj7C3qg8=
+		</data>
+		<key>Resources/Avatars/panda.png</key>
+		<data>
+		E7zIHdi4DoBLf36IBw82ywtO3hA=
+		</data>
+		<key>Resources/Avatars/popcorn.png</key>
+		<data>
+		oEZTrpwuhXjA7QXXQyqqtWz/7MQ=
+		</data>
+		<key>Resources/Avatars/robot.png</key>
+		<data>
+		zB9iVW9GnQ3pIA+Z7k7aUAfHoUo=
 		</data>
 		<key>Resources/Mavlo.icns</key>
 		<data>
@@ -23,16 +75,107 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			PIC0vFEo25Sy1fxg28TLBKTm8Gc=
+			gwfX/2bSrGN7HF88V5j1A9dcxsw=
 			</data>
 			<key>requirement</key>
-			<string>identifier "libmpv.2" and anchor apple generic and certificate leaf[subject.CN] = "Apple Development: Fnu Kelvin Mathew (56X8263N7T)" and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */</string>
+			<string>cdhash H"8307d7ff66d2ac637b1c5f3c5798f503d75cc6cc"</string>
 		</dict>
 		<key>Resources/Assets.car</key>
 		<dict>
 			<key>hash2</key>
 			<data>
-			yO8s/Cegf2U+/zrcNst2E5vZJK2+yJl+zmpezXYEo08=
+			ATn69/UKTQTJUPjyBJQVxMj9P5a7rIvQbGs0c9A8h/g=
+			</data>
+		</dict>
+		<key>Resources/Avatars/alien.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			NV3eO+HewqKMv6Z6CluSUHRZnBhvyTqN3PDt2rc4q68=
+			</data>
+		</dict>
+		<key>Resources/Avatars/astronaut.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			aijif3akzKJe/NaTQMZQYtBegM4smUxGJUji89eutKw=
+			</data>
+		</dict>
+		<key>Resources/Avatars/bear.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			0HWcY8uzX2/iGaqBEVEHT18Lo9gNnoS9Sc0e2Il8JAQ=
+			</data>
+		</dict>
+		<key>Resources/Avatars/cat.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			Yhga1S7JzhLsuIPA10IgDs/WdtQPOKrfCabc2KbP2QU=
+			</data>
+		</dict>
+		<key>Resources/Avatars/dragon.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			lzEmL8ZFSwn01Fa9JPCP3YRKz1rGwc9pBVZC3wT5lM4=
+			</data>
+		</dict>
+		<key>Resources/Avatars/fox.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			dZeHd3B1sDwQg5MzSmqZMHx4XEVa79Pol0Y+yUQx0+U=
+			</data>
+		</dict>
+		<key>Resources/Avatars/ghost.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			0HumhhcmFW53thmYNunpCNMxLxFDSEox0a5IrvxvZ2w=
+			</data>
+		</dict>
+		<key>Resources/Avatars/guest.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			BaKS5+rc8nZoRsQ0qkHj3A/tkzoQQY8HCKNwZdZ7sbg=
+			</data>
+		</dict>
+		<key>Resources/Avatars/ninja.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			a+s2gr/gXCkqIkncEZetetPBxtugvISkYJh7r6UllsI=
+			</data>
+		</dict>
+		<key>Resources/Avatars/octopus.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			g8qDFYH3N2gtPhuXYixm0s2SyE8NAB8r7nH0sOQ/REI=
+			</data>
+		</dict>
+		<key>Resources/Avatars/panda.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			qOVJISfdhU+Okx2m/DPGIb9tNqkW4oeGWguB3vnsZnI=
+			</data>
+		</dict>
+		<key>Resources/Avatars/popcorn.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			bCEllTJX5SMWD3q0BctXiCPhKer7oqZi4fl9D7RY7M0=
+			</data>
+		</dict>
+		<key>Resources/Avatars/robot.png</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			OiFD9SjplQ15rWcWQa/G8zfmdSH1lvXIK+gT7FQv3ho=
 			</data>
 		</dict>
 		<key>Resources/Mavlo.icns</key>

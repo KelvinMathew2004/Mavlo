@@ -409,7 +409,7 @@ actor DynamicHDRAnalyzer {
         guard FileManager.default.fileExists(atPath: mediaPath) else { return nil }
         return await Task.detached(priority: .utility) { () -> DynamicHDRProfile? in
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffprobe"))
             task.qualityOfService = .utility
             task.arguments = [
                 "-v", "error", "-select_streams", "v:0",
@@ -468,7 +468,7 @@ actor DynamicHDRAnalyzer {
 
             if !hasHDR10Plus || !hasRPU || dvProfile == nil || displayInfo == nil {
                 let fTask = Process()
-                fTask.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
+                fTask.executableURL = URL(fileURLWithPath: bundledToolPath("ffprobe"))
                 fTask.qualityOfService = .utility
                 fTask.arguments = [
                     "-v", "error", "-select_streams", "v:0",
@@ -557,7 +557,7 @@ actor DynamicHDRAnalyzer {
                 if Task.isCancelled { break }
                 let t = duration * (Double(idx) + 0.5) / Double(sampleCount)
                 let task = Process()
-                task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
+                task.executableURL = URL(fileURLWithPath: bundledToolPath("ffprobe"))
                 task.qualityOfService = .background
                 task.arguments = [
                     "-v", "error", "-select_streams", "v:0",
@@ -1584,7 +1584,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
             "-"
         ])
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        proc.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
         proc.qualityOfService = .userInitiated
         proc.arguments = args
         let pipe = Pipe()
@@ -1767,7 +1767,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
         ])
 
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        proc.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
         proc.qualityOfService = .userInitiated
         proc.arguments = args
         let pipe = Pipe()
@@ -2499,7 +2499,7 @@ final class AirPlayVideoEngine {
             ])
 
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            proc.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             proc.qualityOfService = .userInitiated
             proc.arguments = args
             proc.standardOutput = FileHandle.nullDevice
@@ -2552,7 +2552,7 @@ final class AirPlayVideoEngine {
         return await Task.detached(priority: .userInitiated) {
             let vttFile = outputDir.appendingPathComponent("sub.vtt")
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             task.qualityOfService = .userInitiated
             if let subtitlePath {
                 task.arguments = ["-nostdin", "-v", "error", "-y", "-i", subtitlePath, "-c:s", "webvtt", vttFile.path]
@@ -3001,7 +3001,7 @@ actor LoudnessAnalyzer {
                 ? "pan=mono|c0=0.72*FC+0.14*FL+0.14*FR,highpass=f=250,lowpass=f=3400,ebur128=framelog=quiet"
                 : "highpass=f=250,lowpass=f=3400,ebur128=framelog=quiet"
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             task.qualityOfService = .background
             task.arguments = [
                 "-nostdin", "-v", "info",
@@ -3541,7 +3541,7 @@ final class NativeAppleHDREngine: @unchecked Sendable {
 
     private func startMKVFragmentedPipeLocked(path: String, isDV: Bool, startSeconds: Double) -> Bool {
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        proc.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
         proc.qualityOfService = .userInitiated
         proc.arguments = [
             "-nostdin", "-v", "error",
@@ -4174,7 +4174,7 @@ actor NativeMFCCExtractor {
                 ? "pan=mono|c0=0.72*FC+0.14*FL+0.14*FR"
                 : "anull"
             let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+            task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
             task.qualityOfService = .utility
             task.arguments = [
                 "-nostdin", "-v", "error", "-drc_scale", "0",
