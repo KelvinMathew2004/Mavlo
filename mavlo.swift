@@ -3278,13 +3278,9 @@ struct Home: View {
     @State private var tvBgColor: Color?
     @State private var tvBgBrightness: Double = 0.35
     @State private var personFilter: String?
-    @State private var libTypeFilter = "all"       // all, movies, tv
-    @State private var libWatchFilter = "all"      // all, unwatched, inProgress, watched
-    @State private var libGenreFilter = "all"      // all or genre name
-    @State private var libFormatFilter = "all"     // all, 4k, hdr, atmos, surround, bluray
-    @State private var libDecadeFilter = "all"     // all, 2020s, 2010s, 2000s, 1990s, classic
-    @State private var libRatingFilter = "all"     // all, 8plus, 7plus, myRated
-    @State private var libRuntimeFilter = "all"    // all, short, standard, epic
+    @State private var libraryCriteria = LibraryFilterCriteria()
+    @State private var smartFiltersOpen = false
+    @State private var appliedSmartFilterID: UUID?
     @State private var hoveredHeroBtn: String?
     @State private var hoveredTileID: String?
     @State private var profileFlipAngle: Double = 0
@@ -3620,92 +3616,55 @@ struct Home: View {
         }
     }
 
+    private var libraryFilterSnapshot: LibraryFilterSnapshot {
+        LibraryFilterSnapshot(criteria: libraryCriteria, search: search, person: personFilter, sort: sortBy)
+    }
+
+    private func applySmartFilter(_ preset: SmartLibraryFilter) {
+        libraryCriteria = preset.filters.criteria
+        search = preset.filters.search
+        personFilter = preset.filters.person
+        sortBy = preset.filters.sort
+        activeCollectionID = nil
+        appliedSmartFilterID = preset.id
+        filter = "Library"
+    }
+
     private var libraryFilteredFilms: [Film] {
-        let members = activeCollection?.members
-        return allowedFilms.filter { film in
+        filteredLibrary(using: libraryFilterSnapshot, members: activeCollection?.members)
+    }
+
+    private func filteredLibrary(using snapshot: LibraryFilterSnapshot, members: Set<String>? = nil) -> [Film] {
+        allowedFilms.filter { film in
             if let members, !members.contains(film.collectionKey) { return false }
-            let m = library.info[film.id]
+            let match = library.info[film.id]
+            let criteria = snapshot.criteria
+            guard criteria.includes(
+                isTV: film.episode != nil,
+                watched: library.isWatched(film),
+                progress: library.progress[film.id] ?? 0,
+                genres: match?.genreNames ?? [],
+                formatMatches: filmMatchesFormat(film, format: criteria.format),
+                year: Int(String((match?.release_date ?? match?.first_air_date ?? film.year).prefix(4))) ?? 0,
+                rating: match?.vote_average ?? 0,
+                personalRating: library.personalRating(for: film),
+                duration: filterDuration(for: film)
+            ) else { return false }
 
-            // Type
-            if libTypeFilter == "movies" && film.episode != nil { return false }
-            if libTypeFilter == "tv" && film.episode == nil { return false }
-
-            // Watch status
-            if libWatchFilter != "all" {
-                let p = library.progress[film.id] ?? 0
-                let watched = library.isWatched(film)
-                let inProg = p > 0 && p < 95 && !watched
-                switch libWatchFilter {
-                case "unwatched": if watched || inProg { return false }
-                case "inProgress": if !inProg { return false }
-                case "watched": if !watched { return false }
-                default: break
-                }
+            if let person = snapshot.person?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !person.isEmpty {
+                let director = match?.director?.lowercased().contains(person) == true
+                let cast = match?.cast?.contains { $0.lowercased().contains(person) } == true
+                    || match?.cast_members?.contains { $0.name.lowercased().contains(person) } == true
+                if !director && !cast { return false }
             }
-
-            // Genre
-            if libGenreFilter != "all" {
-                guard let genres = m?.genreNames, genres.contains(libGenreFilter) else { return false }
-            }
-
-            // Quality & Audio format
-            if libFormatFilter != "all" && !filmMatchesFormat(film, format: libFormatFilter) {
-                return false
-            }
-
-            // Decade / Year
-            if libDecadeFilter != "all" {
-                let yr = Int(String((m?.release_date ?? m?.first_air_date ?? film.year).prefix(4))) ?? 0
-                guard yr > 0 else { return false }
-                switch libDecadeFilter {
-                case "2020s": if yr < 2020 || yr > 2029 { return false }
-                case "2010s": if yr < 2010 || yr > 2019 { return false }
-                case "2000s": if yr < 2000 || yr > 2009 { return false }
-                case "1990s": if yr < 1990 || yr > 1999 { return false }
-                case "classic": if yr >= 1990 { return false }
-                default: break
-                }
-            }
-
-            // Rating
-            if libRatingFilter != "all" {
-                switch libRatingFilter {
-                case "8plus": if (m?.vote_average ?? 0) < 8.0 { return false }
-                case "7plus": if (m?.vote_average ?? 0) < 7.0 { return false }
-                case "myRated":
-                    let rKey = library.activeProfileID == "default"
-                        ? ("rating." + film.key)
-                        : ("prof.\(library.activeProfileID).rating." + film.key)
-                    if defaults.integer(forKey: rKey) <= 0 { return false }
-                default: break
-                }
-            }
-
-            // Runtime
-            if libRuntimeFilter != "all" {
-                let sec = durations[film.id] ?? {
-                    let stored = defaults.double(forKey: "duration." + film.key)
-                    return stored > 0 ? stored : (film.remoteDuration ?? 0)
-                }()
-                guard sec > 60 else { return false }
-                switch libRuntimeFilter {
-                case "short": if sec >= 5400 { return false }
-                case "standard": if sec < 5400 || sec > 8400 { return false }
-                case "epic": if sec <= 8400 { return false }
-                default: break
-                }
-            }
-
-            // Person filter
-            if let pf = personFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !pf.isEmpty {
-                let dirMatch = m?.director?.lowercased().contains(pf) == true
-                let castMatch = m?.cast?.contains(where: { $0.lowercased().contains(pf) }) == true
-                    || m?.cast_members?.contains(where: { $0.name.lowercased().contains(pf) }) == true
-                if !dirMatch && !castMatch { return false }
-            }
-
-            return matchesSearch(film, query: search)
+            return matchesSearch(film, query: snapshot.search)
         }
+    }
+
+    private func filterDuration(for film: Film) -> Double {
+        if let duration = durations[film.id] { return duration }
+        let stored = defaults.double(forKey: "duration." + film.key)
+        return stored > 0 ? stored : (film.remoteDuration ?? 0)
     }
 
     private var allLibraryGroups: [LibraryGroup] {
@@ -4300,26 +4259,21 @@ struct Home: View {
         let hasPerson = !(personFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let hasSearch = !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return hasPerson || hasSearch
-            || libTypeFilter != "all"
-            || libWatchFilter != "all"
-            || libGenreFilter != "all"
-            || libFormatFilter != "all"
-            || libDecadeFilter != "all"
-            || libRatingFilter != "all"
-            || libRuntimeFilter != "all"
+            || libraryCriteria.type != "all"
+            || libraryCriteria.watch != "all"
+            || libraryCriteria.genre != "all"
+            || libraryCriteria.format != "all"
+            || libraryCriteria.decade != "all"
+            || libraryCriteria.rating != "all"
+            || libraryCriteria.runtime != "all"
     }
 
     private func resetAllLibraryFilters() {
         withAnimation(.easeOut(duration: 0.18)) {
             personFilter = nil
             search = ""
-            libTypeFilter = "all"
-            libWatchFilter = "all"
-            libGenreFilter = "all"
-            libFormatFilter = "all"
-            libDecadeFilter = "all"
-            libRatingFilter = "all"
-            libRuntimeFilter = "all"
+            libraryCriteria = LibraryFilterCriteria()
+            appliedSmartFilterID = nil
         }
     }
 
@@ -4343,9 +4297,9 @@ struct Home: View {
 
     private var libraryFilterToolbar: some View {
         let genres = availableLibraryGenres
-        let typeLabel = libTypeFilter == "movies" ? "Movies" : (libTypeFilter == "tv" ? "TV Shows" : "Type")
+        let typeLabel = libraryCriteria.type == "movies" ? "Movies" : (libraryCriteria.type == "tv" ? "TV Shows" : "Type")
         let watchLabel: String = {
-            switch libWatchFilter {
+            switch libraryCriteria.watch {
             case "unwatched": return "Unwatched"
             case "inProgress": return "In Progress"
             case "watched": return "Watched"
@@ -4353,7 +4307,7 @@ struct Home: View {
             }
         }()
         let formatLabel: String = {
-            switch libFormatFilter {
+            switch libraryCriteria.format {
             case "4k": return "4K UHD"
             case "hdr": return "HDR / DV"
             case "atmos": return "Dolby Atmos"
@@ -4363,14 +4317,14 @@ struct Home: View {
             }
         }()
         let decadeLabel: String = {
-            switch libDecadeFilter {
-            case "2020s", "2010s", "2000s", "1990s": return libDecadeFilter
+            switch libraryCriteria.decade {
+            case "2020s", "2010s", "2000s", "1990s": return libraryCriteria.decade
             case "classic": return "Pre-1990"
             default: return "Decade"
             }
         }()
         let ratingLabel: String = {
-            switch libRatingFilter {
+            switch libraryCriteria.rating {
             case "8plus": return "8.0+ Top Rated"
             case "7plus": return "7.0+ Great"
             case "myRated": return "My Rated"
@@ -4378,7 +4332,7 @@ struct Home: View {
             }
         }()
         let runtimeLabel: String = {
-            switch libRuntimeFilter {
+            switch libraryCriteria.runtime {
             case "short": return "Short (<90m)"
             case "standard": return "90–140m"
             case "epic": return "Epic (140m+)"
@@ -4389,27 +4343,41 @@ struct Home: View {
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Menu {
-                    Picker("Type", selection: $libTypeFilter) {
+                ForEach(library.smartFilters.items) { preset in
+                    Button(preset.name) { applySmartFilter(preset) }
+                }
+                if !library.smartFilters.items.isEmpty { Divider() }
+                Button("Manage Smart Filters…") { smartFiltersOpen = true }
+            } label: {
+                let active = library.smartFilters.items.first { $0.id == appliedSmartFilterID && $0.filters == libraryFilterSnapshot }
+                libraryFilterPill(label: active?.name ?? "Smart Filters", icon: "line.3.horizontal.decrease.circle", active: active != nil)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+
+            Menu {
+                    Picker("Type", selection: $libraryCriteria.type) {
                         Text("All Titles").tag("all")
                         Text("Movies").tag("movies")
                         Text("TV Shows").tag("tv")
                     }.pickerStyle(.inline)
                 } label: {
-                    libraryFilterPill(label: typeLabel, icon: "film.stack", active: libTypeFilter != "all")
+                    libraryFilterPill(label: typeLabel, icon: "film.stack", active: libraryCriteria.type != "all")
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
 
                 Menu {
-                    Picker("Watch Status", selection: $libWatchFilter) {
+                    Picker("Watch Status", selection: $libraryCriteria.watch) {
                         Text("All").tag("all")
                         Text("Unwatched").tag("unwatched")
                         Text("In Progress").tag("inProgress")
                         Text("Watched").tag("watched")
                     }.pickerStyle(.inline)
                 } label: {
-                    libraryFilterPill(label: watchLabel, icon: "eye", active: libWatchFilter != "all")
+                    libraryFilterPill(label: watchLabel, icon: "eye", active: libraryCriteria.watch != "all")
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -4417,14 +4385,14 @@ struct Home: View {
 
                 if !genres.isEmpty {
                     Menu {
-                        Picker("Genre", selection: $libGenreFilter) {
+                        Picker("Genre", selection: $libraryCriteria.genre) {
                             Text("All Genres").tag("all")
                             ForEach(genres, id: \.self) { g in
                                 Text(g).tag(g)
                             }
                         }.pickerStyle(.inline)
                     } label: {
-                        libraryFilterPill(label: libGenreFilter == "all" ? "Genre" : libGenreFilter, icon: "theatermasks", active: libGenreFilter != "all")
+                        libraryFilterPill(label: libraryCriteria.genre == "all" ? "Genre" : libraryCriteria.genre, icon: "theatermasks", active: libraryCriteria.genre != "all")
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
@@ -4432,7 +4400,7 @@ struct Home: View {
                 }
 
                 Menu {
-                    Picker("Quality & Audio", selection: $libFormatFilter) {
+                    Picker("Quality & Audio", selection: $libraryCriteria.format) {
                         Text("All Formats").tag("all")
                         Text("4K UHD").tag("4k")
                         Text("HDR / Dolby Vision").tag("hdr")
@@ -4441,14 +4409,14 @@ struct Home: View {
                         Text("Blu-ray & Remux").tag("bluray")
                     }.pickerStyle(.inline)
                 } label: {
-                    libraryFilterPill(label: formatLabel, icon: "sparkles.tv", active: libFormatFilter != "all")
+                    libraryFilterPill(label: formatLabel, icon: "sparkles.tv", active: libraryCriteria.format != "all")
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
 
                 Menu {
-                    Picker("Decade", selection: $libDecadeFilter) {
+                    Picker("Decade", selection: $libraryCriteria.decade) {
                         Text("All Years").tag("all")
                         Text("2020s").tag("2020s")
                         Text("2010s").tag("2010s")
@@ -4457,35 +4425,35 @@ struct Home: View {
                         Text("Classic (Pre-1990)").tag("classic")
                     }.pickerStyle(.inline)
                 } label: {
-                    libraryFilterPill(label: decadeLabel, icon: "calendar", active: libDecadeFilter != "all")
+                    libraryFilterPill(label: decadeLabel, icon: "calendar", active: libraryCriteria.decade != "all")
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
 
                 Menu {
-                    Picker("Rating", selection: $libRatingFilter) {
+                    Picker("Rating", selection: $libraryCriteria.rating) {
                         Text("Any Rating").tag("all")
                         Text("Top Rated (8.0+)").tag("8plus")
                         Text("Great (7.0+)").tag("7plus")
                         Text("Rated by Me").tag("myRated")
                     }.pickerStyle(.inline)
                 } label: {
-                    libraryFilterPill(label: ratingLabel, icon: "star", active: libRatingFilter != "all")
+                    libraryFilterPill(label: ratingLabel, icon: "star", active: libraryCriteria.rating != "all")
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
 
                 Menu {
-                    Picker("Runtime", selection: $libRuntimeFilter) {
+                    Picker("Runtime", selection: $libraryCriteria.runtime) {
                         Text("Any Length").tag("all")
                         Text("Short (< 90 min)").tag("short")
                         Text("Standard (90–140 min)").tag("standard")
                         Text("Epic (140+ min)").tag("epic")
                     }.pickerStyle(.inline)
                 } label: {
-                    libraryFilterPill(label: runtimeLabel, icon: "clock", active: libRuntimeFilter != "all")
+                    libraryFilterPill(label: runtimeLabel, icon: "clock", active: libraryCriteria.runtime != "all")
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -4906,6 +4874,9 @@ struct Home: View {
                 if filter == "Home" { filter = "Library" }
             }
         }
+        .sheet(isPresented: $smartFiltersOpen) {
+            SmartFilterEditor(library: library, snapshot: libraryFilterSnapshot, apply: applySmartFilter)
+        }
         .sheet(isPresented: $collectionsOpen) {
             CollectionEditor(library: library, memberKeys: nil) { id in
                 resetAllLibraryFilters()
@@ -4919,6 +4890,8 @@ struct Home: View {
         }
         .onChange(of: library.activeProfileID) { _, _ in
             activeCollectionID = nil
+            if appliedSmartFilterID != nil { resetAllLibraryFilters() }
+            smartFiltersOpen = false
             collectionMembershipKeys = nil
             collectionsOpen = false
         }

@@ -119,6 +119,10 @@ Use **Match Metadata** from a library item’s menu to search TMDB, choose the c
 
 Choose **Add to Collections** from a title’s menu to create a collection or change membership. Open **Library → Collections** to browse, rename, or delete collections. Collections belong to the current viewer profile. Deleting a collection leaves its titles in the library.
 
+## Smart Filters
+
+Set any combination of Library filters, search, or sort order, then choose **Smart Filters → Manage Smart Filters → Save Current Filters**. Saved rules run against the current viewer’s library each time you select them, so titles join or leave as watch status and metadata change.
+
 ## Library Backup
 
 In **Settings → Library**, export a backup or merge an existing backup into this library. It includes local folder paths, server addresses without credentials, viewer names and limits, playback settings, pinned TMDB matches, and local watch history. Restore imports newer history and keeps existing server sign-ins and pinned matches. Use **Edit** beside a restored server to sign in again, and reselect folders that require permission.
@@ -188,6 +192,8 @@ swiftc PlaybackGestures.swift Tests/PlaybackGesturesTests.swift -o .build/Playba
 .build/PlaybackGesturesTests
 swiftc LibraryCollections.swift LibraryBackup.swift Tests/LibraryCollectionsTests.swift -o .build/LibraryCollectionsTests
 .build/LibraryCollectionsTests
+swiftc SmartLibraryFilters.swift LibraryCollections.swift LibraryBackup.swift Tests/SmartLibraryFiltersTests.swift -o .build/SmartLibraryFiltersTests
+.build/SmartLibraryFiltersTests
 ```
 
 ## Credits

@@ -224,6 +224,21 @@ final class Library: ObservableObject {
             (self.privateFoldersUnlocked || !self.isPrivate($0)) }.map(\.collectionKey))
     }
 
+    @Published private(set) var smartFilters = SmartLibraryFilters.load(
+        profileID: defaults.string(forKey: "activeProfileID") ?? "default", from: defaults
+    )
+
+    func editSmartFilters(_ edit: (inout SmartLibraryFilters) throws -> Void) rethrows {
+        var updated = smartFilters
+        try edit(&updated)
+        updated.save(profileID: activeProfileID, to: defaults)
+        smartFilters = updated
+    }
+
+    func personalRating(for film: Film) -> Int {
+        defaults.integer(forKey: pKey("rating.", film.key))
+    }
+
     @Published var upNextQueue = [Film]()
     @Published var privateFolders: Set<String> = Set(defaults.stringArray(forKey: "privateFolders") ?? [])
     @Published var privateFoldersUnlocked = false
@@ -374,6 +389,7 @@ final class Library: ObservableObject {
         savePerProfilePreferences(for: activeProfileID)
         activeProfileID = id
         collections = LibraryCollections.load(profileID: id, from: defaults)
+        smartFilters = SmartLibraryFilters.load(profileID: id, from: defaults)
         defaults.set(id, forKey: "activeProfileID")
         restorePerProfilePreferences(for: id)
         WatchStatsStore.shared.switchProfile(to: id)
@@ -459,6 +475,7 @@ final class Library: ObservableObject {
         }
         profiles.removeAll { $0.id == id }
         defaults.removeObject(forKey: LibraryCollections.preferenceKey(profileID: id))
+        defaults.removeObject(forKey: SmartLibraryFilters.preferenceKey(profileID: id))
         ViewerProfile.saveAll(profiles)
         if activeProfileID == id { switchProfile(to: "default") }
     }
@@ -593,6 +610,7 @@ final class Library: ObservableObject {
         let values = backup.valuesToRestore(existing: defaults.dictionaryRepresentation(), profileIDs: profileIDs)
         for (key, value) in values { defaults.set(value.stored, forKey: key) }
         collections = LibraryCollections.load(profileID: activeProfileID, from: defaults)
+        smartFilters = SmartLibraryFilters.load(profileID: activeProfileID, from: defaults)
         for film in films where values["tmdbMatch." + film.key] != nil {
             info.removeValue(forKey: film.id)
             unmatchedIDs.remove(film.id)
