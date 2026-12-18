@@ -334,7 +334,8 @@ if live_path.exists():
     print(f"  Audio:   Track='{a.get('selectedTrack')}' ({a.get('sourceCodec')} {a.get('sourceChannels')}ch) -> Device='{a.get('deviceName')}' ({a.get('transport')})")
     print(f"           mpv: dev='{a.get('mpvAudioDevice')}' outFmt='{a.get('mpvOutFormat')}' outCh={a.get('mpvOutChannels')} rate={a.get('mpvOutSampleRate')} muted={a.get('mpvMuted')} af='{a.get('mpvAF')}' | Spatial='{a.get('spatialAudioMode')}' | DAC='{a.get('dacStatus')}'")
     if pip.get("active"):
-        print(f"  PiP:     ACTIVE | renderSize={pip.get('renderWidth')}x{pip.get('renderHeight')}")
+        src = pip.get("source") or "init"
+        print(f"  PiP:     ACTIVE | renderSize={pip.get('renderWidth')}x{pip.get('renderHeight')} | source={src}")
 
     print(f"\n{BOLD}{CYAN}=== 3. VERDICT (WHAT YOU ARE ACTUALLY GETTING) ==={RESET}")
     # Video checks

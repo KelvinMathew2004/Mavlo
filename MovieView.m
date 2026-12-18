@@ -151,12 +151,52 @@ static NSString *const kMetalShadersSource =
  "    return half4(half3(max(c, float3(0.0))), half(1.0));\n"
  "}\n"
  "\n"
+ "static inline float3 toneMapHDRToSRGB(float3 c, float hdrMode) {\n"
+ "    if (hdrMode < 0.5) return clamp(c, float3(0.0), float3(1.0));\n"
+ "    float3 v = clamp(c, float3(0.0), float3(1.0));\n"
+ "    float3 lin2020;\n"
+ "    if (hdrMode > 1.5) {\n"
+ "        // HLG BT.2020 -> linear relative to SDR white\n"
+ "        const float a = 0.17883277;\n"
+ "        const float b = 0.28466892;\n"
+ "        const float hc = 0.55991073;\n"
+ "        float3 lo = (v * v) / 3.0;\n"
+ "        float3 hi = (exp((v - hc) / a) + b) / 12.0;\n"
+ "        lin2020 = select(lo, hi, v > float3(0.5)) * 3.2;\n"
+ "    } else {\n"
+ "        // ST 2084 PQ BT.2020 -> nits -> normalized SDR white (~150 nits for vivid PiP)\n"
+ "        const float m1 = 0.1593017578125;\n"
+ "        const float m2 = 78.84375;\n"
+ "        const float c1 = 0.8359375;\n"
+ "        const float c2 = 18.8515625;\n"
+ "        const float c3 = 18.6875;\n"
+ "        float3 p = pow(v, float3(1.0 / m2));\n"
+ "        float3 nits = pow(max(p - c1, float3(0.0)) / max(c2 - c3 * p, float3(1e-6)), float3(1.0 / m1)) * 10000.0;\n"
+ "        lin2020 = nits / 150.0;\n"
+ "    }\n"
+ "    // Exact ITU-R BT.2087 BT.2020 -> BT.709 linear matrix\n"
+ "    float3 lin709 = float3(\n"
+ "         1.6604910 * lin2020.r - 0.5876411 * lin2020.g - 0.0728499 * lin2020.b,\n"
+ "        -0.1245505 * lin2020.r + 1.1328999 * lin2020.g - 0.0083494 * lin2020.b,\n"
+ "        -0.0181508 * lin2020.r - 0.1005789 * lin2020.g + 1.1187297 * lin2020.b\n"
+ "    );\n"
+ "    lin709 = max(lin709, float3(0.0));\n"
+ "    // Hue-preserving extended Reinhard curve keeps saturation punchy while rolling off bright highlights\n"
+ "    float luma = dot(lin709, float3(0.2126, 0.7152, 0.0722));\n"
+ "    float mappedLuma = (luma * (1.0 + luma / 36.0)) / (1.0 + luma);\n"
+ "    float sc = (luma > 1e-5) ? (mappedLuma / luma) : 1.0;\n"
+ "    float3 mapped = clamp(lin709 * sc, float3(0.0), float3(1.0));\n"
+ "    float3 sLo = mapped * 12.92;\n"
+ "    float3 sHi = 1.055 * pow(max(mapped, float3(0.0)), float3(1.0 / 2.4)) - 0.055;\n"
+ "    return clamp(select(sLo, sHi, mapped > float3(0.0031308)), float3(0.0), float3(1.0));\n"
+ "}\n"
+ "\n"
  "fragment half4 fragSnapshot(VertexOut in [[stage_in]],\n"
  "                            texture2d<half> videoTex [[texture(0)]],\n"
  "                            sampler linearSamp [[sampler(0)]],\n"
  "                            constant AmbientUniforms &u [[buffer(0)]]) {\n"
  "    float2 uv = u.rect.xy + clamp(in.uv, float2(0.0), float2(1.0)) * u.rect.zw;\n"
- "    float3 c = clamp(float3(videoTex.sample(linearSamp, uv).rgb), float3(0.0), float3(1.0));\n"
+ "    float3 c = toneMapHDRToSRGB(float3(videoTex.sample(linearSamp, uv).rgb), u.isHDR);\n"
  "    return half4(half3(c), half(1.0));\n"
  "}\n"
  "\n"
@@ -166,7 +206,7 @@ static NSString *const kMetalShadersSource =
  "                              sampler linearSamp [[sampler(0)]],\n"
  "                              constant AmbientUniforms &u [[buffer(0)]]) {\n"
  "    float2 uv = u.rect.xy + clamp(in.uv, float2(0.0), float2(1.0)) * u.rect.zw;\n"
- "    float3 c = clamp(float3(videoTex.sample(linearSamp, uv).rgb), float3(0.0), float3(1.0));\n"
+ "    float3 c = toneMapHDRToSRGB(float3(videoTex.sample(linearSamp, uv).rgb), u.isHDR);\n"
  "    half4 sub = subTex.sample(linearSamp, in.uv);\n"
  "    float a = clamp(float(sub.a), 0.0, 1.0);\n"
  "    float3 outRGB = c * (1.0 - a) + float3(sub.rgb);\n"
@@ -309,7 +349,7 @@ static NSString *const kMetalShadersSource =
     atomic_bool lumaSampleInFlight;
     atomic_bool frameAnalysisEnabled;
     atomic_bool liveResizing;
-    atomic_bool renderIsHDRFrame;
+    atomic_int renderHDRMode;
     double lastLumaSampleTime;
     os_unfair_lock lumaLock;
     double smoothedFrameLuma;
@@ -422,7 +462,7 @@ static NSString *const kMetalShadersSource =
     atomic_init(&lumaSampleInFlight, false);
     atomic_init(&frameAnalysisEnabled, true);
     atomic_init(&liveResizing, false);
-    atomic_init(&renderIsHDRFrame, false);
+    atomic_init(&renderHDRMode, 0);
     lastSnapshotTime = 0.0;
     lastLumaSampleTime = 0.0;
     snapshotLock = OS_UNFAIR_LOCK_INIT;
@@ -759,7 +799,7 @@ static NSString *const kMetalShadersSource =
 #pragma mark - Color Space, EDR Metadata & Ambient Configuration
 
 - (void)updateLayerColorSpaceAndMetadata {
-    atomic_store(&renderIsHDRFrame, (bool)(edrEnabled && (colorSpacePQ || hdrIsHLG)));
+    atomic_store(&renderHDRMode, (edrEnabled && hdrIsHLG) ? 2 : ((edrEnabled && colorSpacePQ) ? 1 : 0));
     CAMetalLayer *layer = [self metalLayer];
 
     CFStringRef csName = kCGColorSpaceSRGB;
@@ -1117,7 +1157,7 @@ static NSString *const kMetalShadersSource =
 - (BOOL)ensurePiPBuffersForAspect:(double)aspect {
     if (!metalDevice) return NO;
     double safeAR = fmax(0.5, fmin(3.5, aspect > 0.2 ? aspect : (16.0 / 9.0)));
-    int targetW = 960;
+    int targetW = 720;
     int targetH = ((int)llround((double)targetW / safeAR)) & ~1;
     if (targetH < 240) targetH = 240;
     if (targetH > 960) targetH = 960;
@@ -1737,7 +1777,8 @@ enableBitstream:(BOOL)enableBitstream
     // Determine whether hardware Apple Silicon MetalFX (MTLFXSpatialScaler) should upscale this frame.
     int renderW = width;
     int renderH = height;
-    BOOL isHDRFrame = atomic_load(&renderIsHDRFrame) ? YES : NO;
+    int hdrMode = atomic_load(&renderHDRMode);
+    BOOL isHDRFrame = (hdrMode > 0);
     BOOL useMetalFX = NO;
     if (metalFXEnabled && metalFXAvailable && videoSourceWidth >= 320 && videoSourceHeight >= 180) {
         double scaleX = (double)width / (double)videoSourceWidth;
@@ -1868,7 +1909,7 @@ enableBitstream:(BOOL)enableBitstream
         u.screenSize[1] = (float)height;
         u.brightness = ambientBrightness * ambientFadeGain;
         u.spread = ambientSpread;
-        u.isHDR = isHDRFrame ? 1.0f : 0.0f;
+        u.isHDR = (float)hdrMode;
         u.dynamicGain = dynamicSceneGain;
         u.shadowToeLift = shadowToeLift;
 
@@ -2031,6 +2072,9 @@ enableBitstream:(BOOL)enableBitstream
             [self updatePiPSubtitleTextureIfNeeded];
             CVPixelBufferRef pb = NULL;
             if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pipPool, &pb) == kCVReturnSuccess && pb) {
+                CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+                CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, kCVAttachmentMode_ShouldPropagate);
+                CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
                 CVMetalTextureRef cvTex = NULL;
                 if (CVMetalTextureCacheCreateTextureFromImage(
                         kCFAllocatorDefault, pipTexCache, pb, NULL,

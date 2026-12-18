@@ -1,4 +1,10 @@
-/Mavlo.app/
+Mavlo.app/
+.build/
 .DS_Store
 __pycache__/
-.build/
+*.pyc
+*.o
+*.log
+DerivedData/
+.swiftpm/
+*.xcuserstate

@@ -413,7 +413,7 @@ actor DynamicHDRAnalyzer {
             task.qualityOfService = .utility
             task.arguments = [
                 "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=side_data_list",
+                "-show_streams",
                 "-of", "json", mediaPath
             ]
             let pipe = Pipe()
@@ -472,8 +472,8 @@ actor DynamicHDRAnalyzer {
                 fTask.qualityOfService = .utility
                 fTask.arguments = [
                     "-v", "error", "-select_streams", "v:0",
-                    "-read_intervals", "%+#3",
-                    "-show_entries", "frame=side_data_list",
+                    "-read_intervals", "%+#2",
+                    "-show_frames",
                     "-of", "json", mediaPath
                 ]
                 let fPipe = Pipe()
@@ -3153,6 +3153,7 @@ final class NativeAppleHDREngine: @unchecked Sendable {
     private var currentDisplayInfo: Data?
     private var currentContentInfo: Data?
     private var pendingSamples = [VideoSampleEntry]()
+    private var lastRestartAt: TimeInterval = 0
     private var onFallback: (@Sendable () -> Void)?
     private(set) var activeLabel = ""
 
@@ -3201,6 +3202,7 @@ final class NativeAppleHDREngine: @unchecked Sendable {
             if isMP4Family && self.startDirectMP4ReaderLocked(path: mediaPath, startSeconds: startSeconds) {
                 self.sourceMode = .mp4Asset
                 self.running = true
+                self.lastRestartAt = CACurrentMediaTime()
                 self.activeLabel = isDolbyVision ? "Apple VideoToolbox · Native Dolby Vision" : "Apple VideoToolbox · Native HDR10+"
                 self.synchronizer.setRate(paused ? 0.0 : 1.0, time: CMTime(seconds: max(0, startSeconds), preferredTimescale: self.timescale))
                 self.beginPumpingLocked()
@@ -3211,6 +3213,7 @@ final class NativeAppleHDREngine: @unchecked Sendable {
             if self.startMKVFragmentedPipeLocked(path: mediaPath, isDV: isDolbyVision, startSeconds: startSeconds) {
                 self.sourceMode = .fmp4Pipe
                 self.running = true
+                self.lastRestartAt = CACurrentMediaTime()
                 self.activeLabel = isDolbyVision ? "Apple VideoToolbox · Native Dolby Vision" : "Apple VideoToolbox · Native HDR10+"
                 self.synchronizer.setRate(paused ? 0.0 : 1.0, time: CMTime(seconds: max(0, startSeconds), preferredTimescale: self.timescale))
                 self.beginPumpingLocked()
@@ -3253,9 +3256,10 @@ final class NativeAppleHDREngine: @unchecked Sendable {
             }
             let now = self.synchronizer.currentTime().seconds
             guard now.isFinite else { return }
+            let sinceRestart = CACurrentMediaTime() - self.lastRestartAt
             let drift = now - seconds
             let absDrift = abs(drift)
-            if absDrift > 0.85 {
+            if absDrift > 1.25 && sinceRestart >= 3.5 {
                 self.restartLocked(at: max(0, seconds))
             } else if absDrift > 0.028 {
                 let nudge: Float = drift > 0 ? 0.996 : 1.004
@@ -3308,6 +3312,7 @@ final class NativeAppleHDREngine: @unchecked Sendable {
     }
 
     private func restartLocked(at seconds: Double) {
+        lastRestartAt = CACurrentMediaTime()
         displayLayer.sampleBufferRenderer.stopRequestingMediaData()
         displayLayer.sampleBufferRenderer.flush()
         let prevMode = sourceMode

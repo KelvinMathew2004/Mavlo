@@ -618,9 +618,9 @@ final class PiPLayerHostView: NSView {
         // PiP CVPixelBuffers from MovieView are already cropped to the exact movie aspect ratio.
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = CGColor.black
-        displayLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        displayLayer.anchorPoint = .zero
+        displayLayer.position = .zero
         displayLayer.bounds = CGRect(origin: .zero, size: safeFrame.size)
-        displayLayer.position = CGPoint(x: safeFrame.width * 0.5, y: safeFrame.height * 0.5)
         var tb: CMTimebase?
         if CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb) == noErr, let tb {
             CMTimebaseSetTime(tb, time: .zero)
@@ -638,9 +638,11 @@ final class PiPLayerHostView: NSView {
         guard size.width.isFinite, size.height.isFinite, size.width >= 16, size.height >= 16 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        displayLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        // Keeping anchorPoint=(0,0) and position=(0,0) guarantees displayLayer stays pinned
+        // to the bottom-left origin of AVKit's CALayerHost even if macOS adjusts bounds.
+        displayLayer.anchorPoint = .zero
+        displayLayer.position = .zero
         displayLayer.bounds = CGRect(origin: .zero, size: size)
-        displayLayer.position = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
         CATransaction.commit()
     }
 
@@ -1196,6 +1198,7 @@ final class PiPController: NSObject {
     private var usingSystemAVPiP = false
     private var startPollTask: Task<Void, Never>?
     private var pipSizeSyncTask: Task<Void, Never>?
+    private var pipResizeObserver: NSObjectProtocol?
     private var didRestoreUI = false
     private var programmaticStop = false
 
@@ -1223,6 +1226,7 @@ final class PiPController: NSObject {
 
     private(set) var active = false
     private(set) var lastRenderSize: CGSize = .zero
+    private(set) var debugWindowSource: String = ""
     var mainWindow: NSWindow? { hostView?.window }
 
     private func syncTimebase(time: Double, paused: Bool, speed: Double) {
@@ -1283,8 +1287,8 @@ final class PiPController: NSObject {
            let host = self.hostView,
            host.window != nil {
             let pipHost = host.pipLayerHost
-            let initW: CGFloat = 444.0
-            let initH: CGFloat = max(160, round(initW / CGFloat(safeAspect)))
+            let initW: CGFloat = 360.0
+            let initH: CGFloat = max(140, round(initW / CGFloat(safeAspect)))
             pipHost.isPiPActive = true
             pipHost.frame = NSRect(x: 0, y: 0, width: initW, height: initH)
             pipHost.setRenderSize(CGSize(width: initW, height: initH))
@@ -1385,6 +1389,10 @@ final class PiPController: NSObject {
         startPollTask = nil
         pipSizeSyncTask?.cancel()
         pipSizeSyncTask = nil
+        if let obs = pipResizeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            pipResizeObserver = nil
+        }
 
         if usingSystemAVPiP {
             programmaticStop = true
@@ -1475,7 +1483,11 @@ final class PiPController: NSObject {
     private func findAVPiPHostView(in view: NSView) -> NSView? {
         let cls = NSStringFromClass(type(of: view))
         if cls.contains("AVPictureInPictureSampleBufferDisplayLayerHostView")
-            || cls.contains("AVPictureInPictureCALayerHostView") {
+            || cls.contains("AVPictureInPictureCALayerHostView")
+            || cls.contains("LayerHostView") {
+            return view
+        }
+        if let l = view.layer, NSStringFromClass(type(of: l)).contains("CALayerHost") {
             return view
         }
         for sub in view.subviews {
@@ -1484,37 +1496,56 @@ final class PiPController: NSObject {
         return nil
     }
 
-    /// Reads the true live macOS PiP viewport size in points so AVSampleBufferDisplayLayer
-    /// fills the PiP window edge-to-edge even when macOS 26.4+/27 stops firing didTransitionToRenderSize.
-    private func currentSystemPiPWindowSize() -> CGSize? {
-        for win in NSApp.windows where win.isVisible && win !== hostView?.window {
+    /// Reads the live macOS PiP viewport size in points directly from AVKit's in-process PiP panel
+    /// (with a CGWindowList fallback for out-of-process PIPAgent) so AVSampleBufferDisplayLayer scales
+    /// smoothly to fill the entire PiP window at every size and aspect ratio.
+    private func currentSystemPiPWindowSize() -> (size: CGSize, source: String)? {
+        let mainWin = hostView?.window
+        // 1. Direct in-process scan of ALL visible AppKit windows (no class-name assumption)
+        for win in NSApp.windows where win.isVisible && win !== mainWin {
+            let winCls = NSStringFromClass(type(of: win))
             if let content = win.contentView, let host = findAVPiPHostView(in: content) {
-                let s = host.bounds.size
-                if s.width.isFinite && s.height.isFinite && s.width >= 100 && s.height >= 60 {
-                    return CGSize(width: round(s.width), height: round(s.height))
+                let cSize = content.bounds.size
+                let hSize = host.bounds.size
+                let chosen = (cSize.width >= hSize.width && cSize.height >= hSize.height && cSize.width <= 1400 && cSize.height <= 900) ? cSize : hSize
+                if chosen.width.isFinite && chosen.height.isFinite && chosen.width >= 150 && chosen.height >= 80 && chosen.width <= 1400 && chosen.height <= 900 {
+                    return (CGSize(width: round(chosen.width), height: round(chosen.height)), "host:\(winCls)")
                 }
             }
-            let winCls = NSStringFromClass(type(of: win))
-            if winCls.contains("PIP") || winCls.contains("PictureInPicture") {
-                let s = win.contentLayoutRect.size
-                if s.width.isFinite && s.height.isFinite && s.width >= 100 && s.height >= 60 {
-                    return CGSize(width: round(s.width), height: round(s.height))
+            if winCls.localizedCaseInsensitiveContains("pip") || winCls.localizedCaseInsensitiveContains("pictureinpicture") {
+                let s = win.contentView?.bounds.size ?? win.contentLayoutRect.size
+                if s.width.isFinite && s.height.isFinite && s.width >= 150 && s.height >= 80 && s.width <= 1400 && s.height <= 900 {
+                    return (CGSize(width: round(s.width), height: round(s.height)), "win:\(winCls)")
                 }
             }
         }
+
+        // 2. Fallback: WindowServer list for PIPAgent or floating panels owned by our process
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let mainWinNum = mainWin?.windowNumber ?? -1
         if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            var best: CGSize?
-            var bestArea: CGFloat = 0
+            var best: (size: CGSize, source: String)?
+            var bestScore = Double.infinity
             for info in list {
                 let owner = info[kCGWindowOwnerName as String] as? String ?? ""
-                guard owner == "PIPAgent",
+                let pid = info[kCGWindowOwnerPID as String] as? pid_t ?? 0
+                let winNum = info[kCGWindowNumber as String] as? Int ?? -1
+                let layer = info[kCGWindowLayer as String] as? Int ?? 0
+                let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+                let isPIPAgent = (owner == "PIPAgent")
+                let isOwnFloat = (pid == myPID && winNum != mainWinNum && layer > 0)
+                guard (isPIPAgent || isOwnFloat), alpha > 0.05,
                       let bDict = info[kCGWindowBounds as String] as? NSDictionary,
                       let rect = CGRect(dictionaryRepresentation: bDict),
-                      rect.width >= 100, rect.height >= 60 else { continue }
-                let area = rect.width * rect.height
-                if area > bestArea {
-                    bestArea = area
-                    best = CGSize(width: round(rect.width), height: round(rect.height))
+                      rect.width >= 150, rect.width <= 1400,
+                      rect.height >= 80, rect.height <= 900 else { continue }
+                let ar = Double(rect.width / rect.height)
+                let err = abs(ar - currentAspect) / max(0.5, currentAspect)
+                // Prefer own floating PiP panel / PIPAgent with reasonable aspect ratio (tolerant of Liquid Glass bar height)
+                let score = err + (isOwnFloat ? 0.0 : 0.05)
+                if err < 0.85 && score < bestScore {
+                    bestScore = score
+                    best = (CGSize(width: round(rect.width), height: round(rect.height)), isPIPAgent ? "cg:PIPAgent" : "cg:ownFloat")
                 }
             }
             if let best { return best }
@@ -1522,30 +1553,53 @@ final class PiPController: NSObject {
         return nil
     }
 
-    private func applyPiPRenderSize(_ rawSize: CGSize) {
+    private func applyPiPRenderSize(_ rawSize: CGSize, source: String = "") {
         guard rawSize.width.isFinite, rawSize.height.isFinite,
-              rawSize.width >= 100, rawSize.height >= 60,
+              rawSize.width >= 150, rawSize.width <= 1400,
+              rawSize.height >= 80, rawSize.height <= 900,
               let pipHost = hostView?.pipLayerHost else { return }
+        if !source.isEmpty { debugWindowSource = source }
         let target = CGSize(width: round(rawSize.width), height: round(rawSize.height))
-        if abs(target.width - lastRenderSize.width) < 1.0 && abs(target.height - lastRenderSize.height) < 1.0 {
-            return
-        }
+        let layerBounds = pipHost.displayLayer.bounds.size
+        let alreadyApplied = abs(target.width - lastRenderSize.width) < 1.0
+            && abs(target.height - lastRenderSize.height) < 1.0
+            && abs(layerBounds.width - target.width) < 1.0
+            && abs(layerBounds.height - target.height) < 1.0
+            && pipHost.displayLayer.position == .zero
+        if alreadyApplied { return }
         lastRenderSize = target
-        pipHost.frame = NSRect(origin: .zero, size: target)
         pipHost.setRenderSize(target)
     }
 
     private func startPiPSizeSyncLoop() {
         pipSizeSyncTask?.cancel()
+        if let obs = pipResizeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            pipResizeObserver = nil
+        }
+        // Live NSWindow.didResizeNotification observer tracks fast corner dragging at native 120Hz with zero chop.
+        pipResizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let win = note.object as? NSWindow else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.usingSystemAVPiP, win !== self.hostView?.window else { return }
+                if let live = self.currentSystemPiPWindowSize() {
+                    self.applyPiPRenderSize(live.size, source: live.source)
+                }
+            }
+        }
         if let live = currentSystemPiPWindowSize() {
-            applyPiPRenderSize(live)
+            applyPiPRenderSize(live.size, source: live.source)
         }
         pipSizeSyncTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(60))
+                try? await Task.sleep(for: .milliseconds(80))
                 guard let self, !Task.isCancelled, self.usingSystemAVPiP else { return }
                 if let live = self.currentSystemPiPWindowSize() {
-                    self.applyPiPRenderSize(live)
+                    self.applyPiPRenderSize(live.size, source: live.source)
                 }
             }
         }
@@ -1554,6 +1608,10 @@ final class PiPController: NSObject {
     private func finishSystemAVPiPStop() {
         pipSizeSyncTask?.cancel()
         pipSizeSyncTask = nil
+        if let obs = pipResizeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            pipResizeObserver = nil
+        }
         let wasActive = active
         let shouldPauseOnClose = !didRestoreUI && !programmaticStop
         usingSystemAVPiP = false
@@ -1807,8 +1865,12 @@ extension PiPController: AVPictureInPictureSampleBufferPlaybackDelegate {
         guard w >= 16, h >= 16 else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let fallbackSize = CGSize(width: max(120, round(w)), height: max(80, round(h)))
-            self.applyPiPRenderSize(self.currentSystemPiPWindowSize() ?? fallbackSize)
+            let fallbackSize = CGSize(width: max(150, round(w)), height: max(80, round(h)))
+            if let live = self.currentSystemPiPWindowSize() {
+                self.applyPiPRenderSize(live.size, source: live.source)
+            } else {
+                self.applyPiPRenderSize(fallbackSize, source: "delegate")
+            }
         }
     }
 
@@ -3685,6 +3747,8 @@ final class Playback: ObservableObject {
     private var lastBatteryCheckAt = Date.distantPast
     private var intermissionChecked = false
     private var workspaceObservers = [NSObjectProtocol]()
+    private var screenChangeObserver: NSObjectProtocol?
+    private var screenChangeTask: Task<Void, Never>?
     private var monoRepairChannel: String? = nil
     private var monoRepairChecked = false
     private var monoRepairTask: Task<Void, Never>?
@@ -4946,6 +5010,22 @@ final class Playback: ObservableObject {
                 }
             }
             workspaceObservers.append(tok)
+        }
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.finished, self.started else { return }
+                self.screenChangeTask?.cancel()
+                self.screenChangeTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard let self, !Task.isCancelled, !self.finished else { return }
+                    self.lastReportedDisplayFPS = 0.0
+                    self.updateDisplayEffects()
+                }
+            }
         }
 
         airPlay.onExternalPlaybackChanged = { [weak self] active in
@@ -6647,7 +6727,8 @@ final class Playback: ObservableObject {
             "pip": [
                 "active": inPiP,
                 "renderWidth": Int(pipController.lastRenderSize.width),
-                "renderHeight": Int(pipController.lastRenderSize.height)
+                "renderHeight": Int(pipController.lastRenderSize.height),
+                "source": pipController.debugWindowSource
             ]
         ]
         if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
@@ -6854,8 +6935,13 @@ final class Playback: ObservableObject {
         let hasPictureOverride = videoRotation != 0 || aspectOverride != "auto" || activeLUTPath != nil
             || abs(picBrightness) >= 0.5 || abs(picContrast) >= 0.5 || abs(picSaturation) >= 0.5 || abs(picGamma) >= 0.5
         let isDVP7 = (profile?.badgeLabel?.contains("P7") ?? false)
+        let extLower = film.url.pathExtension.lowercased()
+        let isDirectMP4 = ["mp4", "m4v", "mov"].contains(extLower)
+        // Direct MP4/M4V/MOV uses zero-overhead AVAssetReader; MKV DV/HDR10+ uses libmpv + libplacebo PQ EDR
+        // directly on CAMetalLayer to avoid FFmpeg fragmented-pipe stutter on mid-movie display switches.
         let shouldUse = (defaults.object(forKey: "enableNativeAppleHDR") as? Bool ?? true)
             && dynamic
+            && isDirectMP4
             && !isDVP7
             && !gpuNextActive
             && !hasPictureOverride
@@ -8506,6 +8592,12 @@ final class Playback: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(tok)
         }
         workspaceObservers.removeAll()
+        screenChangeTask?.cancel()
+        screenChangeTask = nil
+        if let scObs = screenChangeObserver {
+            NotificationCenter.default.removeObserver(scObs)
+            screenChangeObserver = nil
+        }
         NightShiftGuard.shared.restore()
         hdmiChannelLayout.restore()
         nativeAppleHDRActive = false
