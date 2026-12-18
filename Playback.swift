@@ -9003,6 +9003,11 @@ private struct PlaybackDiagnosticsCard: View {
 
 struct Screening: View {
     @AppStorage(PlaybackShortcuts.storageKey) private var playbackShortcutData = Data()
+    @AppStorage(HorizontalTrackpadAction.storageKey) private var horizontalTrackpad = HorizontalTrackpadAction.scrub
+    @AppStorage(VerticalTrackpadAction.storageKey) private var verticalTrackpad = VerticalTrackpadAction.volume
+    @AppStorage(TrackpadPinchAction.storageKey) private var trackpadPinch = TrackpadPinchAction.pictureZoom
+    @AppStorage(PlaybackDoubleClickAction.storageKey) private var playbackDoubleClick = PlaybackDoubleClickAction.fullScreen
+    @State private var playbackScroll = PlaybackScrollGesture()
     @ObservedObject var player: Playback
     private var subSize: Int { player.subtitleFontSize }
     private var subPlacementMode: String { player.subPlacementMode }
@@ -10337,6 +10342,69 @@ struct Screening: View {
         }
     }
 
+    private func finishTrackpadScrub(commit: Bool) {
+        _ = playbackScroll.finish(commit: commit)
+        guard horizontalScrubActive else { return }
+        horizontalScrubActive = false
+        player.setScrubMuting(false)
+        let target = drag
+        drag = nil
+        hoverPreview = nil
+        if commit, let target { player.seek(to: target) }
+        scheduleAutoHide()
+    }
+
+    private func handlePlaybackScroll(_ event: NSEvent) -> Bool {
+        guard let window = player.surface.window, event.windowNumber == window.windowNumber,
+              window.isKeyWindow, window.sheets.isEmpty else { return false }
+        if event.phase == .ended || event.phase == .cancelled || !event.momentumPhase.isEmpty {
+            let wasScrubbing = horizontalScrubActive
+            finishTrackpadScrub(commit: event.phase != .cancelled)
+            return wasScrubbing
+        }
+        guard !anyPopoverOpen, !controlsHovered,
+              !dialogueSearchOpen, !dialogueFieldFocused, !joinPartyOpen else {
+            finishTrackpadScrub(commit: false)
+            return false
+        }
+        if event.phase == .began { finishTrackpadScrub(commit: false) }
+        let phase: PlaybackScrollGesture.Phase
+        switch event.phase {
+        case .began: phase = .began
+        case .changed: phase = .changed
+        case .mayBegin: return false
+        default: phase = .unphased
+        }
+        let effect = playbackScroll.update(
+            x: Double(event.scrollingDeltaX), y: Double(event.scrollingDeltaY),
+            precise: event.hasPreciseScrollingDeltas, momentum: false, phase: phase,
+            horizontal: horizontalTrackpad, vertical: verticalTrackpad
+        )
+        switch effect {
+        case .volume(let delta):
+            guard !player.bitstream else { return false }
+            player.adjustVolume(by: delta)
+        case .scrub(let delta):
+            guard player.duration > 0 else { return false }
+            if !horizontalScrubActive {
+                horizontalScrubActive = true
+                player.setScrubMuting(true)
+            }
+            showHUD()
+            let next = min(player.duration, max(0, (drag ?? player.time) + delta))
+            drag = next
+            hoverPreview = (next, next / player.duration)
+        case .seek(let delta):
+            guard player.duration > 0 else { return false }
+            showHUD()
+            player.nudgeSeek(by: delta)
+        case .finishScrub(let commit): finishTrackpadScrub(commit: commit)
+        case .consume: break
+        case nil: return false
+        }
+        return true
+    }
+
     private func evaluateAutoPiP() {
         guard autoPiPOnBackground,
               player.ready,
@@ -11043,7 +11111,12 @@ struct Screening: View {
                 if !player.inPiP && !player.inAirPlayVideo && !player.inChromecast && !player.inDLNA {
                     Color.clear.contentShape(Rectangle())
                         .onTapGesture(count: 2) {
-                            player.surface.window?.toggleFullScreen(nil)
+                            switch playbackDoubleClick {
+                            case .fullScreen: performPlaybackAction(.fullScreen)
+                            case .pictureInPicture: performPlaybackAction(.pictureInPicture)
+                            case .playPause: performPlaybackAction(.playPause)
+                            case .disabled: break
+                            }
                         }
                         .onTapGesture(count: 1) {
                             if hudVisible || anyPopoverOpen {
@@ -11055,13 +11128,13 @@ struct Screening: View {
                         .gesture(
                             MagnifyGesture()
                                 .onChanged { value in
-                                    guard !pinchHandled else { return }
-                                    if value.magnification > 1.18 {
-                                        pinchHandled = true
-                                        player.setFillFrame(true)
-                                    } else if value.magnification < 0.85 {
-                                        pinchHandled = true
-                                        player.setFillFrame(false)
+                                    guard !pinchHandled, trackpadPinch != .disabled,
+                                          value.magnification > 1.18 || value.magnification < 0.85 else { return }
+                                    pinchHandled = true
+                                    switch trackpadPinch {
+                                    case .pictureZoom: player.setFillFrame(value.magnification > 1)
+                                    case .fullScreen: performPlaybackAction(.fullScreen)
+                                    case .disabled: break
                                     }
                                 }
                                 .onEnded { _ in pinchHandled = false }
@@ -11367,7 +11440,10 @@ struct Screening: View {
             evaluateAutoPiP()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
-            if note.object as? NSWindow === player.mainWindow { endPlayPauseHold(toggleOnTap: false) }
+            if note.object as? NSWindow === player.mainWindow {
+                endPlayPauseHold(toggleOnTap: false)
+                finishTrackpadScrub(commit: false)
+            }
         }
         .task {
             focused = true
@@ -11392,49 +11468,7 @@ struct Screening: View {
             }
             if scrollMonitor == nil {
                 scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-                    let deltaY = Double(event.scrollingDeltaY)
-                    let deltaX = Double(event.scrollingDeltaX)
-                    let isPrecise = event.hasPreciseScrollingDeltas
-                    let phase = event.phase
-                    let winNum = event.windowNumber
-                    let consumed = MainActor.assumeIsolated { () -> Bool in
-                        guard let targetWin = player.surface.window,
-                              winNum == targetWin.windowNumber,
-                              !anyPopoverOpen, !controlsHovered else { return false }
-
-                        // Two-finger horizontal trackpad scrub with live ScrubPreviewCard
-                        if isPrecise && player.duration > 0 {
-                            if (phase == .ended || phase == .cancelled) && horizontalScrubActive {
-                                horizontalScrubActive = false
-                                player.setScrubMuting(false)
-                                if let target = drag {
-                                    drag = nil
-                                    hoverPreview = nil
-                                    player.seek(to: target)
-                                }
-                                scheduleAutoHide()
-                                return true
-                            }
-                            if abs(deltaX) > abs(deltaY) * 1.4 && abs(deltaX) > 0.4 {
-                                horizontalScrubActive = true
-                                player.setScrubMuting(true)
-                                showHUD()
-                                let base = drag ?? player.time
-                                let next = min(player.duration, max(0, base - deltaX * 0.45))
-                                drag = next
-                                let frac = CGFloat(min(1, max(0, next / player.duration)))
-                                hoverPreview = (next, frac)
-                                return true
-                            }
-                        }
-
-                        if !player.bitstream && abs(deltaY) > abs(deltaX) * 1.4 {
-                            let scale: Double = isPrecise ? 0.35 : 3.5
-                            player.adjustVolume(by: deltaY * scale)
-                            return true
-                        }
-                        return false
-                    }
+                    let consumed = MainActor.assumeIsolated { handlePlaybackScroll(event) }
                     return consumed ? nil : event
                 }
             }
@@ -11446,6 +11480,7 @@ struct Screening: View {
                 keyMonitor = nil
             }
             endPlayPauseHold(toggleOnTap: false)
+            finishTrackpadScrub(commit: false)
             if let monitor = scrollMonitor {
                 NSEvent.removeMonitor(monitor)
                 scrollMonitor = nil

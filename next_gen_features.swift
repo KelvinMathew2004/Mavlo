@@ -4446,10 +4446,12 @@ final class DLNACastEngine: ObservableObject {
 // MARK: - 32. Native macOS Trackpad Two-Finger Swipe Right to Go Back
 
 struct SwipeBackGestureMonitor: NSViewRepresentable {
+    let direction: LibraryBackSwipe
     let onBack: () -> Void
 
     final class MonitorView: NSView {
         var onBack: (() -> Void)?
+        var direction: LibraryBackSwipe = .right
         private var monitor: Any?
         private var accumX: CGFloat = 0
         private var accumY: CGFloat = 0
@@ -4470,7 +4472,9 @@ struct SwipeBackGestureMonitor: NSViewRepresentable {
             while let v = cur {
                 if let sv = v as? NSScrollView, let doc = sv.documentView {
                     let clip = sv.contentView.bounds
-                    if doc.bounds.width > clip.width + 6 && clip.origin.x > 4 {
+                    let remaining = doc.bounds.width - clip.maxX
+                    if doc.bounds.width > clip.width + 6,
+                       (direction == .right ? clip.origin.x > 4 : remaining > 4) {
                         return true
                     }
                 }
@@ -4482,11 +4486,11 @@ struct SwipeBackGestureMonitor: NSViewRepresentable {
         private func installMonitor() {
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .swipe]) { [weak self] event in
-                guard let self, let win = self.window, event.windowNumber == win.windowNumber, win.sheets.isEmpty else {
+                guard let self, self.direction != .disabled, let win = self.window, event.windowNumber == win.windowNumber, win.sheets.isEmpty else {
                     return event
                 }
                 if event.type == .swipe {
-                    if event.deltaX > 0 {
+                    if self.direction.directedDistance(Double(event.deltaX)) > 0 {
                         DispatchQueue.main.async { self.onBack?() }
                         return nil
                     }
@@ -4504,7 +4508,7 @@ struct SwipeBackGestureMonitor: NSViewRepresentable {
                     let physicalDX = event.isDirectionInvertedFromDevice ? event.scrollingDeltaX : -event.scrollingDeltaX
                     self.accumX += physicalDX
                     self.accumY += event.scrollingDeltaY
-                    if self.accumX >= 70 && abs(self.accumX) > abs(self.accumY) * 1.65 {
+                    if self.direction.directedDistance(Double(self.accumX)) >= 70 && abs(self.accumX) > abs(self.accumY) * 1.65 {
                         self.triggered = true
                         DispatchQueue.main.async { self.onBack?() }
                     }
@@ -4534,11 +4538,13 @@ struct SwipeBackGestureMonitor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> MonitorView {
         let v = MonitorView(frame: .zero)
+        v.direction = direction
         v.onBack = onBack
         return v
     }
 
     func updateNSView(_ nsView: MonitorView, context: Context) {
+        nsView.direction = direction
         nsView.onBack = onBack
     }
 }

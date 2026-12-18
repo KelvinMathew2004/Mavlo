@@ -2330,6 +2330,7 @@ private struct CinemaSpecBadges: View {
 }
 
 private struct MediaDetailPage: View {
+    @AppStorage(LibraryBackSwipe.storageKey) private var libraryBackSwipe = LibraryBackSwipe.right
     @ObservedObject var library: Library
     let film: Film
     let heroNamespace: Namespace.ID
@@ -3141,7 +3142,7 @@ private struct MediaDetailPage: View {
         .background(canvasColor)
         .ignoresSafeArea(.container, edges: .top)
         .onExitCommand(perform: onBack)
-        .background(SwipeBackGestureMonitor(onBack: onBack).allowsHitTesting(false))
+        .background(SwipeBackGestureMonitor(direction: libraryBackSwipe, onBack: onBack).allowsHitTesting(false))
         .sheet(isPresented: $metadataMatchOpen) {
             MetadataMatchSheet(library: library, film: film)
         }

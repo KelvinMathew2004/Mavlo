@@ -76,7 +76,9 @@ struct LibraryBackup: Codable {
     ]
     private static let texts: Set<String> = [
         "hdrBrightness", "audioMode", "headphoneSpatialMode", "remoteStreamQuality",
-        "audioLanguage", "language", "subPlacementMode", "subFontDesign", "subColorPreset"
+        "audioLanguage", "language", "subPlacementMode", "subFontDesign", "subColorPreset",
+        "trackpadHorizontalAction", "trackpadVerticalAction", "trackpadPinchAction",
+        "playbackDoubleClickAction", "libraryBackSwipe"
     ]
     private static let numbers: [String: ClosedRange<Double>] = [
         "size": 8...150, "ambientBrightness": 0...2, "ambientSpread": 0...2,

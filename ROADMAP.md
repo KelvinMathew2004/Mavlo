@@ -35,7 +35,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [ ] Add a setup assistant using the existing calibration pattern, audio routing, and diagnostics.
 - [ ] Save per-display cinema presets for SDR projection, OLED, and laptop playback.
 - [x] Add playback shortcut editing with conflict detection and a reset action.
-- [ ] Add customizable playback gestures with a reset action.
+- [x] Add customizable playback gestures with a reset action.
 - [ ] Audit keyboard focus, VoiceOver, high contrast, and projector viewing distance across the library and player.
 - [ ] Add a signed update path for GitHub builds with an opt-in update check.
 

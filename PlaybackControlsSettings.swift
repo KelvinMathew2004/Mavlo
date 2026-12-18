@@ -9,6 +9,7 @@ struct PlaybackShortcutsSettings: View {
     var body: some View {
         let shortcuts = PlaybackShortcuts(data: saved)
         Form {
+            PlaybackGestureSettings()
             Section {
                 if let recording {
                     Text("Press the new shortcut for \(recording.label), or Esc to cancel.")
@@ -152,5 +153,47 @@ private struct ShortcutCapture: NSViewRepresentable {
 
     static func dismantleNSView(_ view: CaptureView, coordinator: Void) {
         view.stop()
+    }
+}
+
+struct PlaybackGestureSettings: View {
+    @AppStorage(HorizontalTrackpadAction.storageKey) private var horizontal = HorizontalTrackpadAction.scrub
+    @AppStorage(VerticalTrackpadAction.storageKey) private var vertical = VerticalTrackpadAction.volume
+    @AppStorage(TrackpadPinchAction.storageKey) private var pinch = TrackpadPinchAction.pictureZoom
+    @AppStorage(PlaybackDoubleClickAction.storageKey) private var doubleClick = PlaybackDoubleClickAction.fullScreen
+    @AppStorage(LibraryBackSwipe.storageKey) private var librarySwipe = LibraryBackSwipe.right
+
+    var body: some View {
+        Section {
+            Picker("Horizontal Two-Finger Scroll", selection: $horizontal) {
+                ForEach(HorizontalTrackpadAction.allCases) { Text($0.label).tag($0) }
+            }
+            Picker("Vertical Two-Finger Scroll", selection: $vertical) {
+                ForEach(VerticalTrackpadAction.allCases) { Text($0.label).tag($0) }
+            }
+            Picker("Pinch on Video", selection: $pinch) {
+                ForEach(TrackpadPinchAction.allCases) { Text($0.label).tag($0) }
+            }
+            Picker("Double-Click Video", selection: $doubleClick) {
+                ForEach(PlaybackDoubleClickAction.allCases) { Text($0.label).tag($0) }
+            }
+            Picker("Go Back from Details", selection: $librarySwipe) {
+                ForEach(LibraryBackSwipe.allCases) { Text($0.label).tag($0) }
+            }
+            if horizontal != .scrub || vertical != .volume || pinch != .pictureZoom
+                || doubleClick != .fullScreen || librarySwipe != .right {
+                Button("Reset Gestures") {
+                    horizontal = .scrub
+                    vertical = .volume
+                    pinch = .pictureZoom
+                    doubleClick = .fullScreen
+                    librarySwipe = .right
+                }
+            }
+        } header: {
+            Text("Trackpad and Mouse")
+        } footer: {
+            Text("Two-finger actions apply over the video. A regular mouse wheel still adjusts volume.")
+        }
     }
 }
