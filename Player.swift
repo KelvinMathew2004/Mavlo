@@ -347,8 +347,8 @@ final class Library: ObservableObject {
         let limit = activeProfile.effectiveMaturity
         if limit == .all { return true }
         let hit = info[film.id]
-        let isUnmatched = (hit == nil)
-        return limit.allows(certification: hit?.certification, isUnmatched: isUnmatched)
+        let certification = hit?.certification ?? film.offlineCertification
+        return limit.allows(certification: certification, isUnmatched: hit == nil && certification == nil)
     }
 
     func switchProfile(to id: String) {
@@ -476,6 +476,36 @@ final class Library: ObservableObject {
               let list = try? JSONDecoder().decode([MediaServer].self, from: data) else { return [] }
         return list
     }()
+    @Published private(set) var unreachableServerIDs = Set<UUID>()
+    private var retainedServerCatalog = [UUID: [Film]]()
+
+    func canDownload(_ film: Film) -> Bool {
+        RemoteStreamTranscoder.supportsTranscoding(film, servers: servers)
+            && isAllowedForActiveProfile(film)
+    }
+
+    func downloadForOffline(_ film: Film) {
+        guard canDownload(film), let serverID = film.remoteServerID, let itemID = film.remoteItemID else { return }
+        let entry = OfflineTitle(id: UUID(), serverID: serverID, itemID: itemID,
+                                 mediaKey: film.key, title: film.title, year: film.year, season: film.season,
+                                 episode: film.episode, tmdbID: info[film.id]?.id ?? film.remoteTMDBID,
+                                 duration: film.remoteDuration, certification: info[film.id]?.certification,
+                                 sourceName: film.sourceName ?? "Server", bytes: 0)
+        var request = URLRequest(url: film.url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        OfflineDownloads.shared.enqueue(entry, request: request)
+    }
+
+    func canViewOfflineTitle(_ title: OfflineTitle) -> Bool {
+        activeProfile.effectiveMaturity.allows(certification: title.certification, isUnmatched: title.certification == nil)
+    }
+
+    func offlineFilm(_ title: OfflineTitle) -> Film? {
+        guard canViewOfflineTitle(title), let url = OfflineDownloads.shared.file(for: title) else { return nil }
+        let film = Film(download: title, file: url)
+        return isAllowedForActiveProfile(film) ? film : nil
+    }
+
     private var bookmarks = defaults.dictionary(forKey: "libraryBookmarks") as? [String: Data] ?? [:]
     private var active = [String: URL]()
     private var scanner: Task<Void, Never>?
@@ -555,6 +585,7 @@ final class Library: ObservableObject {
 
     func updateServer(_ server: MediaServer) {
         guard let index = servers.firstIndex(where: { $0.id == server.id }) else { return }
+        retainedServerCatalog.removeValue(forKey: server.id)
         servers[index] = server
         saveServers()
         scan()
@@ -568,6 +599,8 @@ final class Library: ObservableObject {
 
     func removeServer(_ id: UUID) {
         servers.removeAll { $0.id == id }
+        retainedServerCatalog.removeValue(forKey: id)
+        unreachableServerIDs.remove(id)
         saveServers()
         scan()
     }
@@ -894,11 +927,19 @@ final class Library: ObservableObject {
         scanner = Task {
             let local = await Task.detached { Film.scan(activePaths, excluding: protectedRoots) }.value
             var remote = [Film]()
+            var unreachable = Set<UUID>()
             for server in configuredServers {
-                if let fetched = try? await MediaServerClient.shared.fetchFilms(from: server) {
+                let fetched = try? await MediaServerClient.shared.fetchFilms(from: server)
+                guard !Task.isCancelled else { return }
+                if let fetched {
+                    retainedServerCatalog[server.id] = fetched
                     remote.append(contentsOf: fetched)
+                } else {
+                    unreachable.insert(server.id)
+                    remote.append(contentsOf: retainedServerCatalog[server.id] ?? [])
                 }
             }
+            unreachableServerIDs = unreachable
             let hidden = Set(defaults.stringArray(forKey: "hiddenServerTitles") ?? [])
             remote.removeAll { hidden.contains($0.id) }
             var seenIDs = Set<String>()
@@ -1276,16 +1317,18 @@ final class Library: ObservableObject {
         if upNextQueue.first == film {
             upNextQueue.removeFirst()
         }
-        let offset = restart ? 0 : progress[film.id] ?? 0
+        let offset = restart ? 0 : (progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key)))
         let lastTS = lastWatchedDate(for: film)
         let resumeRewind: Double = (!restart && offset > 0 && offset < 95 && lastTS > 0
             && (Date().timeIntervalSinceReferenceDate - lastTS) >= 120) ? 3.0 : 0.0
         let upNext = upNextQueue.first(where: { $0 != film }) ?? nextEpisode(after: film)
         let shouldAutoplayNext = defaults.object(forKey: "autoplayNextEpisode") as? Bool ?? true
         var creditsCompleted = false
+        let downloaded = OfflineDownloads.shared.entry(serverID: film.remoteServerID, itemID: film.remoteItemID)
+        let localCopy = film.isRemote ? downloaded.flatMap { offlineFilm($0.title) } : nil
         let viewerID = activeProfileID
         playback = Playback(
-            film: film,
+            film: localCopy ?? film,
             match: info[film.id],
             nextEpisode: upNext,
             servers: servers,

@@ -1326,6 +1326,11 @@ private struct EpisodeDrawer: View {
                                     Label("Reset Watch Progress", systemImage: "arrow.counterclockwise")
                                 }
                             }
+                            if library.canDownload(ep), OfflineDownloads.shared.entry(serverID: ep.remoteServerID, itemID: ep.remoteItemID) == nil {
+                                Button { library.downloadForOffline(ep) } label: {
+                                    Label("Download for Offline", systemImage: "arrow.down.circle")
+                                }
+                            }
                             Divider()
                             Button(role: .destructive) {
                                 pendingDelete = [ep]
@@ -1616,6 +1621,89 @@ private struct LibraryGroup: Identifiable {
         }
         if episodes.count > 1 { return "\(episodes.count) Versions" }
         return active.isBluRayDisc ? "Blu-ray" : nil
+    }
+}
+
+private struct OfflineLibrarySheet: View {
+    @ObservedObject var library: Library
+    @ObservedObject var downloads: OfflineDownloads
+    @Environment(\.dismiss) private var dismiss
+    @State private var errorMessage = ""
+
+    var body: some View {
+        let visible = downloads.entries.filter { library.canViewOfflineTitle($0.title) }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Downloads").font(.title2.bold())
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if visible.isEmpty {
+                ContentUnavailableView("No Downloads Yet", systemImage: "arrow.down.circle",
+                                       description: Text("Choose Download for Offline in a Plex, Jellyfin, or Emby title’s menu."))
+            } else {
+                List(visible) { entry in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(entry.title.title).font(.headline)
+                            Text(entry.title.subtitle).foregroundStyle(.secondary)
+                            status(entry)
+                        }
+                        Spacer()
+                        actions(entry)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .listStyle(.plain)
+            }
+            if !errorMessage.isEmpty {
+                Text(errorMessage).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(20)
+        .frame(width: 530, height: 390)
+    }
+
+    @ViewBuilder
+    private func status(_ entry: OfflineDownloads.Entry) -> some View {
+        switch entry.phase {
+        case .downloading(let fraction):
+            if let fraction { ProgressView(value: fraction) }
+            else { ProgressView().controlSize(.small) }
+        case .paused: Text("Paused").font(.caption).foregroundStyle(.secondary)
+        case .failed(let message): Text(message).font(.caption).foregroundStyle(.secondary)
+        case .ready:
+            Text(ByteCountFormatter.string(fromByteCount: entry.title.bytes, countStyle: .file))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func actions(_ entry: OfflineDownloads.Entry) -> some View {
+        switch entry.phase {
+        case .downloading:
+            Button("Pause") { downloads.pause(entry.id) }
+        case .paused:
+            Button("Resume") { downloads.retry(entry.id) }
+        case .failed:
+            Button("Retry") { downloads.retry(entry.id) }
+        case .ready:
+            if let film = library.offlineFilm(entry.title) {
+                Button("Play") {
+                    dismiss()
+                    library.play(film)
+                }.disabled(library.playing)
+            }
+        }
+        Button(role: .destructive) {
+            do { try downloads.remove(entry.id) }
+            catch { errorMessage = "Couldn’t remove the offline file." }
+        } label: {
+            Image(systemName: "trash")
+        }
+        .help("Remove download")
+        .accessibilityLabel("Remove download")
+        .disabled(library.playing)
     }
 }
 
@@ -2661,6 +2749,9 @@ private struct MediaDetailPage: View {
                                                 NSWorkspace.shared.activateFileViewerSelecting([target.bdmvRoot ?? target.dvdRoot ?? target.url])
                                             })
                                         }
+                                        if library.canDownload(target), OfflineDownloads.shared.entry(serverID: target.remoteServerID, itemID: target.remoteItemID) == nil {
+                                            items.append(.item("Download for Offline", symbol: "arrow.down.circle") { library.downloadForOffline(target) })
+                                        }
                                         items.append(.item("Refresh Artwork & Info", symbol: "arrow.clockwise") { library.refreshMetadata(for: film) })
                                         if library.canChangeMetadataMatch {
                                             items.append(.item("Match Metadata…", symbol: "magnifyingglass") { metadataMatchOpen = true })
@@ -3119,6 +3210,8 @@ struct Home: View {
 
     @State private var ratingOpen = false
     @State private var artworkPickerFilm: Film?
+    @State private var downloadsOpen = false
+    private let offlineDownloads = OfflineDownloads.shared
     @State private var metadataMatchFilm: Film?
     @State private var queueOpen = false
     @State private var addProfileOpen = false
@@ -3680,6 +3773,11 @@ struct Home: View {
         if !film.isRemote {
             Button { NSWorkspace.shared.activateFileViewerSelecting([film.bdmvRoot ?? film.dvdRoot ?? film.url]) } label: {
                 Label("Reveal in Finder", systemImage: "folder")
+            }
+        }
+        if library.canDownload(film), offlineDownloads.entry(serverID: film.remoteServerID, itemID: film.remoteItemID) == nil {
+            Button { library.downloadForOffline(film) } label: {
+                Label("Download for Offline", systemImage: "arrow.down.circle")
             }
         }
         Button { library.refreshMetadata(for: film) } label: {
@@ -4444,6 +4542,11 @@ struct Home: View {
                         Text("All Titles").font(.title2.bold())
                         Text("(\(groups.count))").font(.title3).foregroundStyle(.secondary)
                         Spacer()
+                        if !library.unreachableServerIDs.isEmpty {
+                            Button("Retry Sources", systemImage: "arrow.clockwise", action: library.scan)
+                                .help("Reconnect to unavailable media servers")
+                        }
+                        Button("Downloads", systemImage: "arrow.down.circle") { downloadsOpen = true }
                     }
                     .padding(.top, 64)
 
@@ -4776,6 +4879,9 @@ struct Home: View {
                 if detailFilm != nil { detailFilm = nil }
                 if filter == "Home" { filter = "Library" }
             }
+        }
+        .sheet(isPresented: $downloadsOpen) {
+            OfflineLibrarySheet(library: library, downloads: offlineDownloads)
         }
         .sheet(item: $metadataMatchFilm) { target in
             MetadataMatchSheet(library: library, film: target)

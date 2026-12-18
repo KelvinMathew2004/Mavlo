@@ -115,6 +115,12 @@ Use **Match Metadata** from a library item’s menu to search TMDB, choose the c
 
 In **Settings → Library**, export a backup or merge an existing backup into this library. It includes local folder paths, server addresses without credentials, viewer names and limits, playback settings, pinned TMDB matches, and local watch history. Restore imports newer history and keeps existing server sign-ins and pinned matches. Use **Edit** beside a restored server to sign in again, and reselect folders that require permission.
 
+## Offline Downloads
+
+Choose **Download for Offline** in a Plex, Jellyfin, or Emby title’s menu. Open **Library → Downloads** to pause, retry, remove, or play a completed copy. Downloads use the original direct-play file and include its embedded tracks. Completed copies survive a relaunch. In-progress transfers can resume within the current session when the server supports it.
+
+When a supported stream is interrupted, Mavlo retries the connection and can reopen the stream near the last playback position. **Retry Sources** in Library refreshes unavailable servers. Mavlo keeps the last successful listing in memory while a server is unavailable.
+
 ## Optional Services
 
 Configure any of these in **Mavlo → Settings (⌘,) → Accounts**:
@@ -167,6 +173,7 @@ swiftc PlaybackDiagnostics.swift Tests/PlaybackDiagnosticsTests.swift -o .build/
 .build/PlaybackDiagnosticsTests
 swiftc LibraryBackup.swift Tests/LibraryBackupTests.swift -o .build/LibraryBackupTests
 .build/LibraryBackupTests
+bash Tests/run-offline-checks.sh
 ```
 
 ## Credits

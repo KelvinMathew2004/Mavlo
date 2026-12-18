@@ -55,12 +55,14 @@ struct Film: Identifiable, Hashable, Sendable {
     let dvdRoot: URL?
     let bluRayTitles: [BluRayTitle]
     let extras: [URL]
+    private(set) var offlineKey: String?
+    private(set) var offlineCertification: String?
 
     var label: String {
         if let season, let episode { return "S\(season) E\(episode)" }
         return year
     }
-    var key: String { SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined() }
+    var key: String { offlineKey ?? SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined() }
     var frame: URL { cache.appendingPathComponent(key + ".jpg") }
 
     private static let extraFolderNames: Set<String> = [
@@ -194,6 +196,26 @@ struct Film: Identifiable, Hashable, Sendable {
         let candidate = root.lastPathComponent.uppercased() == "VIDEO_TS" ? root : direct
         let ifo = candidate.appendingPathComponent("VIDEO_TS.IFO")
         return fm.fileExists(atPath: ifo.path) ? candidate : nil
+    }
+
+    init(download: OfflineTitle, file: URL) {
+        url = file
+        title = download.title
+        year = download.year
+        season = download.season
+        episode = download.episode
+        addedDate = .now
+        remoteTMDBID = download.tmdbID
+        remoteDuration = download.duration
+        remoteServerID = download.serverID
+        remoteItemID = download.itemID
+        sourceName = download.sourceName
+        bdmvRoot = nil
+        dvdRoot = nil
+        bluRayTitles = []
+        extras = []
+        offlineKey = download.mediaKey
+        offlineCertification = download.certification
     }
 
     static func scan(_ paths: [String], excluding protectedRoots: Set<String> = []) -> [Film] {
@@ -578,7 +600,7 @@ actor MediaServerClient {
         for sec in sections where sec.type == "movie" || sec.type == "show" {
             let typeParam = sec.type == "movie" ? "1" : "4"
             guard let listURL = URL(string: "\(base)/library/sections/\(sec.key)/all?type=\(typeParam)") else { continue }
-            let items = (try? await get(LibraryItems.self, url: listURL).MediaContainer.Metadata) ?? []
+            let items = try await get(LibraryItems.self, url: listURL).MediaContainer.Metadata ?? []
             for item in items {
                 guard let partKey = item.Media?.first?.Part?.first?.key,
                       var comps = URLComponents(string: base + partKey) else { continue }

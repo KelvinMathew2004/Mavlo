@@ -3618,6 +3618,11 @@ final class Playback: ObservableObject {
     private var savedAt = Date.distantPast
 
     @Published var preparingMessage: String?
+    @Published private(set) var reconnectingStream = false
+    private var reconnectPolicy = ServerReconnect()
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectPosition: Double?
+    private var reconnectStableSince: Date?
     @Published var ready = false
     @Published var cropped = false
     @Published var cropInset = 0
@@ -3776,7 +3781,7 @@ final class Playback: ObservableObject {
     }
 
     func setStreamQuality(_ quality: RemoteStreamQuality) {
-        guard supportsServerTranscode, quality != streamQuality else { return }
+        guard supportsServerTranscode, !reconnectingStream, quality != streamQuality else { return }
         streamQuality = quality
         defaults.set(quality.rawValue, forKey: "remoteStreamQuality")
         let newURL = RemoteStreamTranscoder.streamURL(for: film, servers: servers, quality: quality)
@@ -4736,6 +4741,10 @@ final class Playback: ObservableObject {
             options["demuxer-lavf-o"] = "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"
             options["network-timeout"] = "15"
             options["force-seekable"] = "yes"
+            if supportsServerTranscode {
+                options["stream-lavf-o"] = ServerReconnect.httpOptions
+                options["demuxer-lavf-o"] = ServerReconnect.httpOptions
+            }
         }
         if film.isBluRayDisc && (activeBluRayTitle?.streamPaths.count ?? 0) > 1 {
             options["gapless-audio"] = "yes"
@@ -6905,6 +6914,30 @@ final class Playback: ObservableObject {
         syncPiPSubtitle()
     }
 
+    private func attemptServerReconnect() -> Bool {
+        guard supportsServerTranscode, !finished, !inAirPlayVideo, !inChromecast, !inDLNA else { return false }
+        if reconnectTask != nil { return true }
+        guard let delay = reconnectPolicy.nextDelay() else {
+            reconnectingStream = false
+            return false
+        }
+        if reconnectPosition == nil { reconnectPosition = time }
+        reconnectStableSince = nil
+        reconnectingStream = true
+        if !ready { preparingMessage = "Reconnecting to media server…" }
+        reconnectTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, !finished, !Task.isCancelled else { return }
+            reconnectTask = nil
+            var position = reconnectPosition ?? 0
+            if !started && position <= 0 && offset > 0 && offset < 95 {
+                position = max(duration, film.remoteDuration ?? 0) * offset / 100
+            }
+            surface.send(ServerReconnect.loadArguments(path: playbackTargetPath, position: position, paused: paused))
+        }
+        return true
+    }
+
     private func tick() {
         while true {
             let event = surface.poll()
@@ -6950,6 +6983,14 @@ final class Playback: ObservableObject {
                 checkDolbyVisionProfile5()
                 if showSpecs { refreshSpecs() }
             case "playback-restart":
+                if reconnectingStream {
+                    reconnectTask?.cancel()
+                    reconnectTask = nil
+                    reconnectPosition = nil
+                    reconnectingStream = false
+                    preparingMessage = nil
+                    reconnectStableSince = Date()
+                }
                 if !started {
                     started = true
                     readTime()
@@ -6976,6 +7017,12 @@ final class Playback: ObservableObject {
                 maybeAutoSync()
                 if showSpecs { refreshSpecs() }
             case "eof":
+                let expectedDuration = max(duration, film.remoteDuration ?? 0)
+                if ServerReconnect.isPrematureEnd(position: reconnectPosition ?? time, duration: expectedDuration),
+                   supportsServerTranscode {
+                    if !attemptServerReconnect() { close(error: true) }
+                    return
+                }
                 if sleepAtEndOfTitle {
                     sleepAtEndOfTitle = false
                     sleepTimerLabel = ""
@@ -6984,9 +7031,16 @@ final class Playback: ObservableObject {
                     close(completed: true)
                 }
                 return
-            case "error": close(error: true); return
+            case "error":
+                if !attemptServerReconnect() { close(error: true) }
+                return
             default: break
             }
+        }
+        if reconnectingStream { return }
+        if let stable = reconnectStableSince, Date().timeIntervalSince(stable) >= 10 {
+            reconnectPolicy.reset()
+            reconnectStableSince = nil
         }
         checkBlackScreenWatchdog()
         guard started else { return }
@@ -8301,6 +8355,8 @@ final class Playback: ObservableObject {
     func close(completed: Bool = false, error: Bool = false) {
         guard !finished else { return }
         finished = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
         routeMonitor.stop()
         routeChangeTask?.cancel()
         dynamicHDRTask?.cancel()
@@ -10624,11 +10680,13 @@ struct Screening: View {
                     .padding(.top, 24)
                 Spacer(minLength: 0)
             }
-        } else if !player.syncStatus.isEmpty || player.syncing {
+        } else if player.reconnectingStream || !player.syncStatus.isEmpty || player.syncing {
             VStack {
                 HStack(spacing: 8) {
-                    if player.syncing { MavloLoader(size: 18) }
-                    Text(player.syncStatus.isEmpty ? "Syncing subtitles…" : player.syncStatus)
+                    if player.syncing || player.reconnectingStream { MavloLoader(size: 18) }
+                    let status = player.reconnectingStream ? "Reconnecting to media server…"
+                        : (player.syncStatus.isEmpty ? "Syncing subtitles…" : player.syncStatus)
+                    Text(status)
                         .font(.callout.weight(.medium))
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8)

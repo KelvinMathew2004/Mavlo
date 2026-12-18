@@ -41,11 +41,13 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 ## P2 · Media server and offline reliability
 
 - [ ] Show Direct Play, Direct Stream, or Transcode when the server reports its decision.
-- [ ] Recover interrupted playback at the last stable position, with manual retry and source status.
-- [ ] Add resumable downloads for supported Plex, Jellyfin, and Emby items. Preserve available audio and subtitle tracks and offer storage controls.
+- [x] Retry interrupted Plex, Jellyfin, and Emby playback at the last position and expose a manual source refresh.
+- [x] Download original Plex, Jellyfin, and Emby media with embedded tracks, in-session pause and retry, and removal controls.
+- [ ] Persist authorized partial downloads across relaunches and add optional storage limits and sidecar subtitle downloads.
 - [ ] Queue server watch-state updates while offline. Merge by timestamp and account after reconnecting.
 - [ ] Add a per-server compatibility suite for authentication, token expiry, watch state, subtitles, estimates, and alternate source IDs.
-- [ ] Display unreachable sources without emptying their cached library views.
+- [x] Keep the last successful server listing visible when a running session loses its connection.
+- [ ] Persist a credential-free server catalogue for offline browsing across relaunches.
 - [ ] Evaluate cloud storage sources after offline mode is stable, beginning with the services users request.
 
 ## P3 · Companion experiences
