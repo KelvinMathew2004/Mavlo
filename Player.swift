@@ -489,6 +489,77 @@ final class Library: ObservableObject {
         hardwareSummary = AutomaticDeviceEnvironment.summary(for: win?.screen)
     }
 
+    func makeLibraryBackup() -> LibraryBackup {
+        let sources = servers.compactMap { server -> LibraryBackup.Source? in
+            guard let endpoint = LibraryBackup.cleanEndpoint(server.baseURL, kind: server.kind.rawValue) else { return nil }
+            return .init(id: server.id, kind: server.kind.rawValue, name: server.name, endpoint: endpoint)
+        }
+        let viewers = profiles.filter { !$0.isGuest }.map {
+            LibraryBackup.Profile(id: $0.id, name: $0.name, avatarPreset: $0.avatarPresetID, maturity: $0.effectiveMaturity.rawValue)
+        }
+        let values = defaults.dictionaryRepresentation().reduce(into: [String: LibraryBackup.Value]()) { result, entry in
+            if let value = LibraryBackup.Value(stored: entry.value), LibraryBackup.accepts(value, for: entry.key) {
+                result[entry.key] = value
+            }
+        }
+        return LibraryBackup(version: LibraryBackup.currentVersion, createdAt: Date(),
+                             folders: roots.filter(LibraryBackup.isLocalPath),
+                             privateFolders: privateFolders.filter(LibraryBackup.isLocalPath).sorted(),
+                             sources: sources, profiles: viewers, values: values)
+    }
+
+    func restoreLibrary(_ backup: LibraryBackup) throws {
+        guard canChangeMetadataMatch else {
+            throw APIError(message: "Use an unrestricted viewer profile to restore a library.")
+        }
+        guard !playing else { throw APIError(message: "Close playback before restoring a library.") }
+        for item in backup.profiles {
+            guard item.id.range(of: #"^[0-9a-f]{8}$"#, options: .regularExpression) != nil,
+                  !profiles.contains(where: { $0.id == item.id }),
+                  !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let maturity = MaturityLimit(rawValue: item.maturity) else { continue }
+            let profile = ViewerProfile(id: item.id, name: String(item.name.prefix(80)), isGuest: false,
+                                        avatarSymbol: nil, avatarPresetID: item.avatarPreset, avatarImagePath: nil,
+                                        maturityLimit: maturity)
+            profiles.insert(profile, at: max(1, profiles.count - 1))
+        }
+        ViewerProfile.saveAll(profiles)
+
+        for path in backup.folders where LibraryBackup.isLocalPath(path) && !roots.contains(path) {
+            roots.append(path)
+        }
+        privateFolders.formUnion(backup.privateFolders.filter(LibraryBackup.isLocalPath))
+        defaults.set(Array(privateFolders).sorted(), forKey: "privateFolders")
+        defaults.set(roots, forKey: "roots")
+        for source in backup.sources {
+            guard let kind = MediaServer.Kind(rawValue: source.kind),
+                  let endpoint = LibraryBackup.cleanEndpoint(source.endpoint, kind: source.kind),
+                  !servers.contains(where: {
+                      $0.id == source.id || ($0.kind == kind && LibraryBackup.cleanEndpoint($0.baseURL, kind: kind.rawValue) == endpoint)
+                  }) else { continue }
+            servers.append(MediaServer(id: source.id, kind: kind, name: String(source.name.prefix(100)), baseURL: endpoint, apiKey: ""))
+        }
+        saveServers()
+
+        let profileIDs = Set(profiles.filter { !$0.isGuest }.map(\.id))
+        let values = backup.valuesToRestore(existing: defaults.dictionaryRepresentation(), profileIDs: profileIDs)
+        for (key, value) in values { defaults.set(value.stored, forKey: key) }
+        for film in films where values["tmdbMatch." + film.key] != nil {
+            info.removeValue(forKey: film.id)
+            unmatchedIDs.remove(film.id)
+        }
+        generation += 1
+        if privateFolders.isEmpty { scan() }
+        else { panicLockPrivateFolders() }
+    }
+
+    func updateServer(_ server: MediaServer) {
+        guard let index = servers.firstIndex(where: { $0.id == server.id }) else { return }
+        servers[index] = server
+        saveServers()
+        scan()
+    }
+
     func addServer(_ server: MediaServer) {
         servers.append(server)
         saveServers()

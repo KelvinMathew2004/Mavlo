@@ -30,7 +30,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Show resolution, HDR mode, audio format, and file size for inspected local files in the existing Versions picker.
 - [ ] Let users name distinct cuts, choose a preferred version, and keep progress separate for different edits of a movie.
 - [ ] Add preview and confirmation for applying a corrected TV match to an entire show.
-- [ ] Add library backup and restore for source locations, settings, pinned matches, and local watch state. Keep login credentials in Keychain and prompt for access to missing folders.
+- [x] Add library backup and restore for source locations, playback settings, pinned matches, and local watch state. Keep credentials out of backups and let users reconnect restored sources.
 - [ ] Add custom collections, smart filters, and optional Home section ordering.
 - [ ] Add a setup assistant using the existing calibration pattern, audio routing, and diagnostics.
 - [ ] Save per-display cinema presets for SDR projection, OLED, and laptop playback.

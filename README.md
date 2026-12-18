@@ -111,6 +111,10 @@ Press **I** while watching to check the source video, decoder, display refresh r
 
 Use **Match Metadata** from a library item’s menu to search TMDB, choose the correct result, or return to automatic matching. Choices are saved per file, so artwork refreshes keep the selected TMDB ID.
 
+## Library Backup
+
+In **Settings → Library**, export a backup or merge an existing backup into this library. It includes local folder paths, server addresses without credentials, viewer names and limits, playback settings, pinned TMDB matches, and local watch history. Restore imports newer history and keeps existing server sign-ins and pinned matches. Use **Edit** beside a restored server to sign in again, and reselect folders that require permission.
+
 ## Optional Services
 
 Configure any of these in **Mavlo → Settings (⌘,) → Accounts**:
@@ -161,6 +165,8 @@ swiftc Letterbox.swift Tests/LetterboxTests.swift -o .build/LetterboxTests
 .build/LetterboxTests
 swiftc PlaybackDiagnostics.swift Tests/PlaybackDiagnosticsTests.swift -o .build/PlaybackDiagnosticsTests
 .build/PlaybackDiagnosticsTests
+swiftc LibraryBackup.swift Tests/LibraryBackupTests.swift -o .build/LibraryBackupTests
+.build/LibraryBackupTests
 ```
 
 ## Credits

@@ -4873,6 +4873,9 @@ struct Preferences: View {
     @State var newServerName = ""
     @State var newServerURL = ""
     @State var newServerKey = ""
+    @State private var editingServerID: UUID?
+    @State private var pendingLibraryBackup: LibraryBackup?
+    @State private var backupMessage: String?
     @StateObject private var lanDiscovery = LANDiscoveryBrowser()
     @Environment(\.webAuthenticationSession) private var authentication
     @State var error = ""
@@ -5583,9 +5586,63 @@ struct Preferences: View {
         .formStyle(.grouped)
     }
 
+    private func exportLibraryBackup() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "Mavlo Library Backup.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try library.makeLibraryBackup().encoded().write(to: url, options: .atomic)
+            backupMessage = "Library backup saved."
+        } catch {
+            backupMessage = error.localizedDescription
+        }
+    }
+
+    private func chooseLibraryBackup() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let bytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard bytes <= LibraryBackup.maximumBytes else { throw LibraryBackup.Invalid.tooLarge }
+            pendingLibraryBackup = try LibraryBackup.decode(Data(contentsOf: url))
+        } catch {
+            backupMessage = error.localizedDescription
+        }
+    }
+
     private var libraryTab: some View {
         let needsKey = newServerKind == .jellyfin || newServerKind == .emby || newServerKind == .plex
         return Form {
+            if library.canChangeMetadataMatch {
+                Section("Library Backup") {
+                    HStack {
+                        Button("Export Backup…", action: exportLibraryBackup)
+                        Button("Restore Backup…", action: chooseLibraryBackup)
+                            .disabled(library.playing)
+                    }
+                    Text("Includes folder paths, server addresses, playback preferences, matches, and watch history. Media and sign-in credentials stay on this Mac.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let backupMessage { Text(backupMessage).font(.caption).foregroundStyle(.secondary) }
+                }
+                .confirmationDialog("Restore this Mavlo library backup?", isPresented: Binding(
+                    get: { pendingLibraryBackup != nil },
+                    set: { if !$0 { pendingLibraryBackup = nil } }
+                ), titleVisibility: .visible, presenting: pendingLibraryBackup) { backup in
+                    Button("Restore Library") {
+                        do {
+                            try library.restoreLibrary(backup)
+                            backupMessage = "Library restored. Reconnect any servers and reselect folders Mavlo can’t access."
+                        } catch {
+                            backupMessage = error.localizedDescription
+                        }
+                        pendingLibraryBackup = nil
+                    }
+                } message: { backup in
+                    Text("Merge \(backup.folders.count) folders and \(backup.sources.count) servers, import newer watch history, and apply the saved playback preferences.")
+                }
+            }
             if !(defaults.stringArray(forKey: "hiddenServerTitles") ?? []).isEmpty {
                 Button("Restore Hidden Server Titles", action: library.restoreHiddenServerTitles)
             }
@@ -5640,6 +5697,13 @@ struct Preferences: View {
                                     .lineLimit(1)
                             }
                             Spacer()
+                            Button("Edit") {
+                                editingServerID = server.id
+                                newServerKind = server.kind
+                                newServerName = server.name
+                                newServerURL = server.baseURL
+                                newServerKey = server.apiKey
+                            }
                             Button(role: .destructive) { library.removeServer(server.id) } label: {
                                 Image(systemName: "trash")
                             }
@@ -5691,20 +5755,31 @@ struct Preferences: View {
                     text: $newServerKey
                 )
                 TextField("Label (optional)", text: $newServerName)
-                Button("Add Source") {
+                Button(editingServerID == nil ? "Add Source" : "Save Source") {
                     let server = MediaServer(
+                        id: editingServerID ?? UUID(),
                         kind: newServerKind,
                         name: newServerName.trimmingCharacters(in: .whitespacesAndNewlines),
                         baseURL: newServerURL.trimmingCharacters(in: .whitespacesAndNewlines),
                         apiKey: newServerKey.trimmingCharacters(in: .whitespacesAndNewlines)
                     )
-                    library.addServer(server)
+                    if editingServerID == nil { library.addServer(server) }
+                    else { library.updateServer(server) }
+                    editingServerID = nil
                     newServerName = ""
                     newServerURL = ""
                     newServerKey = ""
                 }
                 .disabled(newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                           (needsKey && newServerKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                if editingServerID != nil {
+                    Button("Cancel Editing") {
+                        editingServerID = nil
+                        newServerName = ""
+                        newServerURL = ""
+                        newServerKey = ""
+                    }
+                }
                 if library.servers.contains(where: { $0.kind == .plex || $0.kind == .jellyfin || $0.kind == .emby }) {
                     Picker("Default remote stream quality", selection: $remoteStreamQuality) {
                         ForEach(RemoteStreamQuality.allCases) { q in
