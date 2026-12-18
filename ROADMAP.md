@@ -33,7 +33,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Add library backup and restore for source locations, playback settings, pinned matches, and local watch state. Keep credentials out of backups and let users reconnect restored sources.
 - [x] Add custom collections per viewer.
 - [x] Save and reapply live Library filters per viewer.
-- [ ] Add optional Home section ordering.
+- [x] Add optional Home shelves with viewer-specific order, visibility, and a reset to the original layout.
 - [ ] Add a setup assistant using the existing calibration pattern, audio routing, and diagnostics.
 - [ ] Save per-display cinema presets for SDR projection, OLED, and laptop playback.
 - [x] Add playback shortcut editing with conflict detection and a reset action.

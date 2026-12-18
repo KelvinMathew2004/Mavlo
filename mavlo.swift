@@ -3207,6 +3207,31 @@ private struct MediaDetailPage: View {
 }
 
 
+private struct HomeShelf: Identifiable {
+    let id: String
+    let title: String
+    let groups: [LibraryGroup]
+}
+
+private struct HomeShelfScroller<Featured: View, Row: View>: View {
+    let shelves: [HomeShelf]
+    @ViewBuilder let featured: () -> Featured
+    @ViewBuilder let shelf: (HomeShelf) -> Row
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 26) {
+                featured()
+                ForEach(shelves) { item in
+                    shelf(item)
+                }
+            }
+            .padding(.top, 94)
+            .padding(.bottom, 32)
+        }
+    }
+}
+
 struct Home: View {
     @ObservedObject var library: Library
     @Environment(\.colorScheme) private var colorScheme
@@ -3475,9 +3500,9 @@ struct Home: View {
         return result
     }
 
-    private func sortGroups(_ groups: [LibraryGroup]) -> [LibraryGroup] {
+    private func sortGroups(_ groups: [LibraryGroup], by order: String? = nil) -> [LibraryGroup] {
         groups.sorted { a, b in
-            switch sortBy {
+            switch order ?? sortBy {
             case "recent":
                 if a.active.addedDate != b.active.addedDate { return a.active.addedDate > b.active.addedDate }
             case "rating":
@@ -3674,6 +3699,11 @@ struct Home: View {
     private var activeTabGroups: [LibraryGroup] {
         switch filter {
         case "Home":
+            if library.homeLayout.usesCustomSections {
+                var seen = Set<String>()
+                let custom = customHomeShelves.flatMap(\.groups).filter { seen.insert($0.id).inserted }
+                if !custom.isEmpty || !library.homeLayout.showsFeaturedTitle { return custom }
+            }
             let st = homeStream
             return st.continueItems + st.startItems
         case "Movies": return movieGroups
@@ -3683,7 +3713,10 @@ struct Home: View {
     }
 
     private func activeHeroFilm() -> Film? {
-        let pool = activeTabGroups
+        featuredFilm(in: activeTabGroups)
+    }
+
+    private func featuredFilm(in pool: [LibraryGroup]) -> Film? {
         if let sel = library.selected, pool.contains(where: { $0.active == sel || $0.episodes.contains(sel) }) {
             return sel
         }
@@ -3982,6 +4015,63 @@ struct Home: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var customHomeShelves: [HomeShelf] {
+        let stream = homeStream
+        return library.homeLayout.sections.flatMap { section -> [HomeShelf] in
+            switch section {
+            case .continueWatching:
+                return [HomeShelf(id: section.rawValue, title: section.label, groups: stream.continueItems)]
+            case .startWatching:
+                return [HomeShelf(id: section.rawValue, title: section.label, groups: stream.startItems)]
+            case .recentlyAdded:
+                let recent = sortGroups(groupFilms(allowedFilms), by: "recent")
+                return [HomeShelf(id: section.rawValue, title: section.label, groups: Array(recent.prefix(16)))]
+            case .collections:
+                let titles = allowedFilms.map { ($0, $0.collectionKey) }
+                return library.collections.items.map { collection in
+                    let members = titles.filter { collection.members.contains($0.1) }.map { $0.0 }
+                    let groups = sortGroups(groupFilms(members), by: "title")
+                    return HomeShelf(id: "collection-" + collection.id.uuidString, title: collection.name,
+                                     groups: Array(groups.prefix(16)))
+                }
+            case .smartFilters:
+                return library.smartFilters.items.map { preset in
+                    let groups = sortGroups(groupFilms(filteredLibrary(using: preset.filters)), by: preset.filters.sort)
+                    return HomeShelf(id: "filter-" + preset.id.uuidString, title: preset.name,
+                                     groups: Array(groups.prefix(16)))
+                }
+            }
+        }.filter { !$0.groups.isEmpty }
+    }
+
+    private var customHomeContent: some View {
+        let shelves = customHomeShelves
+        let groups = shelves.flatMap(\.groups)
+        let stream = groups.isEmpty ? homeStream : (continueItems: [], startItems: [])
+        let featured = library.homeLayout.showsFeaturedTitle
+            ? featuredFilm(in: groups.isEmpty ? stream.continueItems + stream.startItems : groups)
+            : nil
+        return Group {
+            if shelves.isEmpty && featured == nil {
+                if allowedFilms.isEmpty { emptyStateView }
+                else {
+                    VStack(spacing: 10) {
+                        Text("No Home Sections to Show").font(.title2)
+                        SettingsLink { Text("Open Settings") }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                HomeShelfScroller(shelves: shelves) {
+                    if let featured { hero(featured, compact: true) }
+                } shelf: { item in
+                    horizontalRow(title: item.title, groups: item.groups, cardWidth: 148)
+                }
+            }
+        }
+        .ignoresSafeArea(.container, edges: .top)
     }
 
     // Tab 1: Home — Full-bleed Hero + Single Continuous Poster Strip (Divider only, no text headers)
@@ -4640,7 +4730,7 @@ struct Home: View {
             activeBackdropBg.ignoresSafeArea()
 
             // Persistent Home backdrop underlay eliminates the 1-frame AppKit NSTabView rebuild black flash on Detail -> Home back.
-            if filter == "Home", let heroFilm = activeHeroFilm() {
+            if filter == "Home", !library.homeLayout.usesCustomSections || library.homeLayout.showsFeaturedTitle, let heroFilm = activeHeroFilm() {
                 GeometryReader { bgGeo in
                     let bg = homeBgColor ?? canvasColor
                     let bdHeight = max(540, bgGeo.size.width * 0.5625)
@@ -4671,7 +4761,7 @@ struct Home: View {
                 .transition(.opacity)
             } else {
                 TabView(selection: $filter) {
-                    Tab("Home", systemImage: "house", value: "Home") { homeTabContent }
+                    Tab("Home", systemImage: "house", value: "Home") { if library.homeLayout.usesCustomSections { customHomeContent } else { homeTabContent } }
                     Tab("Movies", systemImage: "film", value: "Movies") { moviesTabContent }
                     Tab("TV", systemImage: "tv", value: "TV") { tvTabContent }
                     Tab("Library", systemImage: "square.grid.2x2", value: "Library") { libraryGridContent }
@@ -5736,6 +5826,7 @@ struct Preferences: View {
     private var libraryTab: some View {
         let needsKey = newServerKind == .jellyfin || newServerKind == .emby || newServerKind == .plex
         return Form {
+            HomeLayoutSettings(library: library)
             if library.canChangeMetadataMatch {
                 Section("Library Backup") {
                     HStack {

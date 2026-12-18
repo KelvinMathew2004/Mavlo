@@ -239,6 +239,17 @@ final class Library: ObservableObject {
         defaults.integer(forKey: pKey("rating.", film.key))
     }
 
+    @Published private(set) var homeLayout = HomeLayout.load(
+        profileID: defaults.string(forKey: "activeProfileID") ?? "default", from: defaults
+    )
+
+    func editHomeLayout(_ edit: (inout HomeLayout) -> Void) {
+        var updated = homeLayout
+        edit(&updated)
+        updated.save(profileID: activeProfileID, to: defaults)
+        homeLayout = updated
+    }
+
     @Published var upNextQueue = [Film]()
     @Published var privateFolders: Set<String> = Set(defaults.stringArray(forKey: "privateFolders") ?? [])
     @Published var privateFoldersUnlocked = false
@@ -390,6 +401,7 @@ final class Library: ObservableObject {
         activeProfileID = id
         collections = LibraryCollections.load(profileID: id, from: defaults)
         smartFilters = SmartLibraryFilters.load(profileID: id, from: defaults)
+        homeLayout = HomeLayout.load(profileID: id, from: defaults)
         defaults.set(id, forKey: "activeProfileID")
         restorePerProfilePreferences(for: id)
         WatchStatsStore.shared.switchProfile(to: id)
@@ -476,6 +488,7 @@ final class Library: ObservableObject {
         profiles.removeAll { $0.id == id }
         defaults.removeObject(forKey: LibraryCollections.preferenceKey(profileID: id))
         defaults.removeObject(forKey: SmartLibraryFilters.preferenceKey(profileID: id))
+        defaults.removeObject(forKey: HomeLayout.preferenceKey(profileID: id))
         ViewerProfile.saveAll(profiles)
         if activeProfileID == id { switchProfile(to: "default") }
     }
@@ -611,6 +624,7 @@ final class Library: ObservableObject {
         for (key, value) in values { defaults.set(value.stored, forKey: key) }
         collections = LibraryCollections.load(profileID: activeProfileID, from: defaults)
         smartFilters = SmartLibraryFilters.load(profileID: activeProfileID, from: defaults)
+        homeLayout = HomeLayout.load(profileID: activeProfileID, from: defaults)
         for film in films where values["tmdbMatch." + film.key] != nil {
             info.removeValue(forKey: film.id)
             unmatchedIDs.remove(film.id)

@@ -123,6 +123,10 @@ Choose **Add to Collections** from a title’s menu to create a collection or ch
 
 Set any combination of Library filters, search, or sort order, then choose **Smart Filters → Manage Smart Filters → Save Current Filters**. Saved rules run against the current viewer’s library each time you select them, so titles join or leave as watch status and metadata change.
 
+## Home Sections
+
+The original featured title and continuous poster strip remain the default. Turn on **Settings → Library → Customize Home Sections** to show, hide, or reorder shelves for Continue Watching, Start Watching, Recently Added, collections, and smart filters. You can hide the featured title separately and restore the original Home at any time.
+
 ## Library Backup
 
 In **Settings → Library**, export a backup or merge an existing backup into this library. It includes local folder paths, server addresses without credentials, viewer names and limits, playback settings, pinned TMDB matches, and local watch history. Restore imports newer history and keeps existing server sign-ins and pinned matches. Use **Edit** beside a restored server to sign in again, and reselect folders that require permission.
@@ -194,6 +198,8 @@ swiftc LibraryCollections.swift LibraryBackup.swift Tests/LibraryCollectionsTest
 .build/LibraryCollectionsTests
 swiftc SmartLibraryFilters.swift LibraryCollections.swift LibraryBackup.swift Tests/SmartLibraryFiltersTests.swift -o .build/SmartLibraryFiltersTests
 .build/SmartLibraryFiltersTests
+swiftc HomeLayout.swift LibraryBackup.swift Tests/HomeLayoutTests.swift -o .build/HomeLayoutTests
+.build/HomeLayoutTests
 ```
 
 ## Credits
