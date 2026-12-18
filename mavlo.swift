@@ -5633,7 +5633,6 @@ final class MavloAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         Self.sharedLibrary?.playback?.close()
-        NightShiftGuard.shared.restore()
         DockLiquidIcon.clear()
         return .terminateNow
     }

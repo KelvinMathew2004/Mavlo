@@ -77,6 +77,8 @@ To confirm your soundbar is receiving real non-mixable Atmos bitstream (or AirPo
 
 ---
 
+Automatic HDR-to-SDR tone mapping uses the connected display and its HDR headroom. Choose **Dark Room** or **Bright Room** to match your room. For color-critical viewing, adjust Night Shift in macOS Displays settings.
+
 ## Playback Controls
 
 | Shortcut | Action |
