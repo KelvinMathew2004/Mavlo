@@ -109,7 +109,10 @@ struct LibraryBackup: Codable {
         switch value {
         case .flag: return flags.contains(key)
         case .text(let value): return texts.contains(key) && value.count <= 120
-        case .bytes(let value): return key == "playbackShortcutOverrides" && value.count <= 16 * 1024
+        case .bytes(let value):
+            if key == "playbackShortcutOverrides" { return value.count <= 16 * 1024 }
+            return key.range(of: #"^libraryCollections\.(default|[0-9a-f]{8})$"#, options: .regularExpression) != nil
+                && value.count <= maximumBytes
         case .number(let value):
             if key.range(of: #"^tmdbMatch\.[0-9a-f]{64}$"#, options: .regularExpression) != nil {
                 return (1...Double(Int32.max)).contains(value) && value.rounded() == value
@@ -151,6 +154,10 @@ struct LibraryBackup: Codable {
     func valuesToRestore(existing: [String: Any], profileIDs: Set<String>) -> [String: Value] {
         values.filter { key, value in
             guard Self.accepts(value, for: key) else { return false }
+            if key.hasPrefix("libraryCollections.") {
+                let profileID = String(key.dropFirst("libraryCollections.".count))
+                return profileIDs.contains(profileID) && existing[key] == nil
+            }
             guard let watch = Self.watchEntry(key) else {
                 return !key.hasPrefix("tmdbMatch.") || existing[key] == nil
             }

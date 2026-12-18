@@ -208,6 +208,22 @@ final class Library: ObservableObject {
     @Published var cloudSyncStatus = ""
     @Published var profiles: [ViewerProfile] = ViewerProfile.loadAll()
     @Published var activeProfileID: String = defaults.string(forKey: "activeProfileID") ?? "default"
+    @Published private(set) var collections = LibraryCollections.load(
+        profileID: defaults.string(forKey: "activeProfileID") ?? "default", from: defaults
+    )
+
+    func editCollections(_ edit: (inout LibraryCollections) throws -> Void) rethrows {
+        var updated = collections
+        try edit(&updated)
+        updated.save(profileID: activeProfileID, to: defaults)
+        collections = updated
+    }
+
+    func collectionKeys(for films: [Film]) -> Set<String> {
+        Set(films.lazy.filter { self.isAllowedForActiveProfile($0) &&
+            (self.privateFoldersUnlocked || !self.isPrivate($0)) }.map(\.collectionKey))
+    }
+
     @Published var upNextQueue = [Film]()
     @Published var privateFolders: Set<String> = Set(defaults.stringArray(forKey: "privateFolders") ?? [])
     @Published var privateFoldersUnlocked = false
@@ -357,6 +373,7 @@ final class Library: ObservableObject {
         upNextQueue.removeAll()
         savePerProfilePreferences(for: activeProfileID)
         activeProfileID = id
+        collections = LibraryCollections.load(profileID: id, from: defaults)
         defaults.set(id, forKey: "activeProfileID")
         restorePerProfilePreferences(for: id)
         WatchStatsStore.shared.switchProfile(to: id)
@@ -441,6 +458,7 @@ final class Library: ObservableObject {
             try? FileManager.default.removeItem(atPath: old)
         }
         profiles.removeAll { $0.id == id }
+        defaults.removeObject(forKey: LibraryCollections.preferenceKey(profileID: id))
         ViewerProfile.saveAll(profiles)
         if activeProfileID == id { switchProfile(to: "default") }
     }
@@ -574,6 +592,7 @@ final class Library: ObservableObject {
         let profileIDs = Set(profiles.filter { !$0.isGuest }.map(\.id))
         let values = backup.valuesToRestore(existing: defaults.dictionaryRepresentation(), profileIDs: profileIDs)
         for (key, value) in values { defaults.set(value.stored, forKey: key) }
+        collections = LibraryCollections.load(profileID: activeProfileID, from: defaults)
         for film in films where values["tmdbMatch." + film.key] != nil {
             info.removeValue(forKey: film.id)
             unmatchedIDs.remove(film.id)

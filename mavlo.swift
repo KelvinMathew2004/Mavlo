@@ -2343,6 +2343,7 @@ private struct MediaDetailPage: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var ratingOpen = false
     @State private var artworkPickerOpen = false
+    @State private var collectionPickerOpen = false
     @State private var metadataMatchOpen = false
     @State private var durationSeconds: Double?
     @State private var techInfo: MediaTechInfo?
@@ -2753,6 +2754,7 @@ private struct MediaDetailPage: View {
                                         if library.canDownload(target), OfflineDownloads.shared.entry(serverID: target.remoteServerID, itemID: target.remoteItemID) == nil {
                                             items.append(.item("Download for Offline", symbol: "arrow.down.circle") { library.downloadForOffline(target) })
                                         }
+                                        items.append(.item("Add to Collections…", symbol: "square.stack") { collectionPickerOpen = true })
                                         items.append(.item("Refresh Artwork & Info", symbol: "arrow.clockwise") { library.refreshMetadata(for: film) })
                                         if library.canChangeMetadataMatch {
                                             items.append(.item("Match Metadata…", symbol: "magnifyingglass") { metadataMatchOpen = true })
@@ -3143,6 +3145,9 @@ private struct MediaDetailPage: View {
         .ignoresSafeArea(.container, edges: .top)
         .onExitCommand(perform: onBack)
         .background(SwipeBackGestureMonitor(direction: libraryBackSwipe, onBack: onBack).allowsHitTesting(false))
+        .sheet(isPresented: $collectionPickerOpen) {
+            CollectionEditor(library: library, memberKeys: library.collectionKeys(for: isShow ? [film] : versions + [film]), onOpen: { _ in })
+        }
         .sheet(isPresented: $metadataMatchOpen) {
             MetadataMatchSheet(library: library, film: film)
         }
@@ -3212,6 +3217,14 @@ struct Home: View {
     @State private var ratingOpen = false
     @State private var artworkPickerFilm: Film?
     @State private var downloadsOpen = false
+    @State private var collectionsOpen = false
+    @State private var collectionMembershipKeys: Set<String>?
+    @State private var activeCollectionID: UUID?
+
+    private var activeCollection: CustomCollection? {
+        library.collections.items.first { $0.id == activeCollectionID }
+    }
+
     private let offlineDownloads = OfflineDownloads.shared
     @State private var metadataMatchFilm: Film?
     @State private var queueOpen = false
@@ -3608,7 +3621,9 @@ struct Home: View {
     }
 
     private var libraryFilteredFilms: [Film] {
-        allowedFilms.filter { film in
+        let members = activeCollection?.members
+        return allowedFilms.filter { film in
+            if let members, !members.contains(film.collectionKey) { return false }
             let m = library.info[film.id]
 
             // Type
@@ -3781,6 +3796,9 @@ struct Home: View {
                 Label("Download for Offline", systemImage: "arrow.down.circle")
             }
         }
+        Button { collectionMembershipKeys = library.collectionKeys(for: group.episodes) } label: {
+            Label("Add to Collections…", systemImage: "square.stack")
+        }
         Button { library.refreshMetadata(for: film) } label: {
             Label("Refresh Artwork & Info", systemImage: "arrow.clockwise")
         }
@@ -3895,6 +3913,9 @@ struct Home: View {
                             NSWorkspace.shared.activateFileViewerSelecting([film.bdmvRoot ?? film.dvdRoot ?? film.url])
                         })
                     }
+                    items.append(.item("Add to Collections…", symbol: "square.stack") {
+                        collectionMembershipKeys = library.collectionKeys(for: [film])
+                    })
                     items.append(.item("Refresh Artwork & Info", symbol: "arrow.clockwise") { library.refreshMetadata(for: film) })
                     if library.canChangeMetadataMatch {
                         items.append(.item("Match Metadata…", symbol: "magnifyingglass") { metadataMatchFilm = film })
@@ -4540,13 +4561,17 @@ struct Home: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
-                        Text("All Titles").font(.title2.bold())
+                        Text(activeCollection?.name ?? "All Titles").font(.title2.bold())
                         Text("(\(groups.count))").font(.title3).foregroundStyle(.secondary)
                         Spacer()
                         if !library.unreachableServerIDs.isEmpty {
                             Button("Retry Sources", systemImage: "arrow.clockwise", action: library.scan)
                                 .help("Reconnect to unavailable media servers")
                         }
+                        if activeCollection != nil {
+                            Button("All Titles", systemImage: "square.grid.2x2") { activeCollectionID = nil }
+                        }
+                        Button("Collections", systemImage: "square.stack") { collectionsOpen = true }
                         Button("Downloads", systemImage: "arrow.down.circle") { downloadsOpen = true }
                     }
                     .padding(.top, 64)
@@ -4556,7 +4581,7 @@ struct Home: View {
                     if groups.isEmpty {
                         VStack(spacing: 12) {
                             Spacer(minLength: 80)
-                            Text(hasActiveLibraryFilters ? "No titles match your active filters" : "Nothing in your library yet")
+                            Text(hasActiveLibraryFilters ? "No titles match your active filters" : (activeCollection != nil ? "No available titles in this collection" : "Nothing in your library yet"))
                                 .font(.title3)
                                 .foregroundStyle(.secondary)
                             if hasActiveLibraryFilters {
@@ -4880,6 +4905,22 @@ struct Home: View {
                 if detailFilm != nil { detailFilm = nil }
                 if filter == "Home" { filter = "Library" }
             }
+        }
+        .sheet(isPresented: $collectionsOpen) {
+            CollectionEditor(library: library, memberKeys: nil) { id in
+                resetAllLibraryFilters()
+                activeCollectionID = id
+                filter = "Library"
+            }
+        }
+        .sheet(isPresented: Binding(get: { collectionMembershipKeys != nil },
+                                    set: { if !$0 { collectionMembershipKeys = nil } })) {
+            CollectionEditor(library: library, memberKeys: collectionMembershipKeys ?? [], onOpen: { _ in })
+        }
+        .onChange(of: library.activeProfileID) { _, _ in
+            activeCollectionID = nil
+            collectionMembershipKeys = nil
+            collectionsOpen = false
         }
         .sheet(isPresented: $downloadsOpen) {
             OfflineLibrarySheet(library: library, downloads: offlineDownloads)

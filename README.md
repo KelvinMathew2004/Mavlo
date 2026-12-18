@@ -115,6 +115,10 @@ Press **I** while watching to check the source video, decoder, display refresh r
 
 Use **Match Metadata** from a library item’s menu to search TMDB, choose the correct result, or return to automatic matching. Choices are saved per file, so artwork refreshes keep the selected TMDB ID.
 
+## Custom Collections
+
+Choose **Add to Collections** from a title’s menu to create a collection or change membership. Open **Library → Collections** to browse, rename, or delete collections. Collections belong to the current viewer profile. Deleting a collection leaves its titles in the library.
+
 ## Library Backup
 
 In **Settings → Library**, export a backup or merge an existing backup into this library. It includes local folder paths, server addresses without credentials, viewer names and limits, playback settings, pinned TMDB matches, and local watch history. Restore imports newer history and keeps existing server sign-ins and pinned matches. Use **Edit** beside a restored server to sign in again, and reselect folders that require permission.
@@ -182,6 +186,8 @@ swiftc PlaybackShortcuts.swift Tests/PlaybackShortcutsTests.swift -o .build/Play
 .build/PlaybackShortcutsTests
 swiftc PlaybackGestures.swift Tests/PlaybackGesturesTests.swift -o .build/PlaybackGesturesTests
 .build/PlaybackGesturesTests
+swiftc LibraryCollections.swift LibraryBackup.swift Tests/LibraryCollectionsTests.swift -o .build/LibraryCollectionsTests
+.build/LibraryCollectionsTests
 ```
 
 ## Credits

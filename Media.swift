@@ -63,6 +63,18 @@ struct Film: Identifiable, Hashable, Sendable {
         return year
     }
     var key: String { offlineKey ?? SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined() }
+    var collectionKey: String {
+        let identity: String
+        if episode != nil {
+            identity = "show:" + title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else if let server = remoteServerID, let item = remoteItemID {
+            identity = "server:\(server.uuidString):\(item)"
+        } else {
+            return key
+        }
+        return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     var frame: URL { cache.appendingPathComponent(key + ".jpg") }
 
     private static let extraFolderNames: Set<String> = [
