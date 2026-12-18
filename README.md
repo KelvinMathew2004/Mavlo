@@ -20,6 +20,10 @@ Mavlo combines **bit-exact HDMI Dolby Atmos passthrough**, **reference HDR10 / D
 
 ---
 
+## Software Updates
+
+Choose **Mavlo → Check for Updates** and optionally enable daily automatic checks. Only newer stable Apple Silicon GitHub releases with a SHA-256 digest are offered. Before opening a downloaded update, Mavlo checks the digest, the Developer ID signature of the disk image and enclosed app, the expected bundle ID and version, and macOS Gatekeeper’s notarized Developer ID assessment. Quit Mavlo and replace it in Applications using the verified disk image.
+
 ## Quick Start
 
 1. **Add your library:** Press **⌘O** (or drag and drop folders/files onto the window) to import local movies, TV shows, or Blu-ray (`BDMV`) / DVD folders. Standard names like `Movie Title (2024).mkv` or `Show Name S02E04.mkv` match automatically.
@@ -141,6 +145,10 @@ Choose **Download for Offline** in a Plex, Jellyfin, or Emby title’s menu. Ope
 
 When a supported stream is interrupted, Mavlo retries the connection and can reopen the stream near the last playback position. **Retry Sources** in Library refreshes unavailable servers. Mavlo keeps the last successful listing in memory while a server is unavailable.
 
+## Accessibility
+
+The library and playback controls expose labels, selection and watch progress to VoiceOver. Sliders and the playback timeline support accessible adjustment and keyboard focus. Enable **Settings → Controls → Keep Playback Controls Visible** if you prefer the HUD to stay onscreen. Mavlo respects macOS Reduce Motion, Increase Contrast and Reduce Transparency preferences in the library and main playback controls.
+
 ## Optional Services
 
 Configure any of these in **Mavlo → Settings (⌘,) → Accounts**:
@@ -208,6 +216,10 @@ swiftc TheaterSetup.swift Tests/TheaterSetupTests.swift -o .build/TheaterSetupTe
 .build/TheaterSetupTests
 swiftc TheaterSetup.swift CinemaPresets.swift Tests/CinemaPresetsTests.swift -o .build/CinemaPresetsTests
 .build/CinemaPresetsTests
+swiftc AccessibilityValues.swift Tests/AccessibilityValuesTests.swift -o .build/AccessibilityValuesTests
+.build/AccessibilityValuesTests
+swiftc ReleaseUpdateManifest.swift SignedReleaseVerifier.swift Tests/ReleaseUpdateTests.swift -o .build/ReleaseUpdateTests
+.build/ReleaseUpdateTests
 ```
 
 ## Credits

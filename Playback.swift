@@ -8483,6 +8483,8 @@ private struct LiquidScrubber: View {
     let onCommit: (Double) -> Void
 
     @State private var hovering = false
+    @FocusState private var keyboardFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var shown: Double { drag ?? value }
     private var fraction: CGFloat {
@@ -8502,6 +8504,13 @@ private struct LiquidScrubber: View {
                     .position(x: cx, y: trackH / 2)
             }
         }
+    }
+
+    private var accessibleRange: ClosedRange<Double> { 0...max(1, duration.isFinite ? duration : 1) }
+
+    private func adjust(_ direction: Int) {
+        guard duration.isFinite, duration > 0 else { return }
+        onCommit(AccessibilityValues.adjusted(shown, in: accessibleRange, step: 10, direction: direction))
     }
 
     var body: some View {
@@ -8570,9 +8579,24 @@ private struct LiquidScrubber: View {
                         onCommit(target)
                     }
             )
-            .animation(.easeOut(duration: 0.12), value: active)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: active)
         }
         .frame(height: 22)
+        .overlay {
+            if keyboardFocused { RoundedRectangle(cornerRadius: 6).strokeBorder(.white, lineWidth: 1) }
+        }
+        .focusable(duration > 0)
+        .focused($keyboardFocused)
+        .onKeyPress(.leftArrow) { adjust(-1); return .handled }
+        .onKeyPress(.rightArrow) { adjust(1); return .handled }
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { shown.isFinite ? min(accessibleRange.upperBound, max(0, shown)) : 0 },
+                                  set: { onCommit($0) }), in: accessibleRange, step: 1) {
+                Text("Playback position")
+            }
+            .accessibilityValue("\(AccessibilityValues.time(shown)) of \(AccessibilityValues.time(duration))")
+            .disabled(duration <= 0 || !duration.isFinite)
+        }
     }
 }
 
@@ -9034,6 +9058,11 @@ struct Screening: View {
     @AppStorage(PlaybackDoubleClickAction.storageKey) private var playbackDoubleClick = PlaybackDoubleClickAction.fullScreen
     @State private var playbackScroll = PlaybackScrollGesture()
     @ObservedObject var player: Playback
+    @AppStorage("keepPlaybackControlsVisible") private var keepPlaybackControlsVisible = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var accessibilityContrast
+    @State private var voiceOver = NSWorkspace.shared.isVoiceOverEnabled
     private var subSize: Int { player.subtitleFontSize }
     private var subPlacementMode: String { player.subPlacementMode }
     private var subBackdrop: Bool { player.subBackdrop }
@@ -9117,7 +9146,10 @@ struct Screening: View {
         default: return .default
         }
     }
-    private var isHUDShown: Bool { hudVisible || player.paused || drag != nil }
+    private var persistentControls: Bool {
+        keepPlaybackControlsVisible || voiceOver || (NSApp.isFullKeyboardAccessEnabled && !focused)
+    }
+    private var isHUDShown: Bool { hudVisible || player.paused || drag != nil || persistentControls }
     private var activeSubPosition: Double { subPlacementMode == "picture" ? player.subPosPicture : player.subPosScreen }
 
     private var globalSubKey: String {
@@ -9146,11 +9178,11 @@ struct Screening: View {
 
     private func scheduleAutoHide() {
         hideTask?.cancel()
-        guard !player.paused, drag == nil, !controlsHovered, !popoverHovered else { return }
+        guard !persistentControls, !player.paused, drag == nil, !controlsHovered, !popoverHovered else { return }
         hideTask = Task {
             try? await Task.sleep(for: .milliseconds(2500))
             guard !Task.isCancelled else { return }
-            if !player.paused && drag == nil && !controlsHovered && !popoverHovered {
+            if !persistentControls && !player.paused && drag == nil && !controlsHovered && !popoverHovered {
                 dismissPopovers()
                 withAnimation(.smooth(duration: 0.28)) { hudVisible = false }
                 setCursorHidden(true)
@@ -9167,6 +9199,7 @@ struct Screening: View {
     }
 
     private func hideHUD() {
+        guard !persistentControls else { return }
         hideTask?.cancel()
         dismissPopovers()
         withAnimation(.smooth(duration: 0.24)) { hudVisible = false }
@@ -9270,7 +9303,7 @@ struct Screening: View {
                         ),
                         range: -0.50...0.50,
                         step: 0.025,
-                        stops: [0.0]
+                        stops: [0.0], accessibilityTitle: "Audio delay", accessibilityUnit: " seconds"
                     )
                     HStack(spacing: 6) {
                         Button("-50ms") { player.adjustAudioDelay(by: -0.05) }
@@ -9498,7 +9531,7 @@ struct Screening: View {
                         ),
                         range: 22...64,
                         step: 1,
-                        stops: [28]
+                        stops: [28], accessibilityTitle: "Subtitle size", accessibilityUnit: " pt"
                     )
 
                     HStack {
@@ -9743,7 +9776,7 @@ struct Screening: View {
                         Spacer()
                         Text("\(Int((ambientBrightness * 100).rounded()))%").foregroundStyle(.secondary).monospacedDigit()
                     }
-                    LiquidSlider(value: $ambientBrightness, range: 0.15...1.50, stops: [0.75], disabled: !player.ambientEnabled) { val in
+                    LiquidSlider(value: $ambientBrightness, range: 0.15...1.50, stops: [0.75], disabled: !player.ambientEnabled, accessibilityTitle: "Ambient brightness") { val in
                         player.updateAmbient(brightness: val, spread: ambientSpread)
                     }
                 }
@@ -9753,7 +9786,7 @@ struct Screening: View {
                         Spacer()
                         Text("\(Int((ambientSpread * 100).rounded()))%").foregroundStyle(.secondary).monospacedDigit()
                     }
-                    LiquidSlider(value: $ambientSpread, range: 0.25...1.60, stops: [0.95], disabled: !player.ambientEnabled) { val in
+                    LiquidSlider(value: $ambientSpread, range: 0.25...1.60, stops: [0.95], disabled: !player.ambientEnabled, accessibilityTitle: "Ambient spread") { val in
                         player.updateAmbient(brightness: ambientBrightness, spread: val)
                     }
                 }
@@ -9784,19 +9817,19 @@ struct Screening: View {
 
                     HStack(spacing: 8) {
                         Text("Bright").font(.caption).frame(width: 44, alignment: .leading)
-                        LiquidSlider(value: $player.picBrightness, range: -25...25, step: 1, stops: [0], trackHeight: 4) { _ in
+                        LiquidSlider(value: $player.picBrightness, range: -25...25, step: 1, stops: [0], trackHeight: 4, accessibilityTitle: "Picture brightness") { _ in
                             player.applyPictureAdjustments()
                         }
                     }
                     HStack(spacing: 8) {
                         Text("Contrast").font(.caption).frame(width: 44, alignment: .leading)
-                        LiquidSlider(value: $player.picContrast, range: -25...25, step: 1, stops: [0], trackHeight: 4) { _ in
+                        LiquidSlider(value: $player.picContrast, range: -25...25, step: 1, stops: [0], trackHeight: 4, accessibilityTitle: "Picture contrast") { _ in
                             player.applyPictureAdjustments()
                         }
                     }
                     HStack(spacing: 8) {
                         Text("Color").font(.caption).frame(width: 44, alignment: .leading)
-                        LiquidSlider(value: $player.picSaturation, range: -30...30, step: 1, stops: [0], trackHeight: 4) { _ in
+                        LiquidSlider(value: $player.picSaturation, range: -30...30, step: 1, stops: [0], trackHeight: 4, accessibilityTitle: "Picture saturation") { _ in
                             player.applyPictureAdjustments()
                         }
                     }
@@ -9945,13 +9978,13 @@ struct Screening: View {
                         Image(systemName: player.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                             .frame(width: 28, height: 28)
                     }
-                    .help("Mute").accessibilityLabel("Mute").disabled(player.bitstream)
+                    .help(player.muted ? "Unmute" : "Mute").accessibilityLabel(player.muted ? "Unmute" : "Mute").disabled(player.bitstream)
                     LiquidSlider(
                         value: $player.volume,
                         range: 0...((player.inAirPlayVideo || player.spatialAudioMode != .none) ? 100 : 200),
                         stops: [100],
                         trackHeight: 5,
-                        disabled: player.bitstream
+                        disabled: player.bitstream, accessibilityTitle: "Volume", accessibilityUnit: "%"
                     ) { value in
                         player.setVolume(value)
                     }
@@ -9974,7 +10007,7 @@ struct Screening: View {
                         Image(systemName: player.paused ? "play.fill" : "pause.fill")
                             .font(.title)
                             .frame(width: 34, height: 30)
-                    }.help("Play or pause")
+                    }.help("Play or pause").accessibilityLabel(player.paused ? "Play" : "Pause")
                     Button { player.nudgeSeek(by: 10) } label: {
                         Image(systemName: "goforward.10").frame(width: 28, height: 28)
                     }.help("Forward 10 seconds")
@@ -9998,6 +10031,7 @@ struct Screening: View {
                             .frame(width: 28, height: 28)
                     }
                     .help(shortcutHelp("Picture in Picture", for: .pictureInPicture))
+                    .accessibilityLabel(player.inPiP ? "Return from Picture in Picture" : "Picture in Picture")
                     Button { player.surface.window?.toggleFullScreen(nil) } label: {
                         Image(systemName: "rectangle.inset.filled").frame(width: 28, height: 28)
                     }
@@ -10062,6 +10096,11 @@ struct Screening: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 13)
         .frame(maxWidth: 660)
+        .background {
+            if reduceTransparency || accessibilityContrast == .increased {
+                RoundedRectangle(cornerRadius: 22).fill(Color.black.opacity(0.95))
+            }
+        }
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22))
         .overlay(alignment: .top) {
             if let preview = hoverPreview, player.duration > 0 {
@@ -10280,6 +10319,15 @@ struct Screening: View {
             else if player.discMenuActive { player.toggleDiscMenu() }
             else { player.close() }
             return true
+        }
+        if (NSApp.isFullKeyboardAccessEnabled || voiceOver), !key.command, !key.control, !key.option {
+            if key.key == "tab" {
+                showHUD()
+                return false
+            }
+            if !focused, !player.discMenuActive, ["space", "return", "left", "right", "up", "down"].contains(key.key) {
+                return false
+            }
         }
         let bindings = PlaybackShortcuts(data: defaults.data(forKey: PlaybackShortcuts.storageKey) ?? Data())
         let action = bindings.action(for: key)
@@ -11292,7 +11340,7 @@ struct Screening: View {
                                 range: -12...12,
                                 step: 0.5,
                                 stops: [0],
-                                trackHeight: 4
+                                trackHeight: 4, accessibilityTitle: GraphicEQStore.labels[idx] + " equalizer", accessibilityUnit: " dB"
                             )
                             Text(String(format: "%+.1f", player.eqBands[idx]))
                                 .font(.caption.monospacedDigit())
@@ -11372,6 +11420,12 @@ struct Screening: View {
             .onAppear { dialogueSearchOpen = false }
         }
         .focusable().focusEffectDisabled().focused($focused)
+        .transaction { if reduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)) { _ in
+            voiceOver = NSWorkspace.shared.isVoiceOverEnabled
+            if persistentControls { showHUD() }
+        }
+        .onChange(of: keepPlaybackControlsVisible) { _, _ in showHUD() }
         .onContinuousHover { phase in
             if case .active(let point) = phase {
                 if let prev = lastCursor {

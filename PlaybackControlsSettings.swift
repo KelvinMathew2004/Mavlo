@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 struct PlaybackShortcutsSettings: View {
+    @AppStorage("keepPlaybackControlsVisible") private var keepPlaybackControlsVisible = false
     @AppStorage(PlaybackShortcuts.storageKey) private var saved = Data()
     @State private var recording: PlaybackAction?
     @State private var issue: String?
@@ -9,6 +10,11 @@ struct PlaybackShortcutsSettings: View {
     var body: some View {
         let shortcuts = PlaybackShortcuts(data: saved)
         Form {
+            Section("Accessibility") {
+                Toggle("Keep Playback Controls Visible", isOn: $keepPlaybackControlsVisible)
+                Text("VoiceOver also keeps playback controls available. When system keyboard navigation is enabled, Tab moves through controls.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             PlaybackGestureSettings()
             Section {
                 if let recording {

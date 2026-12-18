@@ -120,10 +120,15 @@ struct LiquidSlider: View {
     var stops: [Double] = []
     var trackHeight: CGFloat = 6
     var disabled: Bool = false
+    var accessibilityTitle = "Adjustment"
+    var accessibilityUnit = ""
     var onChange: ((Double) -> Void)? = nil
 
     @State private var hovering = false
     @State private var dragging = false
+    @FocusState private var keyboardFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private var compact: Bool { trackHeight <= 5 }
     private var thumbWidth: CGFloat { compact ? 28 : 34 }
@@ -137,8 +142,14 @@ struct LiquidSlider: View {
         guard !disabled, width > 0 else { return }
         let usable = max(1, width - thumbWidth)
         let ratio = min(1, max(0, Double((x - thumbWidth / 2) / usable)))
-        var next = range.lowerBound + ratio * (range.upperBound - range.lowerBound)
-        if !stops.isEmpty {
+        let next = range.lowerBound + ratio * (range.upperBound - range.lowerBound)
+        commit(next, snap: true)
+    }
+
+    private func commit(_ value: Double, snap: Bool = false) {
+        guard !disabled else { return }
+        var next = value
+        if snap, !stops.isEmpty {
             let snapRadius = (range.upperBound - range.lowerBound) * 0.03
             if let closest = stops.min(by: { abs($0 - next) < abs($1 - next) }),
                abs(closest - next) <= snapRadius {
@@ -149,10 +160,15 @@ struct LiquidSlider: View {
             next = (next / step).rounded() * step
             next = min(range.upperBound, max(range.lowerBound, next))
         }
-        if abs(next - value) > 1e-6 {
-            value = next
+        if abs(next - self.value) > 1e-6 {
+            self.value = next
             onChange?(next)
         }
+    }
+
+    private func adjust(_ direction: Int) {
+        commit(AccessibilityValues.adjusted(value, in: range,
+            step: step ?? max(0.01, (range.upperBound - range.lowerBound) / 100), direction: direction))
     }
 
     var body: some View {
@@ -196,10 +212,27 @@ struct LiquidSlider: View {
                         dragging = false
                     }
             )
-            .animation(.easeOut(duration: 0.12), value: active)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: active)
         }
         .frame(height: compact ? 18 : 22)
         .opacity(disabled ? 0.55 : 1.0)
+        .overlay {
+            if keyboardFocused || contrast == .increased {
+                RoundedRectangle(cornerRadius: 6).strokeBorder(.primary.opacity(keyboardFocused ? 0.9 : 0.65), lineWidth: 1)
+            }
+        }
+        .focusable(!disabled)
+        .focused($keyboardFocused)
+        .onKeyPress(.leftArrow) { adjust(-1); return .handled }
+        .onKeyPress(.rightArrow) { adjust(1); return .handled }
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { value }, set: { commit($0) }), in: range,
+                   step: step ?? max(0.01, (range.upperBound - range.lowerBound) / 100)) {
+                Text(accessibilityTitle)
+            }
+            .accessibilityValue("\(value.formatted(.number.precision(.fractionLength(0...2))))\(accessibilityUnit)")
+            .disabled(disabled)
+        }
     }
 }
 
@@ -941,6 +974,9 @@ private struct LibraryTile: View {
     var onHoverChange: ((Bool) -> Void)? = nil
     let action: () -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var keyboardFocused: Bool
     @State private var hovering = false
 
     private var title: String { hit?.title ?? hit?.name ?? film.title }
@@ -996,10 +1032,10 @@ private struct LibraryTile: View {
                     .overlay {
                         let borderBase = colorScheme == .dark ? Color.white : Color.black
                         RoundedRectangle(cornerRadius: 11)
-                            .strokeBorder(selected ? amber : borderBase.opacity(hovering ? 0.34 : 0.12), lineWidth: selected ? 2 : 1)
+                            .strokeBorder(selected ? amber : borderBase.opacity(keyboardFocused || contrast == .increased ? 0.9 : (hovering ? 0.34 : 0.12)), lineWidth: selected || keyboardFocused ? 2 : 1)
                     }
-                    .scaleEffect(hovering ? 1.02 : 1.0)
-                    .animation(.easeOut(duration: 0.14), value: hovering)
+                    .scaleEffect(hovering && !reduceMotion ? 1.02 : 1.0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
 
                 if showLabels {
                     Text(title)
@@ -1019,7 +1055,10 @@ private struct LibraryTile: View {
         .buttonStyle(.plain)
         .onHover { h in hovering = h; onHoverChange?(h) }
         .help(year.isEmpty ? title : "\(title) (\(year))")
-        .accessibilityLabel(title)
+        .focused($keyboardFocused)
+        .accessibilityLabel([title, year, film.episode != nil ? film.label : "", badgeText ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityValue(AccessibilityValues.progress(progress))
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -1557,14 +1596,14 @@ private struct RatingPopover: View {
                     .frame(width: 30, height: 30)
                     .overlay {
                         HStack(spacing: 0) {
-                            Color.clear
-                                .contentShape(Rectangle())
+                            Button { commit(halfVal) } label: { Color.clear.contentShape(Rectangle()) }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Rate \(halfVal) out of 10")
                                 .onHover { if $0 { hoverRating = halfVal } }
-                                .onTapGesture { commit(halfVal) }
-                            Color.clear
-                                .contentShape(Rectangle())
+                            Button { commit(fullVal) } label: { Color.clear.contentShape(Rectangle()) }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Rate \(fullVal) out of 10")
                                 .onHover { if $0 { hoverRating = fullVal } }
-                                .onTapGesture { commit(fullVal) }
                         }
                     }
                 }
@@ -1943,6 +1982,7 @@ private struct ArtworkPickerSheet: View {
 
 private struct LiquidTileRevealModifier: ViewModifier {
     let isNew: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isAnimating = false
     @State private var revealProgress: CGFloat = 1.15
     @State private var wavePhase: CGFloat = 0.0
@@ -1959,7 +1999,7 @@ private struct LiquidTileRevealModifier: ViewModifier {
             }
         }
         .onAppear {
-            guard isNew else { return }
+            guard isNew, !reduceMotion else { return }
             isAnimating = true
             revealProgress = 0.0
             wavePhase = 0.0
@@ -3234,6 +3274,7 @@ private struct HomeShelfScroller<Featured: View, Row: View>: View {
 
 struct Home: View {
     @ObservedObject var library: Library
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     private var canvasColor: Color {
         colorScheme == .dark ? ink : Color(nsColor: .windowBackgroundColor)
@@ -4122,7 +4163,7 @@ struct Home: View {
                         .matchedGeometryEffect(id: "hero-backdrop-\(heroFilm.id)", in: heroNamespace, properties: .frame)
                     }
 
-                    WinterSnowOverlay(ledgeBox: homeSnowBox, enabled: snowEnabled)
+                    WinterSnowOverlay(ledgeBox: homeSnowBox, enabled: snowEnabled && !reduceMotion)
                 }
             }
             .coordinateSpace(name: "mavloSnowSpace")
@@ -4770,6 +4811,7 @@ struct Home: View {
                 .transition(.identity)
             }
         }
+        .transaction { if reduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
         .asyncImageURLSession(ArtworkRequests.session)
         .navigationTitle("")
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
@@ -5216,7 +5258,7 @@ struct Preferences: View {
                 if !disableAmbient {
                     HStack(spacing: 12) {
                         Text("Brightness")
-                        LiquidSlider(value: $ambientBrightness, range: 0.15...1.50)
+                        LiquidSlider(value: $ambientBrightness, range: 0.15...1.50, accessibilityTitle: "Ambient brightness")
                         Text("\(Int((ambientBrightness * 100).rounded()))%")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -5224,7 +5266,7 @@ struct Preferences: View {
                     }
                     HStack(spacing: 12) {
                         Text("Spread")
-                        LiquidSlider(value: $ambientSpread, range: 0.25...1.60)
+                        LiquidSlider(value: $ambientSpread, range: 0.25...1.60, accessibilityTitle: "Ambient spread")
                         Text("\(Int((ambientSpread * 100).rounded()))%")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -5497,7 +5539,7 @@ struct Preferences: View {
                         ),
                         range: 22...64,
                         step: 1,
-                        stops: [28]
+                        stops: [28], accessibilityTitle: "Subtitle size", accessibilityUnit: " pt"
                     )
                     Text("\(size) pt")
                         .monospacedDigit()
@@ -5512,7 +5554,7 @@ struct Preferences: View {
                         value: activeSubPosBinding,
                         range: 0...100,
                         step: 1,
-                        stops: [subPlacementMode == "picture" ? 4.0 : 5.0]
+                        stops: [subPlacementMode == "picture" ? 4.0 : 5.0], accessibilityTitle: "Subtitle height", accessibilityUnit: "%"
                     )
                     Text("\(Int(activeSubPosPercent.rounded()))%")
                         .monospacedDigit()
@@ -6132,10 +6174,20 @@ final class MavloAppDelegate: NSObject, NSApplicationDelegate {
 struct Mavlo: App {
     @NSApplicationDelegateAdaptor(MavloAppDelegate.self) private var appDelegate
     @StateObject private var library = Library()
+    @StateObject private var releaseUpdater = ReleaseUpdater()
+    @State private var updatesOpen = false
     @State private var splashVisible = true
     @State private var openURLSheetOpen = false
     @State private var streamURLInput = ""
     @Environment(\.scenePhase) private var scenePhase
+
+    private func presentAutomaticUpdateIfPossible() {
+        guard scenePhase == .active, !library.playing, !updatesOpen,
+              UserDefaults.standard.bool(forKey: ReleaseUpdater.automaticKey),
+              releaseUpdater.automaticOffer != nil else { return }
+        releaseUpdater.acknowledgeOffer()
+        updatesOpen = true
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -6158,7 +6210,26 @@ struct Mavlo: App {
                 try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
                 if !library.initialScanDone { library.scan() }
             }
-            .onChange(of: scenePhase) { _, phase in if phase == .active { library.rescanIfNeeded() } }
+            .task {
+                while !Task.isCancelled {
+                    await releaseUpdater.checkIfDue()
+                    try? await Task.sleep(for: .seconds(3600))
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    library.rescanIfNeeded()
+                    Task { await releaseUpdater.checkIfDue() }
+                    presentAutomaticUpdateIfPossible()
+                }
+            }
+            .onChange(of: releaseUpdater.automaticOffer) { _, _ in presentAutomaticUpdateIfPossible() }
+            .onChange(of: library.playing) { _, playing in
+                if !playing { presentAutomaticUpdateIfPossible() }
+            }
+            .sheet(isPresented: $updatesOpen) {
+                ReleaseUpdateView(updater: releaseUpdater)
+            }
             .onContinueUserActivity(CSSearchableItemActionType) { activity in
                 if let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String { library.openFromSpotlight(id: id) }
             }
@@ -6184,6 +6255,12 @@ struct Mavlo: App {
         }
         .defaultSize(width: 1200, height: 780)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    updatesOpen = true
+                    Task { await releaseUpdater.check() }
+                }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Add Movies or Folders…") { library.browse() }.keyboardShortcut("o", modifiers: .command)
                 Button("Open Stream or URL…") { openURLSheetOpen = true }.keyboardShortcut("u", modifiers: .command)

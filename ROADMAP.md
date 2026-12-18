@@ -38,8 +38,9 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Save per-display cinema presets for SDR projection, OLED, and laptop playback.
 - [x] Add playback shortcut editing with conflict detection and a reset action.
 - [x] Add customizable playback gestures with a reset action.
-- [ ] Audit keyboard focus, VoiceOver, high contrast, and projector viewing distance across the library and player.
-- [ ] Add a signed update path for GitHub builds with an opt-in update check.
+- [x] Improve keyboard focus, accessible labels and adjustable playback controls, with reduced-motion and increased-contrast options.
+- [ ] Perform a full hands-on VoiceOver and projector viewing-distance audit.
+- [x] Add opt-in automatic GitHub checks, verified Developer ID disk image downloads, and a user-approved installation path.
 
 ## P2 · Media server and offline reliability
 
