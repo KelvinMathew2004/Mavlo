@@ -16,12 +16,15 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [ ] Test auto and manual PiP resize, return, and close on Retina and non-Retina screens.
 - [ ] Verify DD+ Atmos and TrueHD Atmos on a receiver. Record the source metadata, transport, and receiver indication separately.
 - [ ] Test the Epson playback path with SDR and HDR sources, 23.976/24 fps, display sleep, HDMI reconnect, and dark- and bright-room tone mapping.
-- [ ] Test SDR, HDR10, HLG, and Dolby Vision profile 5, 7, and 8 fixtures. Document any profile-specific fallback.
-- [ ] Add an automated fixture suite for seek, pause, resume, subtitles, variable aspect ratio, and repeated PiP entry.
+- [x] Test generated SDR, HDR10, and HLG source fixtures with the patched libmpv.
+- [ ] Test Dolby Vision profile 5, 7, and 8 fixtures and document any profile-specific fallback.
+- [x] Add an automated libmpv fixture suite for seek, pause, resume, subtitles, and changing aspect ratio.
+- [ ] Automate repeated PiP entry and return with a graphical playback session.
 - [ ] Run the Developer ID release with the provisioning profile and notarization enabled. Install the final DMG on a clean Mac without Homebrew.
 - [ ] Verify SharePlay start, late join, resync, and missing titles on two Apple Accounts. Verify Shazam catalog matching in the same release build.
-- [ ] Record exact bundled dependency versions, license notices, and source links.
-- [ ] Add a user-initiated diagnostic export for failures. Redact file paths and credentials by default.
+- [x] Generate an inventory of bundled dependency versions, installed license notices, and source links during DMG packaging.
+- [ ] Review any incomplete upstream notices before distributing a signed release.
+- [x] Add a user-initiated diagnostic export for failures. Redact file paths and credentials by default.
 
 ## P1 · Library and theater usability
 

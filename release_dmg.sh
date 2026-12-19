@@ -22,6 +22,7 @@ else
 fi
 
 # 1. Build fresh Mavlo.app
+MPV_DIR=${MAVLO_MPV_DIR:-"$PWD/.build/mpv"}
 MAVLO_VERSION="$VERSION" MAVLO_SIGNING_IDENTITY="$SIGN_ID" bash build.sh
 
 STAGE="$(mktemp -d)"
@@ -42,11 +43,14 @@ for tool in ffmpeg ffprobe; do
 done
 
 # 3. Recursively bundle all non-system dylibs & rewrite Mach-O load paths
-python3 - "$APP" <<'PY'
+python3 - "$APP" "$MPV_DIR" <<'PY'
 import glob, os, shutil, subprocess, sys
 from pathlib import Path
 
+from tools.release_notices import write_notices
+
 app = Path(sys.argv[1])
+mpv_root = Path(sys.argv[2]).resolve()
 frameworks = app / "Contents/Frameworks"
 frameworks.mkdir(parents=True, exist_ok=True)
 SYS_PREFIXES = ("/System/", "/usr/lib/")
@@ -98,7 +102,7 @@ def resolve_dep(dep: str, src_origin: Path, extra_rpaths):
 
 roots = [
     (app / "Contents/MacOS/Mavlo", app / "Contents/MacOS/Mavlo", True),
-    (frameworks / "libmpv.2.dylib", Path(".build/mpv/build/libmpv.2.dylib").resolve(), False),
+    (frameworks / "libmpv.2.dylib", (mpv_root / "build/libmpv.2.dylib").resolve(), False),
 ]
 for helper in ("ffmpeg", "ffprobe"):
     hp = app / "Contents/Helpers" / helper
@@ -107,6 +111,7 @@ for helper in ("ffmpeg", "ffprobe"):
         roots.append((hp, real_tool, True))
 
 queue, processed, copied_origin = list(roots), set(), {}
+bundled_origins = {target: origin for target, origin, _ in roots if target.name != "Mavlo"}
 
 while queue:
     target, src_origin, is_exe = queue.pop(0)
@@ -135,6 +140,7 @@ while queue:
             shutil.copy2(real_dep, dst_lib)
             os.chmod(dst_lib, 0o755)
             copied_origin[str(dst_lib)] = real_dep
+            bundled_origins[dst_lib] = real_dep
             queue.append((dst_lib, real_dep, False))
         elif str(dst_lib) not in processed:
             queue.append((dst_lib, copied_origin.get(str(dst_lib), dst_lib), False))
@@ -154,6 +160,7 @@ if leaks:
     print("ERROR: Unbundled external library paths remain:", leaks, file=sys.stderr)
     sys.exit(1)
 print("==> Verified: 0 external /opt/homebrew or /usr/local library references remain.")
+write_notices(app, sorted(bundled_origins.items()), mpv_root, Path("hdmi.patch").resolve())
 PY
 
 # 4. Inside-out code signing

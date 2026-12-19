@@ -6489,6 +6489,19 @@ struct Mavlo: App {
         }
         .defaultSize(width: 1200, height: 780)
         .commands {
+            CommandGroup(after: .help) {
+                Button("Export Playback Diagnostics…") {
+                    let panel = NSSavePanel()
+                    panel.nameFieldStringValue = "Mavlo-Diagnostics.json"
+                    panel.allowedContentTypes = [.json]
+                    guard panel.runModal() == .OK, let url = panel.url else { return }
+                    do {
+                        let data = try DiagnosticExport.report(cache: cache,
+                            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+                        try data.write(to: url, options: .atomic)
+                    } catch { NSApp.presentError(error) }
+                }
+            }
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {
                     updatesOpen = true

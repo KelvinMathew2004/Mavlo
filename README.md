@@ -260,6 +260,16 @@ After building Mavlo with `build.sh`, run `bash Tests/run-server-compatibility.s
 
 The suite compiles the production clients and checks each server’s authenticated catalogue, expired and refreshed credentials, watch-state timestamps and writes, external subtitles, original media bytes, and download progress. It covers distinct library, media-source, part, and subtitle IDs, including multiple renditions. The fixtures validate request and response handling. They do not replace testing against live server versions.
 
+### Playback fixtures
+
+Run `bash Tests/run-playback-fixtures.sh` after building libmpv. The suite generates short synthetic SDR, anamorphic, HDR10, and HLG clips and embedded/external subtitles with FFmpeg. It checks pause, seek, resume, track selection, aspect ratio changes, and color metadata using Mavlo’s patched libmpv, with headless audio and video output. Native display rendering, HDMI bitstream output, and PiP still require separate verification.
+
+### Playback diagnostics and dependencies
+
+Choose **Help → Export Playback Diagnostics…** to save a JSON report of the current playback session and the most recent playback failure. The report includes selected technical measurements and categorized log signals. Movie titles, paths, server addresses, device identities, credentials, and raw log messages are excluded.
+
+The standalone DMG build generates `Contents/Resources/DependencyNotices/manifest.json` inside Mavlo.app. It records the bundled libraries and helpers, installed version or commit, original binary SHA-256, upstream source links, available installed license notices, and the mpv HDMI patch. Packages marked `review_required` need additional notice review before distribution.
+
 ## Credits
 
 Powered by [mpv](https://github.com/mpv-player/mpv), [FFmpeg](https://ffmpeg.org/), [libass](https://github.com/libass/libass), and [libplacebo](https://code.videolan.org/videolan/libplacebo), rendered natively through Apple's Metal, CoreAudio, VideoToolbox, AVKit, and Vision frameworks. Provider trademarks and logos belong to their respective owners.

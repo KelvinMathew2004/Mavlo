@@ -8427,6 +8427,10 @@ final class Playback: ObservableObject {
 
     func close(completed: Bool = false, error: Bool = false) {
         guard !finished else { return }
+        if error {
+            writeLiveStatusSnapshot()
+            DiagnosticExport.captureFailure(cache: cache)
+        }
         finished = true
         resetServerDecision()
         reconnectTask?.cancel()
