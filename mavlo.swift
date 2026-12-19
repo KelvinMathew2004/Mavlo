@@ -6010,19 +6010,14 @@ struct Preferences: View {
                             do { try trakt.disconnect() }
                             catch { self.error = error.localizedDescription }
                         }
-                        Button("Sync History") {
-                            library.syncTraktNow()
-                        }
-                        if library.lastWatchedTraktTitle != nil && !trakt.canRetryCompletion {
-                            Button("Sync Last Watched Title") { library.syncLastWatchedToTrakt() }
-                        }
+
                     } else {
                         Button("Connect Trakt (\(library.activeProfile.name))") {
                             client = client.trimmingCharacters(in: .whitespacesAndNewlines)
                             if save() {
                                 Task {
                                     await trakt.connect(authentication)
-                                    if trakt.connected { library.syncTraktNow() }
+                                    if trakt.connected { await library.syncTraktAutomatically() }
                                 }
                             }
                         }
@@ -6034,9 +6029,7 @@ struct Preferences: View {
                 }
                 if !trakt.watchStatus.isEmpty {
                     Text(trakt.watchStatus).font(.caption).foregroundStyle(.secondary)
-                    if trakt.connected && trakt.canRetryCompletion {
-                        Button("Retry Watched Sync") { trakt.retryCompletion() }
-                    }
+
                 }
                 if !trakt.status.isEmpty {
                     Text(trakt.status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -6467,9 +6460,16 @@ struct Mavlo: App {
                     try? await Task.sleep(for: .seconds(3600))
                 }
             }
+            .task {
+                while !Task.isCancelled {
+                    await library.syncTraktAutomatically()
+                    try? await Task.sleep(for: .seconds(60))
+                }
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     library.rescanIfNeeded()
+                    Task { await library.syncTraktAutomatically() }
                     Task { await releaseUpdater.checkIfDue() }
                     presentAutomaticUpdateIfPossible()
                 }

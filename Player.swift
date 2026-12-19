@@ -1092,25 +1092,20 @@ final class Library: ObservableObject {
         Task { await CloudSyncManager.shared.push(filmKey: conflict.id, record: record) }
     }
 
-    var lastWatchedTraktTitle: Film? {
-        guard let id = defaults.string(forKey: "last"),
-              let film = films.first(where: { $0.id == id }),
-              isWatched(film), isAllowedForActiveProfile(film),
-              privateFoldersUnlocked || !isPrivate(film) else { return nil }
-        return film
-    }
+    private var lastAutomaticTraktPull = Date.distantPast
+    private var automaticTraktSession: UUID?
+    private var traktPullInProgress = false
 
-    func syncLastWatchedToTrakt() {
-        guard let film = lastWatchedTraktTitle else { return }
-        trakt.send(film, info[film.id], event: "stop", progress: 100)
-    }
-
-    /// Manually or automatically pulls watch progress, watched checkmarks, and ratings from Trakt.
-    func syncTraktNow() {
-        let currentFilms = films
-        Task {
-            await syncFromTrakt(library: currentFilms)
-        }
+    func syncTraktAutomatically() async {
+        trakt.flushCompletions()
+        guard trakt.connected, !playing, !traktPullInProgress, !films.isEmpty else { return }
+        let session = trakt.sessionID
+        guard automaticTraktSession != session || Date().timeIntervalSince(lastAutomaticTraktPull) >= 300 else { return }
+        automaticTraktSession = session
+        lastAutomaticTraktPull = Date()
+        traktPullInProgress = true
+        defer { traktPullInProgress = false }
+        await syncFromTrakt(library: films)
     }
 
     private func lookupTraktEntry(for film: Film, in snap: TraktHistorySync.Snapshot) -> TraktHistorySync.Entry? {
@@ -1153,7 +1148,7 @@ final class Library: ObservableObject {
         let shouldAdoptProgress = localTS <= 0 || entry.updatedAt > localTS + 5.0 || (localProg <= 0.5 && (entry.progress != nil || entry.watched))
 
         let continuityDate = activeProfileID == "default" ? cloudRecords[continuityKey(film)]?.updatedAt ?? 0 : 0
-        if !hasIndependentProgress(film), !hasPendingWatchState(film), shouldAdoptProgress,
+        if !hasIndependentProgress(film), !hasPendingWatchState(film), !trakt.hasPendingCompletion(for: film), shouldAdoptProgress,
            continuityDate <= 0 || entry.updatedAt > continuityDate {
             if let p = entry.progress, p > 0.5 && p < 95.0 {
                 progress[film.id] = p
@@ -1477,6 +1472,7 @@ final class Library: ObservableObject {
     }
 
     func resetProgress(for film: Film) {
+        trakt.cancelPendingCompletion(for: film)
         progress[film.id] = 0
         defaults.removeObject(forKey: pKey("resume.", film.key))
         defaults.removeObject(forKey: pKey("watched.", film.key))

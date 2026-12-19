@@ -92,7 +92,8 @@ struct APIError: LocalizedError {
 
 @MainActor
 final class Trakt: ObservableObject {
-    static let redirectURI = "defuse://oauth/trakt"
+    private static let callbackScheme = "mavlo"
+    static let redirectURI = "\(callbackScheme)://oauth/trakt"
     @Published var status = ""
     @Published var connecting = false
     @Published var connected = false
@@ -107,7 +108,9 @@ final class Trakt: ObservableObject {
         pending?.cancel()
         pending = nil
         watchStatus = ""
-        failedCompletion = nil
+        completionTask?.cancel()
+        completionTask = nil
+        nextCompletionRetry = .distantPast
         refreshTask?.cancel()
         refreshTask = nil
     }
@@ -121,13 +124,102 @@ final class Trakt: ObservableObject {
         var errorDescription: String? { "Trakt returned HTTP \(code) for \(path)." }
     }
 
-    private var failedCompletion: (film: Film, match: Match?)?
-    var canRetryCompletion: Bool { failedCompletion != nil }
+    private static let completionKey = "traktPendingCompletions.v1"
+    private var completions: TraktCompletionQueue = {
+        guard let data = defaults.data(forKey: completionKey),
+              let queue = try? JSONDecoder().decode(TraktCompletionQueue.self, from: data) else {
+            return TraktCompletionQueue()
+        }
+        return queue
+    }()
+    private var completionTask: Task<Void, Never>?
+    private var nextCompletionRetry = Date.distantPast
 
-    func retryCompletion() {
-        guard let failedCompletion else { return }
-        send(failedCompletion.film, failedCompletion.match, event: "stop", progress: 100)
+    private func persistCompletions() {
+        if let data = try? JSONEncoder().encode(completions) {
+            defaults.set(data, forKey: Self.completionKey)
+        }
     }
+
+    func hasPendingCompletion(for film: Film) -> Bool {
+        completions.pending(for: activeProfileID).contains { $0.mediaKey == film.key }
+    }
+
+    func cancelPendingCompletion(for film: Film) {
+        completions.remove(profile: activeProfileID, mediaKey: film.key)
+        persistCompletions()
+    }
+
+    private func enqueueCompletion(_ film: Film, _ match: Match?) {
+        let date = film.episode == nil ? match?.release_date : match?.first_air_date
+        completions.enqueue(TraktCompletion(profile: activeProfileID, mediaKey: film.key,
+            title: match?.title ?? match?.name ?? film.title,
+            year: Int(String((date ?? film.year).prefix(4))),
+            tmdbID: match?.id ?? (film.episode == nil ? film.remoteTMDBID : nil),
+            season: film.season, episode: film.episode))
+        persistCompletions()
+        watchStatus = connected ? "Watched in Mavlo. Syncing to Trakt…" : "Watched in Mavlo. Will sync when Trakt connects."
+        flushCompletions()
+    }
+
+    func flushCompletions() {
+        guard connected, !client.isEmpty, completionTask == nil, Date() >= nextCompletionRetry,
+              !completions.pending(for: activeProfileID).isEmpty else { return }
+        let session = sessionID
+        let identifier = client
+        let profile = activeProfileID
+        let previous = pending
+        let task = Task { [weak self] in
+            await previous?.value
+            guard let self, self.sessionID == session, self.activeProfileID == profile, !Task.isCancelled else { return }
+            defer { if self.sessionID == session { self.completionTask = nil } }
+            for record in self.completions.pending(for: profile) {
+                guard self.sessionID == session, self.connected, self.client == identifier, !Task.isCancelled else { return }
+                guard self.completions.pending(for: profile).contains(where: { $0.id == record.id }) else { continue }
+                do {
+                    // Recent completions end the current scrobble. Older offline viewings retain their date.
+                    let deferred = Date().timeIntervalSince(record.watchedAt) > 600
+                    let path = deferred ? "sync/history" : "scrobble/stop"
+                    let alreadyRecorded = deferred
+                        ? try await self.completionAlreadyRecorded(record, session: session, identifier: identifier)
+                        : false
+                    let response = alreadyRecorded ? [:] : try await self.postPlayback(path,
+                        body: deferred ? record.historyBody : record.scrobbleBody,
+                        session: session, identifier: identifier, completion: !deferred)
+                    guard self.sessionID == session, self.client == identifier, !Task.isCancelled else { return }
+                    if let missing = response["not_found"] as? JSON,
+                       missing.values.contains(where: { ($0 as? [Any])?.isEmpty == false }) {
+                        throw APIError(message: "Trakt couldn’t match this title.")
+                    }
+                    if deferred {
+                        let added = response["added"] as? JSON ?? [:]
+                        let kind = record.episode == nil ? "movies" : "episodes"
+                        guard alreadyRecorded || (added[kind] as? Int ?? 0) > 0 else {
+                            throw APIError(message: "Trakt did not confirm the saved history entry.")
+                        }
+                    } else if !TraktPlaybackPolicy.confirmedCompletion(action: response["action"] as? String) {
+                        throw APIError(message: "Trakt did not confirm the completed viewing.")
+                    }
+                    self.completions.acknowledge(record.id)
+                    self.persistCompletions()
+                    let remaining = self.completions.pending(for: profile).count
+                    self.watchStatus = remaining == 0
+                        ? "Watched on Trakt · " + record.title
+                        : "\(remaining) viewing(s) waiting to sync to Trakt."
+                } catch {
+                    guard self.sessionID == session, !Task.isCancelled else { return }
+                    self.nextCompletionRetry = Date().addingTimeInterval(60)
+                    self.watchStatus = "Watched in Mavlo. Trakt sync pending. " + error.localizedDescription
+                    // A title with mismatched metadata should not hold up the next completed title.
+                    if error is APIError { continue }
+                    break
+                }
+            }
+        }
+        completionTask = task
+        pending = task
+    }
+
     private var client: String { defaults.string(forKey: "client") ?? "" }
 
     var oauthAccountKey: String {
@@ -160,6 +252,7 @@ final class Trakt: ObservableObject {
 
     func refreshConnectionState() {
         connected = activeProfileID != "guest" && !Vault.read(oauthAccountKey).isEmpty
+        if connected { flushCompletions() }
     }
 
     func disconnect() throws {
@@ -221,10 +314,10 @@ final class Trakt: ObservableObject {
             URLQueryItem(name: "code_challenge_method", value: "S256")
         ]
         do {
-            let url = try await browser.authenticate(using: login.url!, callback: .customScheme("defuse"), additionalHeaderFields: [:])
+            let url = try await browser.authenticate(using: login.url!, callback: .customScheme(Self.callbackScheme), additionalHeaderFields: [:])
             guard sessionID == session, client == identifier else { return }
             guard let callback = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                  callback.host == "oauth", callback.path == "/trakt",
+                  callback.scheme == Self.callbackScheme, callback.host == "oauth", callback.path == "/trakt",
                   callback.queryItems?.first(where: { $0.name == "state" })?.value == state,
                   let code = callback.queryItems?.first(where: { $0.name == "code" })?.value,
                   client == identifier else {
@@ -240,6 +333,8 @@ final class Trakt: ObservableObject {
             guard sessionID == session, client == identifier else { return }
             try store(result)
             status = "Connected to Trakt"
+            nextCompletionRetry = .distantPast
+            flushCompletions()
         } catch {
             if sessionID == session { status = error.localizedDescription }
         }
@@ -312,6 +407,36 @@ final class Trakt: ObservableObject {
         return ids
     }
 
+    private func completionAlreadyRecorded(_ record: TraktCompletion, session: UUID, identifier: String) async throws -> Bool {
+        let formatter = ISO8601DateFormatter()
+        for page in 1...100 {
+            guard sessionID == session, client == identifier, !Task.isCancelled else { throw CancellationError() }
+            let token = try await access()
+            guard sessionID == session, client == identifier, !Task.isCancelled else { throw CancellationError() }
+            let kind = record.episode == nil ? "movies" : "episodes"
+            var url = URLComponents(string: "https://api.trakt.tv/sync/history/" + kind)!
+            url.queryItems = [
+                URLQueryItem(name: "start_at", value: formatter.string(from: record.watchedAt.addingTimeInterval(-2))),
+                URLQueryItem(name: "end_at", value: formatter.string(from: record.watchedAt.addingTimeInterval(600))),
+                URLQueryItem(name: "page", value: String(page)),
+                URLQueryItem(name: "limit", value: "100")
+            ]
+            var request = URLRequest(url: url.url!, timeoutInterval: 15)
+            request.setValue("2", forHTTPHeaderField: "trakt-api-version")
+            request.setValue(identifier, forHTTPHeaderField: "trakt-api-key")
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let entries = try? JSONSerialization.jsonObject(with: data) as? [JSON] else {
+                throw APIError(message: "Could not verify Trakt history for the queued viewing.")
+            }
+            if entries.contains(where: record.matchesHistory) { return true }
+            let pageCount = Int(http.value(forHTTPHeaderField: "X-Pagination-Page-Count") ?? "") ?? 1
+            if entries.isEmpty || page >= pageCount { return false }
+        }
+        throw APIError(message: "Could not finish checking Trakt history.")
+    }
+
     private func postPlayback(_ path: String, body: JSON, session: UUID, identifier: String,
                               completion: Bool) async throws -> JSON {
         var refresh = false
@@ -346,13 +471,11 @@ final class Trakt: ObservableObject {
     func send(_ film: Film, _ match: Match?, event: String, progress: Double = 0, rating: Int? = nil) {
         guard activeProfileID != "guest" else { return }
         let completion = rating == nil && event == "stop" && progress.isFinite && progress >= 100
-        guard connected, !client.isEmpty else {
-            if completion {
-                watchStatus = "Watched in Mavlo. Connect Trakt to sync this viewing."
-                failedCompletion = (film, match)
-            }
+        if completion {
+            enqueueCompletion(film, match)
             return
         }
+        guard connected, !client.isEmpty else { return }
         let clampedProgress = TraktPlaybackPolicy.normalizedProgress(progress)
         let session = sessionID
         let identifier = client
@@ -389,25 +512,12 @@ final class Trakt: ObservableObject {
                    missing.values.contains(where: { ($0 as? [Any])?.isEmpty == false }) {
                     throw APIError(message: "Trakt couldn’t match this title. Check its metadata match.")
                 }
-                if completion {
-                    guard TraktPlaybackPolicy.confirmedCompletion(action: response["action"] as? String) else {
-                        throw APIError(message: "Trakt did not confirm the completed viewing.")
-                    }
-                    if failedCompletion?.film.id == film.id { failedCompletion = nil }
-                    watchStatus = "Watched on Trakt · " + film.title
-                } else {
-                    status = rating == nil
-                        ? "Trakt · " + (response["action"] as? String ?? event)
-                        : "Rating synced to Trakt"
-                }
+                status = rating == nil
+                    ? "Trakt · " + (response["action"] as? String ?? event)
+                    : "Rating synced to Trakt"
             } catch {
                 guard sessionID == session, client == identifier, !Task.isCancelled else { return }
-                if completion {
-                    failedCompletion = (film, match)
-                    watchStatus = "Watched in Mavlo. Trakt sync failed. " + error.localizedDescription
-                } else {
-                    status = error.localizedDescription
-                }
+                status = error.localizedDescription
             }
         }
     }

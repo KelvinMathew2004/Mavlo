@@ -272,7 +272,7 @@ Choose **Help → Play Audio Sync Test**. Open the player’s audio controls and
 
 ### Trakt watch tracking
 
-Mavlo sends a completed viewing at a named credits chapter, a detected credits segment, or natural playback end. Pausing or leaving a title early saves progress. **Settings → Accounts → Trakt** shows when Trakt confirms a viewing. **Retry Watched Sync** retries a failed viewing during the current app session. After reconnecting, **Sync Last Watched Title** can send the last completed local viewing.
+Mavlo sends a completed viewing at a named credits chapter, a detected credits segment, or natural playback end. Pausing or leaving a title early saves progress. **Settings → Accounts → Trakt** shows when Trakt confirms a viewing. Completed viewings are queued on disk and sync automatically when connected, including after relaunch or reconnecting. History refreshes in the background.
 
 ### Playback diagnostics and dependencies
 
