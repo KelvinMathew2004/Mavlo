@@ -5936,6 +5936,27 @@ struct Preferences: View {
                     Button("Sync Now") { library.syncCloudNow() }
                         .disabled(!enableCloudSync)
                 }
+                ForEach(library.cloudConflicts) { conflict in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(conflict.title).font(.headline)
+                        Text("Choose which watch state to keep.").font(.caption).foregroundStyle(.secondary)
+                        ForEach(conflict.candidates, id: \.identity) { record in
+                            Button {
+                                library.resolveCloudConflict(conflict, using: record)
+                            } label: {
+                                let location = conflict.localIdentity == record.identity ? "This Mac" : "Other Mac"
+                                let status = record.watched ? "Watched" : "\(Int(record.progress))% watched"
+                                HStack {
+                                    Text(location + " · " + status)
+                                    Spacer()
+                                    Text(Date(timeIntervalSinceReferenceDate: record.updatedAt), style: .relative)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .disabled(!enableCloudSync || library.playing)
+                        }
+                    }
+                }
             } header: {
                 Text("iCloud Sync")
             } footer: {

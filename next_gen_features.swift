@@ -1762,6 +1762,10 @@ final class CouchRemoteServer: ObservableObject {
     @Published private(set) var isRunning = false
     @Published private(set) var urlString = ""
     @Published private(set) var qrImage: NSImage?
+    @Published private(set) var connectedClients = 0
+    @Published private(set) var sessionStatus = "Remote stopped"
+    private var presence = CouchRemotePresence()
+    private var presenceTask: Task<Void, Never>?
 
     var stateProvider: (() -> StateSnapshot)?
     var onCommand: ((String, String?) -> Void)?
@@ -1808,22 +1812,34 @@ final class CouchRemoteServer: ObservableObject {
     }
 
     func start() {
-        guard !isRunning else { return }
+        guard listener == nil else { return }
+        guard let ip = Self.lanIPv4() else {
+            sessionStatus = "No local network connection"
+            return
+        }
+        sessionStatus = "Starting remote…"
         token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        guard let l = try? NWListener(using: params, on: .any) else { return }
+        guard let l = try? NWListener(using: params, on: .any) else {
+            token = ""
+            sessionStatus = "Unable to start remote"
+            return
+        }
+        listener = l
         l.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.listener === l else { return }
                 if case .ready = state, let port = l.port?.rawValue {
-                    let ip = Self.lanIPv4() ?? "127.0.0.1"
                     let url = "http://\(ip):\(port)/?t=\(self.token)"
                     self.urlString = url
                     self.qrImage = Self.generateQR(for: url)
                     self.isRunning = true
+                    self.sessionStatus = "Waiting for a controller"
+                    self.monitorPresence()
                 } else if case .failed = state {
                     self.stop()
+                    self.sessionStatus = "Unable to start remote"
                 }
             }
         }
@@ -1831,11 +1847,17 @@ final class CouchRemoteServer: ObservableObject {
             self?.handleConnection(conn)
         }
         l.start(queue: queue)
-        listener = l
     }
 
     func stop() {
+        presenceTask?.cancel()
+        presenceTask = nil
+        presence.reset()
+        connectedClients = 0
+        sessionStatus = "Remote stopped"
         token = ""
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
         listener?.cancel()
         listener = nil
         isRunning = false
@@ -1843,31 +1865,58 @@ final class CouchRemoteServer: ObservableObject {
         qrImage = nil
     }
 
+    private func monitorPresence() {
+        presenceTask?.cancel()
+        presenceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, !Task.isCancelled, isRunning else { return }
+                presence.prune()
+                updatePresenceStatus()
+            }
+        }
+    }
+
+    private func updatePresenceStatus() {
+        let count = presence.count
+        let status = count == 0 ? "Waiting for a controller" :
+            (count == 1 ? "1 controller connected" : "\(count) controllers connected")
+        if connectedClients != count { connectedClients = count }
+        if sessionStatus != status { sessionStatus = status }
+    }
+
     nonisolated private func handleConnection(_ conn: NWConnection) {
         conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
-            guard let self, let data, let raw = String(data: data, encoding: .utf8),
-                  let reqLine = raw.components(separatedBy: "\r\n").first else {
-                conn.cancel()
+        receiveRemoteHeader(conn, accumulated: Data())
+    }
+
+    nonisolated private func receiveRemoteHeader(_ conn: NWConnection, accumulated: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: CouchRemoteRequest.maximumHeaderBytes) { [weak self] data, _, complete, error in
+            guard let self, error == nil else { conn.cancel(); return }
+            var buffer = accumulated
+            if let data { buffer.append(data) }
+            guard buffer.count <= CouchRemoteRequest.maximumHeaderBytes else { conn.cancel(); return }
+            guard buffer.range(of: Data("\r\n\r\n".utf8)) != nil else {
+                if complete { conn.cancel() }
+                else { self.receiveRemoteHeader(conn, accumulated: buffer) }
                 return
             }
-            let parts = reqLine.split(separator: " ")
-            guard parts.count >= 2 else { conn.cancel(); return }
-            let target = String(parts[1])
-            let comps = URLComponents(string: "http://localhost" + target)
-            let path = comps?.path ?? "/"
-            let items = comps?.queryItems ?? []
-            let query = Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
-
+            guard let request = CouchRemoteRequest(buffer) else { conn.cancel(); return }
+            let path = request.path
+            let query = request.query
             Task { @MainActor [weak self] in
                 guard let self else { conn.cancel(); return }
-                guard query.count == items.count else {
-                    self.sendResponse(status: "400 Bad Request", contentType: "text/plain", body: Data(), on: conn)
-                    return
-                }
                 guard !self.token.isEmpty, query["t"] == self.token else {
                     self.sendResponse(status: "403 Forbidden", contentType: "text/plain", body: Data("Scan the QR code in Mavlo to pair.".utf8), on: conn)
                     return
+                }
+                guard request.allowedMethod else {
+                    self.sendResponse(status: "405 Method Not Allowed", contentType: "text/plain", body: Data(), on: conn)
+                    return
+                }
+                if path == "/api/state" || path == "/api/cmd" {
+                    self.presence.touch(request.clientID)
+                    self.updatePresenceStatus()
                 }
                 if path == "/" {
                     self.sendResponse(status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(Self.remoteHTML(token: self.token).utf8), on: conn)
@@ -1876,9 +1925,11 @@ final class CouchRemoteServer: ObservableObject {
                     let body = (try? JSONEncoder().encode(snap)) ?? Data("{}".utf8)
                     self.sendResponse(status: "200 OK", contentType: "application/json", body: body, on: conn)
                 } else if path == "/api/cmd" {
-                    if let action = query["a"], !action.isEmpty {
-                        self.onCommand?(action, query["v"])
+                    guard request.commandIsValid, let action = query["a"], action != "listen" else {
+                        self.sendResponse(status: "400 Bad Request", contentType: "text/plain", body: Data(), on: conn)
+                        return
                     }
+                    self.onCommand?(action, query["v"])
                     self.sendResponse(status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8), on: conn)
                 } else {
                     self.sendResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Not Found".utf8), on: conn)
@@ -1900,7 +1951,7 @@ final class CouchRemoteServer: ObservableObject {
 
     private static func remoteHTML(token: String) -> String {
         """
-        <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+        <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
         <meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><title>Mavlo Remote</title>
         <style>
         *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",sans-serif}
@@ -1923,11 +1974,16 @@ final class CouchRemoteServer: ObservableObject {
         .chip{padding:12px 6px;font-size:12.5px;border-radius:16px}
         .chip.on{border-color:rgba(255,140,26,.78);background:rgba(255,132,16,.20)}
         #skip{display:none;width:100%;margin-top:12px;padding:12px;background:linear-gradient(135deg,#ec4d00,#ff9320);border:none;font-size:14px}
+        :focus-visible{outline:3px solid #ff942b;outline-offset:4px}
+        button:disabled,input:disabled{opacity:.48;cursor:default}
+        .connection-status{font-size:13px;text-align:center;padding:6px 12px;color:#fff}
+        @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
         </style></head><body>
+        <div class="connection-status" id="connectionStatus" role="status" aria-live="polite">Connecting…</div>
         <div class="brand"><div class="brand-left"><span class="dot"></span>Mavlo</div><div class="pill-live" id="spd">1×</div></div>
         <div class="glass">
           <h1 id="title">Now Playing</h1>
-          <input id="scrub" type="range" min="0" max="100" value="0" step="1">
+          <input id="scrub" aria-label="Seek" type="range" min="0" max="100" value="0" step="1">
           <div class="meta"><span id="t0">0:00</span><span id="t1">-0:00</span></div>
           <button id="skip" onclick="cmd('skip')">Skip</button>
         </div>
@@ -1940,7 +1996,7 @@ final class CouchRemoteServer: ObservableObject {
         </div>
         <div class="glass">
           <div class="meta"><span>Volume</span><span id="vl">100%</span></div>
-          <input id="vol" type="range" min="0" max="150" value="100" step="1">
+          <input id="vol" aria-label="Volume" type="range" min="0" max="150" value="100" step="1">
           <div class="grid">
             <button class="chip" id="muteb" onclick="cmd('mute')">Mute</button>
             <button class="chip" id="subb" onclick="cmd('sub')">Subs</button>
@@ -1952,21 +2008,40 @@ final class CouchRemoteServer: ObservableObject {
         const T="\(token)";let drag=false,vdrag=false,dur=0;
         const fmt=s=>{s=Math.max(0,Math.floor(s));const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),x=s%60;return h?h+":"+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0"):m+":"+String(x).padStart(2,"0")};
         const paintRange=el=>{const pct=Math.max(0,Math.min(100,((el.value-el.min)/(Math.max(1,el.max-el.min)))*100));el.style.background=`linear-gradient(90deg,#f56205 0%,#ff9e24 ${pct}%,rgba(255,255,255,.15) ${pct}%)`};
-        const cmd=(a,v)=>fetch(`/api/cmd?t=${T}&a=${a}${v!==undefined?"&v="+encodeURIComponent(v):""}`,{method:"POST"}).then(()=>setTimeout(poll,110));
+        const C=(()=>{try{let id=sessionStorage.getItem("mavloRemoteClient");if(!id){id=Math.random().toString(36).slice(2)+Date.now().toString(36);sessionStorage.setItem("mavloRemoteClient",id)}return id}catch(e){return Math.random().toString(36).slice(2)}})();
+        let connected=false,polling=false,passThrough=false;
+        const status=document.getElementById("connectionStatus");
+        function connection(ok,message){
+          const changed=status.textContent!==message;connected=ok;if(changed)status.textContent=message;
+          document.querySelectorAll("button,input[type=range]").forEach(el=>el.disabled=!ok||(el.id==="vol"&&passThrough));
+        }
+        async function remoteFetch(path,options={}){
+          const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),4500);
+          try{return await fetch(path,{...options,cache:"no-store",signal:controller.signal})}finally{clearTimeout(timeout)}
+        }
+        const cmd=async(a,v)=>{
+          if(!connected)return;
+          try{const response=await remoteFetch(`/api/cmd?t=${T}&c=${C}&a=${a}${v!==undefined?"&v="+encodeURIComponent(v):""}`,{method:"POST"});
+          if(!response.ok){connection(false,response.status===403?"Pair again using the Mac QR code":"Command failed. Reconnecting…");return}
+          setTimeout(poll,110)}catch(e){connection(false,"Connection lost. Reconnecting…")}
+        };
         const sc=document.getElementById("scrub"),vo=document.getElementById("vol");
         sc.oninput=()=>{drag=true;paintRange(sc);document.getElementById("t0").textContent=fmt(sc.value);document.getElementById("t1").textContent="-"+fmt(Math.max(0,dur-sc.value))};
         sc.onchange=()=>{drag=false;cmd("seekTo",sc.value)};
         vo.oninput=()=>{vdrag=true;paintRange(vo);document.getElementById("vl").textContent=vo.value+"%"};
         vo.onchange=()=>{vdrag=false;cmd("vol",vo.value)};
-        async function poll(){try{const r=await fetch(`/api/state?t=${T}`);if(!r.ok)return;const d=await r.json();dur=d.duration||0;
+        async function poll(){if(polling)return;polling=true;try{const r=await remoteFetch(`/api/state?t=${T}&c=${C}`);if(!r.ok){connection(false,r.status===403?"Pair again using the Mac QR code":"Remote unavailable. Reconnecting…");return}const d=await r.json();dur=d.duration||0;
+        passThrough=!!d.bitstream;connection(true,d.paused?"Connected · Paused":"Connected · Playing");document.getElementById("pp").setAttribute("aria-label",d.paused?"Play":"Pause");
         document.getElementById("title").textContent=d.title||"Mavlo";document.getElementById("pp").textContent=d.paused?"▶":"❚❚";
         document.getElementById("spd").textContent=(d.speed&&Math.abs(d.speed-1)>0.01?Number(d.speed.toFixed(2))+"×":"Live");
         if(!drag&&dur>0){sc.max=Math.floor(dur);sc.value=Math.floor(d.time||0);paintRange(sc);document.getElementById("t0").textContent=fmt(d.time||0);document.getElementById("t1").textContent="-"+fmt(Math.max(0,dur-(d.time||0)))}
         if(!vdrag){vo.disabled=!!d.bitstream;vo.value=Math.round(d.volume||0);paintRange(vo);document.getElementById("vl").textContent=d.bitstream?"HDMI":(d.muted?"Muted":Math.round(d.volume||0)+"%")}
         document.getElementById("subb").classList.toggle("on",!!d.subsVisible);
+        document.getElementById("subb").setAttribute("aria-pressed",String(!!d.subsVisible));
         document.getElementById("muteb").classList.toggle("on",!!d.muted);
-        const sk=document.getElementById("skip");if(d.skipLabel){sk.style.display="block";sk.textContent=d.skipLabel}else{sk.style.display="none"}}catch(e){}}
-        poll();setInterval(poll,1000);
+        document.getElementById("muteb").setAttribute("aria-pressed",String(!!d.muted));
+        const sk=document.getElementById("skip");if(d.skipLabel){sk.style.display="block";sk.textContent=d.skipLabel}else{sk.style.display="none"}}catch(e){connection(false,"Connection lost. Reconnecting…")}finally{polling=false}}
+        connection(false,"Connecting…");poll();setInterval(poll,1000);
         </script></body></html>
         """
     }

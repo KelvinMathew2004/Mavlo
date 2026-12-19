@@ -59,7 +59,9 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 
 ## P3 · Companion experiences
 
-- [ ] Improve continuity across Macs, including watch progress and explicit conflict resolution.
-- [ ] Refine the existing couch remote with clearer session status and accessible controls.
+- [x] Improve continuity across Macs, including stable watch-progress identities and explicit conflict resolution.
+- [ ] Verify iCloud continuity with two signed-in Macs and simultaneous offline edits.
+- [x] Refine the existing couch remote with clearer session status and accessible controls.
+- [ ] Verify couch remote controls and accessibility on a physical iPhone.
 - [ ] Prototype an Apple TV client, then evaluate iPad and iPhone.
 - [ ] Explore an extension interface for subtitle and metadata providers after core APIs stabilize.

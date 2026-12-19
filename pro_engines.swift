@@ -1876,15 +1876,6 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
 // MARK: - 7. CloudKit Private Database + Zero-Entitlement iCloud Drive Sync
 
-struct CloudFilmRecord: Codable, Sendable {
-    var progress: Double
-    var watched: Bool
-    var rating: Int
-    var audioDelay: Double
-    var subDelay: Double
-    var updatedAt: TimeInterval
-}
-
 actor CloudSyncManager {
     static let shared = CloudSyncManager()
 
@@ -1925,59 +1916,93 @@ actor CloudSyncManager {
         return "Local Only"
     }
 
+    private let deviceID: String = {
+        let key = "continuityDeviceID"
+        if let existing = UserDefaults.standard.string(forKey: key), UUID(uuidString: existing) != nil { return existing }
+        let value = UUID().uuidString
+        UserDefaults.standard.set(value, forKey: key)
+        return value
+    }()
+
+    private var continuityDirectory: URL? {
+        guard let legacy = iCloudDriveFile else { return nil }
+        let directory = legacy.deletingLastPathComponent().appendingPathComponent("Continuity", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            return directory
+        } catch { return nil }
+    }
+
+    private func cloudRecord(_ ck: CKRecord) -> CloudFilmRecord {
+        if let data = ck["continuityData"] as? Data,
+           let record = try? JSONDecoder().decode(CloudFilmRecord.self, from: data) { return record }
+        return CloudFilmRecord(progress: ck["progress"] as? Double ?? 0,
+                               watched: (ck["watched"] as? Int ?? 0) != 0,
+                               rating: ck["rating"] as? Int ?? 0,
+                               audioDelay: ck["audioDelay"] as? Double ?? 0,
+                               subDelay: ck["subDelay"] as? Double ?? 0,
+                               updatedAt: ck["updatedAt"] as? TimeInterval ?? 0)
+    }
+
     func push(filmKey: String, record: CloudFilmRecord) async {
-        if let file = iCloudDriveFile {
-            var store = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: CloudFilmRecord].self, from: $0) } ?? [:]
-            if (store[filmKey]?.updatedAt ?? 0) <= record.updatedAt {
-                store[filmKey] = record
-                if let encoded = try? JSONEncoder().encode(store) {
-                    try? encoded.write(to: file, options: .atomic)
-                }
-            }
+        guard record.isValid else { return }
+        if let directory = continuityDirectory {
+            CloudContinuityFiles(directory: directory).publish(record, key: filmKey, deviceID: deviceID)
         }
 
         if hasCloudKitEntitlement {
             let db = CKContainer.default().privateCloudDatabase
-            let recID = CKRecord.ID(recordName: "film-\(filmKey)")
-            let ckRecord = (try? await db.record(for: recID)) ?? CKRecord(recordType: "DefuseFilmState", recordID: recID)
+            let id = CKRecord.ID(recordName: "film-\(filmKey)")
+            let ckRecord: CKRecord
+            do {
+                ckRecord = try await db.record(for: id)
+                let prior = cloudRecord(ckRecord)
+                guard prior.identity != record.identity,
+                      prior.sameState(as: record) || CloudContinuity.heads([prior, record]).allSatisfy({ $0.identity == record.identity }) else { return }
+            } catch let error as CKError where error.code == .unknownItem {
+                ckRecord = CKRecord(recordType: "DefuseFilmState", recordID: id)
+            } catch { return }
             ckRecord["progress"] = record.progress as CKRecordValue
             ckRecord["watched"] = (record.watched ? 1 : 0) as CKRecordValue
             ckRecord["rating"] = record.rating as CKRecordValue
             ckRecord["audioDelay"] = record.audioDelay as CKRecordValue
             ckRecord["subDelay"] = record.subDelay as CKRecordValue
             ckRecord["updatedAt"] = record.updatedAt as CKRecordValue
-            _ = try? await db.save(ckRecord)
+            if let data = try? JSONEncoder().encode(record) { ckRecord["continuityData"] = data as CKRecordValue }
+            // CloudKit's record change tag rejects concurrent writes; the local journal
+            // retains the change so the next pull can surface the conflict.
+            do { _ = try await db.save(ckRecord) }
+            catch let error as CKError where error.code == .invalidArguments || error.code == .serverRejectedRequest {
+                // Older production schemas may not yet contain continuityData.
+                ckRecord["continuityData"] = nil
+                _ = try? await db.save(ckRecord)
+            } catch { }
         }
     }
 
-    func pullAll(filmKeys: [String]) async -> [String: CloudFilmRecord] {
-        var merged = [String: CloudFilmRecord]()
-
-        if let file = iCloudDriveFile,
-           let data = try? Data(contentsOf: file),
-           let decoded = try? JSONDecoder().decode([String: CloudFilmRecord].self, from: data) {
-            for key in filmKeys {
-                if let rec = decoded[key] { merged[key] = rec }
+    func pullAll(filmKeys: [String]) async -> [String: [CloudFilmRecord]] {
+        let keys = Set(filmKeys)
+        var merged: [String: [CloudFilmRecord]] = [:]
+        func include(_ values: [String: CloudFilmRecord]) {
+            for (key, record) in values where keys.contains(key) && record.isValid {
+                merged[key, default: []].append(record)
             }
         }
-
-        if hasCloudKitEntitlement, !filmKeys.isEmpty {
+        if let file = iCloudDriveFile { include(CloudContinuityFiles.read(file)) }
+        if let directory = continuityDirectory {
+            for (key, records) in CloudContinuityFiles(directory: directory).records(keys: keys) {
+                merged[key, default: []].append(contentsOf: records)
+            }
+        }
+        if hasCloudKitEntitlement, !keys.isEmpty {
             let db = CKContainer.default().privateCloudDatabase
-            let ids = filmKeys.prefix(200).map { CKRecord.ID(recordName: "film-\($0)") }
-            if let results = try? await db.records(for: ids) {
-                for (recID, result) in results {
-                    if case .success(let ck) = result {
-                        let key = String(recID.recordName.dropFirst(5))
-                        let rec = CloudFilmRecord(
-                            progress: ck["progress"] as? Double ?? 0,
-                            watched: (ck["watched"] as? Int ?? 0) != 0,
-                            rating: ck["rating"] as? Int ?? 0,
-                            audioDelay: ck["audioDelay"] as? Double ?? 0,
-                            subDelay: ck["subDelay"] as? Double ?? 0,
-                            updatedAt: ck["updatedAt"] as? TimeInterval ?? 0
-                        )
-                        if (merged[key]?.updatedAt ?? 0) < rec.updatedAt {
-                            merged[key] = rec
+            let ids = keys.map { CKRecord.ID(recordName: "film-\($0)") }
+            for offset in stride(from: 0, to: ids.count, by: 200) {
+                let batch = Array(ids[offset..<min(offset + 200, ids.count)])
+                if let results = try? await db.records(for: batch) {
+                    for (id, result) in results {
+                        if case .success(let ck) = result {
+                            include([String(id.recordName.dropFirst(5)): cloudRecord(ck)])
                         }
                     }
                 }
@@ -1985,6 +2010,7 @@ actor CloudSyncManager {
         }
         return merged
     }
+
 }
 
 // MARK: - 8. Native AirPlay 2 Video & Surround/Atmos Streaming Engine (Local HTTP + Zero-Reencode fMP4 HLS)

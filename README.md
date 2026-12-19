@@ -203,6 +203,12 @@ MAVLO_NOTARY_PROFILE=mavlo-notary ./release_dmg.sh 1.0.0
 
 ---
 
+## Mac Continuity
+
+For the primary viewer, iCloud Sync shares watch state, ratings, and playback delays using stable matched-title identities across Macs. Independent editions with distinct names retain their own progress; unnamed independent versions and unmatched files fall back to file identity. Concurrent edits appear in **Settings → Accounts → iCloud Sync**, where you can choose the state to keep. The local journal preserves offline edits for the next sync.
+
+The couch remote displays its connection status on the Mac and phone. Scan the pairing QR code or copy the link from playback settings. Remote controls disable while the phone is disconnected.
+
 ## Regression checks
 
 Install FFmpeg, then run the letterbox checks from the repository root.
@@ -218,6 +224,10 @@ swiftc MovieEditions.swift LibraryBackup.swift Tests/LibraryBackupTests.swift -o
 swiftc MovieEditions.swift LibraryBackup.swift Tests/MovieEditionsTests.swift -o .build/MovieEditionsTests
 .build/MovieEditionsTests
 bash Tests/run-offline-checks.sh
+swiftc CloudContinuity.swift Tests/CloudContinuityTests.swift -o .build/CloudContinuityTests
+.build/CloudContinuityTests
+swiftc CouchRemoteProtocol.swift Tests/CouchRemoteProtocolTests.swift -o .build/CouchRemoteProtocolTests
+.build/CouchRemoteProtocolTests
 swiftc ServerWatchQueue.swift Tests/ServerWatchQueueTests.swift -o .build/ServerWatchQueueTests
 .build/ServerWatchQueueTests
 swiftc ServerCatalogue.swift Tests/ServerCatalogueTests.swift -o .build/ServerCatalogueTests

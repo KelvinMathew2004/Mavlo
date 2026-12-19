@@ -6014,6 +6014,8 @@ final class Playback: ObservableObject {
             guard let self, !self.finished else { return }
             switch action {
             case "toggle": self.togglePlayPause()
+            case "play": if self.paused { self.togglePlayPause() }
+            case "pause": if !self.paused { self.togglePlayPause() }
             case "seek": if let v = value.flatMap(Double.init) { self.nudgeSeek(by: v) }
             case "seekTo": if let v = value.flatMap(Double.init) { self.seek(to: v) }
             case "chap": if let v = value.flatMap(Int.init) { self.stepChapter(v) }
@@ -9001,6 +9003,10 @@ private struct CouchRemoteSheet: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            Label(remote.sessionStatus, systemImage: remote.connectedClients > 0 ? "checkmark.circle.fill" : "wifi")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel(remote.sessionStatus)
             if let qr = remote.qrImage {
                 Image(nsImage: qr)
                     .interpolation(.none)
@@ -9009,14 +9015,20 @@ private struct CouchRemoteSheet: View {
                     .frame(width: 196, height: 196)
                     .padding(12)
                     .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
-            } else {
+            } else if remote.sessionStatus == "Starting remote…" {
                 MavloLoader(size: 36).frame(height: 220)
+            } else {
+                Button("Retry") { remote.start() }.frame(height: 120)
             }
             if !remote.urlString.isEmpty {
                 Text(remote.urlString)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
+                Button("Copy Link", systemImage: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(remote.urlString, forType: .string)
+                }
             }
             HStack {
                 Button(role: .destructive) {

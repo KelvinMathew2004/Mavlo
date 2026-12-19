@@ -206,6 +206,10 @@ final class Library: ObservableObject {
     @Published var rating = 0
     @Published var hardwareSummary = ""
     @Published var cloudSyncStatus = ""
+    @Published private(set) var cloudConflicts: [CloudContinuityConflict] = []
+    private var cloudRecords = (defaults.data(forKey: "cloudContinuityRecords").flatMap {
+        try? JSONDecoder().decode([String: CloudFilmRecord].self, from: $0)
+    }) ?? [:]
     @Published var profiles: [ViewerProfile] = ViewerProfile.loadAll()
     @Published var activeProfileID: String = defaults.string(forKey: "activeProfileID") ?? "default"
     @Published private(set) var collections = LibraryCollections.load(
@@ -460,6 +464,7 @@ final class Library: ObservableObject {
         upNextQueue.removeAll()
         savePerProfilePreferences(for: activeProfileID)
         activeProfileID = id
+        cloudConflicts = []
         collections = LibraryCollections.load(profileID: id, from: defaults)
         smartFilters = SmartLibraryFilters.load(profileID: id, from: defaults)
         homeLayout = HomeLayout.load(profileID: id, from: defaults)
@@ -970,56 +975,120 @@ final class Library: ObservableObject {
         scan()
     }
 
-    func syncCloudNow() {
-        let currentFilms = films
-        Task {
-            for film in currentFilms {
-                pushCloudState(for: film)
-            }
-            await syncFromCloud(library: currentFilms)
+    private func continuityKey(_ film: Film) -> String {
+        var edition = editionName(for: film)
+        if let name = edition, movieVersions(for: film).filter({ editionName(for: $0)?.lowercased() == name.lowercased() }).count > 1 {
+            edition = nil
         }
+        return CloudContinuity.key(fileKey: film.key, mediaID: mediaIdentityKey(for: film),
+                                   independent: hasIndependentProgress(film), edition: edition)
     }
 
-    private func pushCloudState(for film: Film) {
-        guard activeProfileID == "default", defaults.object(forKey: "enableCloudSync") as? Bool ?? true else { return }
-        let rec = CloudFilmRecord(
+    private func cloudRecord(for film: Film) -> CloudFilmRecord {
+        CloudFilmRecord(
             progress: progress[film.id] ?? defaults.double(forKey: "resume." + film.key),
             watched: isWatched(film),
             rating: defaults.integer(forKey: "rating." + film.key),
             audioDelay: defaults.double(forKey: "audiodelay." + film.key),
             subDelay: defaults.double(forKey: "subdelay." + film.key),
-            updatedAt: Date().timeIntervalSinceReferenceDate
+            updatedAt: max(defaults.double(forKey: "cloudUpdated." + film.key), defaults.double(forKey: "lastWatched." + film.key))
         )
-        defaults.set(rec.updatedAt, forKey: "cloudUpdated." + film.key)
-        let key = film.key
-        Task(priority: .utility) {
-            await CloudSyncManager.shared.push(filmKey: key, record: rec)
+    }
+
+    private func rememberCloudRecord(_ record: CloudFilmRecord, key: String, film: Film) {
+        cloudRecords[key] = record
+        if let data = try? JSONEncoder().encode(cloudRecords) {
+            defaults.set(data, forKey: "cloudContinuityRecords")
         }
+        defaults.set(record.updatedAt, forKey: "cloudUpdated." + film.key)
+    }
+
+    func syncCloudNow() {
+        guard activeProfileID == "default" else { return }
+        let currentFilms = films
+        Task { await syncFromCloud(library: currentFilms) }
+    }
+
+    private func pushCloudState(for film: Film) {
+        guard activeProfileID == "default", !isPrivate(film),
+              defaults.object(forKey: "enableCloudSync") as? Bool ?? true else { return }
+        let key = continuityKey(film)
+        let snapshot = cloudRecord(for: film)
+        let prior = cloudRecords[key] ?? cloudRecords[film.key]
+        if let prior, prior.sameState(as: snapshot) { return }
+        let record = snapshot.succeeding(prior.map { [$0] } ?? [])
+        rememberCloudRecord(record, key: key, film: film)
+        Task(priority: .utility) { await CloudSyncManager.shared.push(filmKey: key, record: record) }
+    }
+
+    private func applyCloudRecord(_ record: CloudFilmRecord, to film: Film) {
+        progress[film.id] = record.progress
+        defaults.set(record.progress, forKey: "resume." + film.key)
+        defaults.set(record.watched, forKey: "watched." + film.key)
+        defaults.set(record.rating, forKey: "rating." + film.key)
+        defaults.set(record.audioDelay, forKey: "audiodelay." + film.key)
+        defaults.set(record.subDelay, forKey: "subdelay." + film.key)
+        if record.progress > 0 || record.watched {
+            defaults.set(record.updatedAt, forKey: "lastWatched." + film.key)
+        } else {
+            defaults.removeObject(forKey: "lastWatched." + film.key)
+        }
+        mirrorStateByMediaID(film, progress: record.progress, watched: record.watched,
+                             lastWatched: record.updatedAt, rating: record.rating)
+        if selected == film { rating = record.rating }
     }
 
     private func syncFromCloud(library: [Film]) async {
         cloudSyncStatus = await CloudSyncManager.shared.statusLabel()
-        guard activeProfileID == "default", defaults.object(forKey: "enableCloudSync") as? Bool ?? true, !library.isEmpty else { return }
-        let remote = await CloudSyncManager.shared.pullAll(filmKeys: library.map(\.key))
-        guard !Task.isCancelled else { return }
-        for film in library {
-            guard let rec = remote[film.key] else { continue }
-            let localUpdated = defaults.double(forKey: "cloudUpdated." + film.key)
-            if rec.updatedAt > localUpdated + 1.0 {
-                if !hasPendingWatchState(film) {
-                    progress[film.id] = rec.progress
-                    defaults.set(rec.progress, forKey: "resume." + film.key)
-                    defaults.set(rec.watched, forKey: "watched." + film.key)
-                }
-                if rec.rating > 0 { defaults.set(rec.rating, forKey: "rating." + film.key) }
-                if abs(rec.audioDelay) >= 0.005 { defaults.set(rec.audioDelay, forKey: "audiodelay." + film.key) }
-                if abs(rec.subDelay) >= 0.01 { defaults.set(rec.subDelay, forKey: "subdelay." + film.key) }
-                defaults.set(rec.updatedAt, forKey: "cloudUpdated." + film.key)
-                if selected == film {
-                    rating = rec.rating
-                }
+        guard activeProfileID == "default", defaults.object(forKey: "enableCloudSync") as? Bool ?? true else { return }
+        let eligible = library.filter { !isPrivate($0) && isAllowedForActiveProfile($0) }
+        let keyed = eligible.map { ($0, continuityKey($0)) }
+        let remote = await CloudSyncManager.shared.pullAll(filmKeys: keyed.flatMap { [$0.1, $0.0.key] })
+        guard !Task.isCancelled, activeProfileID == "default",
+              defaults.object(forKey: "enableCloudSync") as? Bool ?? true else { return }
+        var handled = Set<String>()
+        for (film, key) in keyed {
+            guard !isPrivate(film), playback?.film.id != film.id, !hasPendingWatchState(film),
+                  handled.insert(key).inserted else { continue }
+            var values = remote[key] ?? remote[film.key] ?? []
+            let snapshot = cloudRecord(for: film)
+            let previous = cloudRecords[key] ?? cloudRecords[film.key]
+            let local = previous ?? (snapshot.updatedAt > 0 || snapshot.progress > 0 || snapshot.watched ||
+                snapshot.rating > 0 || snapshot.audioDelay != 0 || snapshot.subDelay != 0 ? snapshot : nil)
+            if let local { values.append(local) }
+            let heads = CloudContinuity.heads(values)
+            cloudConflicts.removeAll { $0.id == key }
+            guard !heads.isEmpty else { continue }
+            guard let chosen = CloudContinuity.selection(heads) else {
+                cloudConflicts.append(CloudContinuityConflict(id: key, title: film.title,
+                                                             localIdentity: local?.identity, candidates: heads))
+                continue
+            }
+            let changed = previous?.identity != chosen.identity
+            if changed {
+                applyCloudRecord(chosen, to: film)
+                rememberCloudRecord(chosen, key: key, film: film)
+            }
+            let needsPublish = !(remote[key] ?? []).contains { $0.identity == chosen.identity } || changed
+            if needsPublish {
+                await CloudSyncManager.shared.push(filmKey: key, record: chosen)
+                guard !Task.isCancelled, activeProfileID == "default" else { return }
             }
         }
+    }
+
+    func resolveCloudConflict(_ conflict: CloudContinuityConflict, using candidate: CloudFilmRecord) {
+        guard activeProfileID == "default", defaults.object(forKey: "enableCloudSync") as? Bool ?? true,
+              let current = cloudConflicts.first(where: { $0.id == conflict.id }),
+              current.candidates.contains(where: { $0.identity == candidate.identity }),
+              let film = films.first(where: { continuityKey($0) == conflict.id && !isPrivate($0) }),
+              playback?.film.id != film.id, !hasPendingWatchState(film) else { return }
+        let local = cloudRecords[conflict.id]
+        let record = candidate.succeeding(current.candidates + (local.map { [$0] } ?? []))
+        applyCloudRecord(record, to: film)
+        rememberCloudRecord(record, key: conflict.id, film: film)
+        cloudConflicts.removeAll { $0.id == conflict.id }
+        Task { await CloudSyncManager.shared.push(filmKey: conflict.id, record: record) }
     }
 
     /// Manually or automatically pulls watch progress, watched checkmarks, and ratings from Trakt.
@@ -1069,7 +1138,9 @@ final class Library: ObservableObject {
         let localProg = progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key))
         let shouldAdoptProgress = localTS <= 0 || entry.updatedAt > localTS + 5.0 || (localProg <= 0.5 && (entry.progress != nil || entry.watched))
 
-        if !hasIndependentProgress(film), !hasPendingWatchState(film), shouldAdoptProgress {
+        let continuityDate = activeProfileID == "default" ? cloudRecords[continuityKey(film)]?.updatedAt ?? 0 : 0
+        if !hasIndependentProgress(film), !hasPendingWatchState(film), shouldAdoptProgress,
+           continuityDate <= 0 || entry.updatedAt > continuityDate {
             if let p = entry.progress, p > 0.5 && p < 95.0 {
                 progress[film.id] = p
                 defaults.set(p, forKey: pKey("resume.", film.key))
@@ -1590,6 +1661,10 @@ final class Library: ObservableObject {
                 unmatchedIDs.remove(film.id)
                 if film.episode == nil { markIndependentMovieVersions() }
                 restoreStateFromMediaIDIfNeeded(film, match: hit)
+                if selected?.id == film.id, !playing, activeProfileID == "default",
+                   continuityKey(film) != film.key {
+                    Task { await syncFromCloud(library: [film]) }
+                }
                 if let snap = traktSnapshot {
                     applyTraktSnapshot(snap, to: film)
                 }
@@ -1668,6 +1743,7 @@ final class Library: ObservableObject {
         let shouldAutoplayNext = defaults.object(forKey: "autoplayNextEpisode") as? Bool ?? true
         var creditsCompleted = false
         var lastServerCheckpoint = Date.distantPast
+        var lastCloudCheckpoint = Date.distantPast
         let viewerID = activeProfileID
         let playingDownload = localCopy != nil || film.offlineDownloadID != nil
         let watchScope = playingDownload ? downloaded?.title.watchScope : watchServer(film)?.watchScope
@@ -1727,6 +1803,10 @@ final class Library: ObservableObject {
                 if !self.isGuestProfile {
                     if event == "progress" { WatchStatsStore.shared.recordPlaybackSeconds(3.0) }
                     else if event == "pause" || event == "stop" { WatchStatsStore.shared.flush() }
+                }
+                if event == "progress", Date().timeIntervalSince(lastCloudCheckpoint) >= 30 {
+                    lastCloudCheckpoint = Date()
+                    pushCloudState(for: film)
                 }
                 if event == "progress", let watchScope, !creditsCompleted, Date().timeIntervalSince(lastServerCheckpoint) >= 30 {
                     lastServerCheckpoint = Date()
