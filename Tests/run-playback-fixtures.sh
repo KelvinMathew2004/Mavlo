@@ -1,5 +1,12 @@
 #!/bin/bash
 set -euo pipefail
+if [ "$#" -ne 0 ] && [ "$#" -ne 3 ]; then
+    echo "Usage: bash Tests/run-playback-fixtures.sh [DV5 DV7 DV8]" >&2; exit 1
+fi
+# Resolve user-supplied fixtures before changing directories.
+if [ "$#" -eq 3 ]; then
+    set -- "$(realpath "$1")" "$(realpath "$2")" "$(realpath "$3")"
+fi
 cd "$(dirname "$0")/.."
 mpv_dir=${MAVLO_MPV_DIR:-"$PWD/.build/mpv"}
 work=$(mktemp -d)
@@ -37,4 +44,4 @@ for mode in hdr10 hlg; do
 done
 clang -Wall -Wextra -Werror -I"$mpv_dir/include" Tests/PlaybackFixture.c \
     -L"$mpv_dir/build" -lmpv -Wl,-rpath,"$mpv_dir/build" -o "$work/playback-fixture"
-"$work/playback-fixture" "$work/sdr.mkv" "$work/external.srt" "$work/anamorphic.mkv" "$work/hdr10.mkv" "$work/hlg.mkv"
+"$work/playback-fixture" "$work/sdr.mkv" "$work/external.srt" "$work/anamorphic.mkv" "$work/hdr10.mkv" "$work/hlg.mkv" "$@"

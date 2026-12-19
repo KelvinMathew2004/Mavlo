@@ -1,0 +1,20 @@
+import Foundation
+
+@main
+struct CompanionMediaTests {
+    static func main() {
+        let first = MediaAddress(" https://example.com/movie.mp4?signature=private-token ")!
+        precondition(first.url.host == "example.com")
+        precondition(!first.resumeKey.contains("private-token"))
+        precondition(first.resumeKey == MediaAddress(first.url.absoluteString)?.resumeKey)
+        precondition(MediaAddress("https://example.com/other.m3u8")?.resumeKey != first.resumeKey)
+        for invalid in ["http://example.com/movie.mp4", "file:///movie.mp4", "https://user:password@example.com/movie.mp4", "https://example.com/#private", "https://", "https://example.com/\nvideo"] {
+            precondition(MediaAddress(invalid) == nil, "accepted invalid URL")
+        }
+        precondition(MediaAddress.resumePosition(42, duration: 120) == 42)
+        precondition(MediaAddress.resumePosition(119, duration: 120) == 0)
+        precondition(MediaAddress.resumePosition(.nan, duration: 120) == 0)
+        precondition(MediaAddress.resumePosition(80, duration: .infinity) == 0)
+        print("Companion media address and resume checks passed")
+    }
+}

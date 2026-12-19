@@ -78,7 +78,7 @@ static void load(mpv_handle *player, const char *path) {
 }
 
 int main(int argc, char **argv) {
-    check(argc == 6, "SDR, subtitle, anamorphic, HDR10 and HLG paths required");
+    check(argc == 6 || argc == 9, "Five generated paths and optionally DV profiles 5, 7, and 8 required");
     mpv_handle *player = mpv_create();
     check(player != NULL, "create player");
     ok(mpv_set_option_string(player, "config", "no"), "disable user config");
@@ -124,6 +124,18 @@ int main(int argc, char **argv) {
     wait_text(player, "video-params/primaries", "bt.2020");
     wait_text(player, "video-params/gamma", "hlg");
     puts("PASS: HLG transfer and primaries");
+    if (argc == 9) {
+        const int profiles[] = {5, 7, 8};
+        for (int i = 0; i < 3; ++i) {
+            load(player, argv[i + 6]);
+            wait_until(player, "current-tracks/video/dolby-vision-profile", profiles[i], 0);
+            double deadline = now() + 5;
+            while (now() < deadline && !(number(player, "video-params/w") > 0))
+                mpv_wait_event(player, 0.02);
+            check(number(player, "video-params/w") > 0, "Dolby Vision decoded video parameters");
+            printf("PASS: Dolby Vision profile %d track and decoder parameters\n", profiles[i]);
+        }
+    }
     mpv_terminate_destroy(player);
     return 0;
 }

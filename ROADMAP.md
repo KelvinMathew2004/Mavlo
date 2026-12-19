@@ -19,7 +19,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Test generated SDR, HDR10, and HLG source fixtures with the patched libmpv.
 - [ ] Test Dolby Vision profile 5, 7, and 8 fixtures and document any profile-specific fallback.
 - [x] Add an automated libmpv fixture suite for seek, pause, resume, subtitles, and changing aspect ratio.
-- [ ] Automate repeated PiP entry and return with a graphical playback session.
+- [x] Automate repeated PiP entry and return with a graphical playback session. Verified three native AVKit cycles on the Mac’s 2× display, including immediate closure and re-entry.
 - [ ] Run the Developer ID release with the provisioning profile and notarization enabled. Install the final DMG on a clean Mac without Homebrew.
 - [ ] Verify SharePlay start, late join, resync, and missing titles on two Apple Accounts. Verify Shazam catalog matching in the same release build.
 - [x] Generate an inventory of bundled dependency versions, installed license notices, and source links during DMG packaging.
@@ -66,5 +66,6 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [ ] Verify iCloud continuity with two signed-in Macs and simultaneous offline edits.
 - [x] Refine the existing couch remote with clearer session status and accessible controls.
 - [ ] Verify couch remote controls and accessibility on a physical iPhone.
-- [ ] Prototype an Apple TV client, then evaluate iPad and iPhone.
-- [ ] Explore an extension interface for subtitle and metadata providers after core APIs stabilize.
+- [x] [Prototype a native Apple TV companion and evaluate the shared iPad and iPhone app](Companion/README.md).
+- [ ] Verify the Apple TV companion on tvOS hardware and expand the shared catalogue and media capabilities.
+- [x] [Evaluate extension boundaries for subtitle and metadata providers](Companion/PROVIDER_EXTENSIONS.md).

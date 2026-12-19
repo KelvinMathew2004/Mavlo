@@ -1155,6 +1155,7 @@ private final class PiPBufferFeeder: @unchecked Sendable {
 @MainActor
 final class PiPController: NSObject {
     private var avPiP: AVPictureInPictureController?
+    private var retiringAVPiP: [ObjectIdentifier: AVPictureInPictureController] = [:]
     private weak var pipDisplayLayer: AVSampleBufferDisplayLayer?
     private let pipFeeder = PiPBufferFeeder()
     private var usingSystemAVPiP = false
@@ -1178,6 +1179,7 @@ final class PiPController: NSObject {
     private struct PiPSyncSnapshot: Sendable {
         var paused: Bool = false
         var duration: Double = 60.0
+        var controllerID: ObjectIdentifier?
     }
     private let pipSyncState = OSAllocatedUnfairLock(initialState: PiPSyncSnapshot())
     private var isPausedState = false
@@ -1258,19 +1260,17 @@ final class PiPController: NSObject {
             self.pipDisplayLayer = layer
             syncTimebase(time: time, paused: paused, speed: speed)
 
-            let controller: AVPictureInPictureController
-            if let existing = avPiP, existing.contentSource?.sampleBufferDisplayLayer === layer {
-                controller = existing
-            } else {
-                let source = AVPictureInPictureController.ContentSource(
-                    sampleBufferDisplayLayer: layer,
-                    playbackDelegate: self
-                )
-                controller = AVPictureInPictureController(contentSource: source)
-                controller.delegate = self
-                controller.requiresLinearPlayback = false
-                self.avPiP = controller
-            }
+            // Use a fresh controller for each entry so delayed callbacks from an
+            // immediate stop cannot reset a later session on the same layer.
+            let source = AVPictureInPictureController.ContentSource(
+                sampleBufferDisplayLayer: layer,
+                playbackDelegate: self
+            )
+            let controller = AVPictureInPictureController(contentSource: source)
+            controller.delegate = self
+            controller.requiresLinearPlayback = false
+            avPiP = controller
+            pipSyncState.withLock { $0.controllerID = ObjectIdentifier(controller) }
 
             isTransitioning = true
             usingSystemAVPiP = true
@@ -1301,6 +1301,7 @@ final class PiPController: NSObject {
                 // Clean fallback if macOS AVKit refused sample-buffer PiP on this system
                 self.usingSystemAVPiP = false
                 self.isTransitioning = false
+                self.releaseSystemController(awaitingStop: false)
                 pipHost.isPiPActive = false
                 self.movieView?.setPiPFrameHandler(nil)
                 self.pipFeeder.flush()
@@ -1355,10 +1356,10 @@ final class PiPController: NSObject {
             if let avPiP, avPiP.isPictureInPictureActive {
                 avPiP.stopPictureInPicture()
                 if immediate {
-                    finishSystemAVPiPStop()
+                    finishSystemAVPiPStop(awaitingStop: true)
                 }
             } else {
-                finishSystemAVPiPStop()
+                finishSystemAVPiPStop(awaitingStop: true)
             }
             if activateWindow, let targetWin = hostView?.window {
                 NSApp.activate(ignoringOtherApps: true)
@@ -1436,7 +1437,28 @@ final class PiPController: NSObject {
         })
     }
 
-    private func finishSystemAVPiPStop() {
+    private func releaseSystemController(awaitingStop: Bool) {
+        guard let controller = avPiP else { return }
+        avPiP = nil
+        pipSyncState.withLock { $0.controllerID = nil }
+        guard awaitingStop else {
+            controller.delegate = nil
+            return
+        }
+        // AVKit can deliver didStart/didStop after an immediate teardown. Keep
+        // the old controller alive briefly so a late native window can close.
+        let id = ObjectIdentifier(controller)
+        retiringAVPiP[id] = controller
+        Task { @MainActor [weak self, weak controller] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, let controller, self.retiringAVPiP[id] === controller else { return }
+            self.retiringAVPiP.removeValue(forKey: id)
+            if controller.isPictureInPictureActive { controller.stopPictureInPicture() }
+            controller.delegate = nil
+        }
+    }
+
+    private func finishSystemAVPiPStop(awaitingStop: Bool = false) {
         let wasActive = active
         let shouldPauseOnClose = !didRestoreUI && !programmaticStop
         usingSystemAVPiP = false
@@ -1444,6 +1466,7 @@ final class PiPController: NSObject {
         active = false
         didRestoreUI = false
         programmaticStop = false
+        releaseSystemController(awaitingStop: awaitingStop)
         hostView?.pipLayerHost.isPiPActive = false
         movieView?.setPiPFrameHandler(nil)
         pipFeeder.flush()
@@ -1517,6 +1540,7 @@ final class PiPController: NSObject {
     }
 
     private func enterFallbackPanel(movieView: MovieView, aspect: Double, paused: Bool) {
+        debugWindowSource = "fallback"
         overlayState.paused = paused
         overlayState.hovered = false
         overlayState.tuckedSide = 0
@@ -1626,7 +1650,13 @@ final class PiPController: NSObject {
 extension PiPController: AVPictureInPictureControllerDelegate {
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.usingSystemAVPiP, self.avPiP === pictureInPictureController,
+                  !self.programmaticStop else {
+                if pictureInPictureController.isPictureInPictureActive {
+                    pictureInPictureController.stopPictureInPicture()
+                }
+                return
+            }
             self.isTransitioning = false
             self.active = true
             self.onStateChange?(true)
@@ -1639,6 +1669,7 @@ extension PiPController: AVPictureInPictureControllerDelegate {
                   let mv = self.movieView else { return }
             self.usingSystemAVPiP = false
             self.isTransitioning = false
+            self.releaseSystemController(awaitingStop: false)
             self.hostView?.pipLayerHost.isPiPActive = false
             mv.setPiPFrameHandler(nil)
             self.pipFeeder.flush()
@@ -1649,7 +1680,10 @@ extension PiPController: AVPictureInPictureControllerDelegate {
 
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
         Task { @MainActor [weak self] in
-            guard let self else { completionHandler(true); return }
+            guard let self, self.usingSystemAVPiP, self.avPiP === pictureInPictureController else {
+                completionHandler(true)
+                return
+            }
             self.didRestoreUI = true
             if let win = self.hostView?.window {
                 NSApp.activate(ignoringOtherApps: true)
@@ -1661,16 +1695,26 @@ extension PiPController: AVPictureInPictureControllerDelegate {
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor [weak self] in
-            self?.finishSystemAVPiPStop()
+            guard let self else { return }
+            if self.usingSystemAVPiP, self.avPiP === pictureInPictureController {
+                self.finishSystemAVPiPStop()
+            } else if let retired = self.retiringAVPiP.removeValue(forKey: ObjectIdentifier(pictureInPictureController)) {
+                retired.delegate = nil
+            }
         }
     }
 }
 
 extension PiPController: AVPictureInPictureSampleBufferPlaybackDelegate {
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
-        pipSyncState.withLock { $0.paused = !playing }
+        let accepted = pipSyncState.withLock { state in
+            guard state.controllerID == ObjectIdentifier(pictureInPictureController) else { return false }
+            state.paused = !playing
+            return true
+        }
+        guard accepted else { return }
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.usingSystemAVPiP, self.avPiP === pictureInPictureController else { return }
             self.isPausedState = !playing
             if let setP = self.onSetPaused { setP(!playing) }
             else { self.onTogglePlayPause?() }
@@ -1707,11 +1751,12 @@ extension PiPController: AVPictureInPictureSampleBufferPlaybackDelegate {
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
         let delta = skipInterval.seconds
         Task { @MainActor [weak self] in
-            self?.onSeekDelta?(delta)
-            if let st = self?.timeProvider?() {
-                self?.syncTimebase(time: max(0, st.time + delta), paused: self?.isPausedState ?? false, speed: st.speed)
+            defer { completionHandler() }
+            guard let self, self.usingSystemAVPiP, self.avPiP === pictureInPictureController else { return }
+            self.onSeekDelta?(delta)
+            if let st = self.timeProvider?() {
+                self.syncTimebase(time: max(0, st.time + delta), paused: self.isPausedState, speed: st.speed)
             }
-            completionHandler()
         }
     }
 }
