@@ -98,8 +98,10 @@ int main(int argc, char **argv) {
     command(player, (const char *[]){"seek", "2.5", "absolute+exact", NULL});
     wait_until(player, "time-pos", 2.5, 0.08);
     wait_text(player, "sub-text", "Embedded fixture");
-    command(player, (const char *[]){"sub-add", argv[2], "select", NULL});
+    command(player, (const char *[]){"sub-add", argv[2], "select", "English", "eng", NULL});
     wait_text(player, "sub-text", "External fixture");
+    wait_text(player, "current-tracks/sub/lang", "eng");
+    wait_text(player, "current-tracks/sub/title", "English");
     ok(mpv_set_property_string(player, "sid", "no"), "disable subtitles");
     wait_text(player, "sid", "no");
     double paused_position = number(player, "time-pos");

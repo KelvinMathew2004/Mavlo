@@ -43,6 +43,11 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Add reusable named subtitle style presets, including library backup.
 - [x] Add adjustable dialogue enhancement that preserves supported multichannel layouts.
 - [x] Add on-demand full-file audio and video decoding integrity checks for local and downloaded media.
+- [x] Add native playback and track menus, absolute time entry, and multi-file opening.
+- [x] Add ordered playlists, queue controls, and local M3U/PLS interoperability.
+- [x] Add background MKV remux and M4A audio export.
+- [x] Normalize recognized subtitle punctuation damage in downloaded and external text, and show provider language names.
+- [x] Show a credits-aware wall-clock estimate for movies with checked bonus-scene metadata.
 - [x] Save and reapply live Library filters per viewer.
 - [x] Add optional Home shelves with viewer-specific order, visibility, and a reset to the original layout.
 - [x] Offer the theater assistant during first launch for new libraries and keep it available in Settings.

@@ -1105,8 +1105,8 @@ actor Artwork {
         let trailers: [TrailerVideo]?
         let collectionID: Int?
         let collectionName: String?
-        let hasMidCredits: Bool
-        let hasPostCredits: Bool
+        let hasMidCredits: Bool?
+        let hasPostCredits: Bool?
         let tagline: String?
         let certification: String?
         let originalLanguage: String?
@@ -1119,7 +1119,7 @@ actor Artwork {
         static let empty = TMDBDetailsPayload(
             overview: nil, genres: nil, director: nil, directorProfilePath: nil,
             cast: nil, castMembers: nil, trailer: nil, trailers: nil,
-            collectionID: nil, collectionName: nil, hasMidCredits: false, hasPostCredits: false,
+            collectionID: nil, collectionName: nil, hasMidCredits: nil, hasPostCredits: nil,
             tagline: nil, certification: nil, originalLanguage: nil, budget: nil, revenue: nil,
             studios: nil, recommendationIDs: nil, checked: false
         )
@@ -1276,8 +1276,8 @@ actor Artwork {
             trailers: trailers.isEmpty ? nil : trailers,
             collectionID: details.belongs_to_collection?.id,
             collectionName: details.belongs_to_collection?.name,
-            hasMidCredits: hasMid,
-            hasPostCredits: hasPost,
+            hasMidCredits: details.keywords == nil ? nil : hasMid,
+            hasPostCredits: details.keywords == nil ? nil : hasPost,
             tagline: tag.isEmpty ? nil : tag,
             certification: cert,
             originalLanguage: details.original_language,
@@ -1421,7 +1421,7 @@ actor Artwork {
                     hit.collection_checked = true
                     hit.has_mid_credits = details.hasMidCredits
                     hit.has_post_credits = details.hasPostCredits
-                    hit.stingers_checked = true
+                    hit.stingers_checked = details.hasMidCredits != nil && details.hasPostCredits != nil
                     hit.tagline = details.tagline
                     hit.certification = details.certification
                     hit.original_language = details.originalLanguage
@@ -1487,7 +1487,7 @@ actor Artwork {
             hit.collection_checked = true
             hit.has_mid_credits = details.hasMidCredits
             hit.has_post_credits = details.hasPostCredits
-            hit.stingers_checked = true
+            hit.stingers_checked = details.hasMidCredits != nil && details.hasPostCredits != nil
             hit.tagline = details.tagline
             hit.certification = details.certification
             hit.original_language = details.originalLanguage

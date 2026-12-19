@@ -161,6 +161,16 @@ struct ServerCompatibilityTests {
         library.activeProfileID = ViewerProfile.primary.id
         library.play(Film(hidden))
         try expect(!library.playing && !library.message.isEmpty, "The central playback gate accepted a locked title")
+        let playlist = root.appendingPathComponent("test.m3u")
+        try PlaylistFile.encode([visible, hidden]).write(to: playlist)
+        try library.importPlaylist(playlist)
+        try expect(library.upNextQueue.map(\.url) == [visible], "Playlist import exposed a protected title")
+        let exported = root.appendingPathComponent("export.m3u8")
+        try library.exportQueue(to: exported)
+        let exportedURLs = try PlaylistFile.load(exported)
+        try expect(exportedURLs == [visible], "Playlist export did not preserve the permitted local file")
+        library.clearQueue()
+
         library.profiles[0].maturityLimit = .kids
         library.message = ""
         library.play(Film(visible))

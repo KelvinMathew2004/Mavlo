@@ -35,3 +35,13 @@ swiftc PreferredLanguage.swift Tests/PreferredLanguageTests.swift -o "$work/lang
 "$work/languages"
 swiftc TraktWatchReconciliation.swift Tests/TraktWatchReconciliationTests.swift -o "$work/trakt-removal"
 "$work/trakt-removal"
+swiftc PreferredLanguage.swift SubtitleTrackMetadata.swift Tests/SubtitleTrackMetadataTests.swift -o "$work/subtitle-metadata"
+"$work/subtitle-metadata"
+swiftc PlaybackPlaylists.swift Tests/PlaybackPlaylistTests.swift -o "$work/playlists"
+"$work/playlists"
+swiftc PlaybackEndEstimate.swift Tests/PlaybackEndEstimateTests.swift -o "$work/end-estimate"
+"$work/end-estimate"
+swiftc MediaExport.swift Tests/MediaExportTests.swift -o "$work/media-export"
+"$work/media-export" "$work/valid.mkv" "$ffmpeg"
+ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$work/export.mkv" | grep -qx mpeg4
+ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$work/export.m4a" | grep -qx aac

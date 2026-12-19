@@ -57,6 +57,14 @@ Choose **Mavlo → Check for Updates** and optionally enable daily automatic che
 
 ---
 
+## Quick playback and playlists
+
+Use **File → Open Files** to play a video, queue multiple files, or open an M3U, M3U8, or PLS playlist. **Playback → Playback Queue** offers reordering, shuffle, repeat one or the whole queue, and named playlists scoped to the current viewer. Export local queue entries as M3U8. Saved playlists refer to library titles and are included in library backups.
+
+**Playback → Jump to Time** accepts seconds or a time such as `1:23:45`. The Playback and Tracks menus give keyboard access to chapter navigation, speed, PiP, screenshots, audio tracks, and subtitle controls. **Playback → Export Current Media** can copy compatible tracks into MKV or extract the first audio track as M4A while the movie continues playing.
+
+The clock below the timeline shows **Credits at** when a reliable credits marker and checked bonus-scene metadata are available. The remaining-time counter still covers the complete file.
+
 ## Dolby Atmos & Home Theater Setup
 
 Connect your Mac to an Atmos-capable soundbar or AVR over HDMI. In **Settings (⌘,) → Audio & Subs**, **Sound output: Automatic** handles routing automatically:

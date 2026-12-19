@@ -117,6 +117,9 @@ struct LibraryBackup: Codable {
             return texts.contains(key) && value.count <= 120
         case .bytes(let value):
             if key == "playbackShortcutOverrides" { return value.count <= 16 * 1024 }
+            if key.range(of: #"^playbackPlaylists\.(default|[0-9a-f]{8})$"#, options: .regularExpression) != nil {
+                return value.count <= 2 * 1024 * 1024
+            }
             if key.range(of: #"^subtitlePresets\.(default|[0-9a-f]{8})$"#, options: .regularExpression) != nil {
                 return SubtitlePresets.decode(value) != nil
             }
@@ -167,7 +170,7 @@ struct LibraryBackup: Codable {
     func valuesToRestore(existing: [String: Any], profileIDs: Set<String>) -> [String: Value] {
         values.filter { key, value in
             guard Self.accepts(value, for: key) else { return false }
-            if key.hasPrefix("libraryCollections.") || key.hasPrefix("librarySmartFilters.") || key.hasPrefix("libraryHomeLayout.") || key.hasPrefix("subtitlePresets.") {
+            if key.hasPrefix("libraryCollections.") || key.hasPrefix("librarySmartFilters.") || key.hasPrefix("libraryHomeLayout.") || key.hasPrefix("subtitlePresets.") || key.hasPrefix("playbackPlaylists.") {
                 let profileID = key.split(separator: ".").last.map(String.init) ?? ""
                 return profileIDs.contains(profileID) && existing[key] == nil
             }

@@ -262,7 +262,12 @@ final class Library: ObservableObject {
         homeLayout = updated
     }
 
-    @Published var upNextQueue = [Film]()
+    @Published private(set) var upNextQueue = [Film]()
+    @Published var queueRepeat: QueueRepeat = .off
+    @Published private(set) var savedPlaylists = PlaybackPlaylists.load(
+        defaults.string(forKey: "activeProfileID") ?? "default", from: defaults
+    )
+    private var playedQueue = [Film]()
     @Published var privateFolders: Set<String> = Set(defaults.stringArray(forKey: "privateFolders") ?? [])
     @Published var privateFoldersUnlocked = false
     @Published var traktWatchlistTMDB = Set<Trakt.WatchlistID>()
@@ -314,6 +319,8 @@ final class Library: ObservableObject {
         if let active = playback, isPrivate(active.film) { active.close() }
         SpotlightIndexer.remove(ids: films.filter(isPrivate).map(\.id))
         films.removeAll(where: isPrivate)
+        upNextQueue.removeAll(where: isPrivate)
+        playedQueue.removeAll(where: isPrivate)
         if let selected, isPrivate(selected) { select(nil) }
         scan()
     }
@@ -441,7 +448,8 @@ final class Library: ObservableObject {
             if let v = defaults.object(forKey: k) { bag[k] = v }
         }
         defaults.set(bag, forKey: "profPrefs." + profileID)
-        defaults.set(upNextQueue.map(\.id), forKey: "profQueue." + profileID)
+        defaults.set(upNextQueue.filter { !isPrivate($0) && ($0.url.isFileURL || $0.remoteServerID != nil) }.map(\.id),
+                     forKey: "profQueue." + profileID)
     }
 
     private func restorePerProfilePreferences(for profileID: String) {
@@ -449,12 +457,16 @@ final class Library: ObservableObject {
             for (k, v) in bag { defaults.set(v, forKey: k) }
         }
         let qIDs = defaults.stringArray(forKey: "profQueue." + profileID) ?? []
-        upNextQueue = qIDs.compactMap { id in films.first(where: { $0.id == id }) }
+        upNextQueue = qIDs.compactMap { id in films.first(where: { $0.id == id && permittedInQueue($0) }) }
     }
 
     func setProfileMaturity(_ id: String, limit: MaturityLimit) {
         guard let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
         profiles[idx].maturityLimit = limit
+        if id == activeProfileID {
+            upNextQueue.removeAll { !permittedInQueue($0) }
+            playedQueue.removeAll { !permittedInQueue($0) }
+        }
         ViewerProfile.saveAll(profiles)
     }
 
@@ -469,9 +481,12 @@ final class Library: ObservableObject {
     func switchProfile(to id: String) {
         guard profiles.contains(where: { $0.id == id }), id != activeProfileID else { return }
         playback?.close()
-        upNextQueue.removeAll()
         savePerProfilePreferences(for: activeProfileID)
+        upNextQueue.removeAll()
+        playedQueue.removeAll()
+        queueRepeat = .off
         activeProfileID = id
+        savedPlaylists = PlaybackPlaylists.load(id, from: defaults)
         cloudConflicts = []
         collections = LibraryCollections.load(profileID: id, from: defaults)
         smartFilters = SmartLibraryFilters.load(profileID: id, from: defaults)
@@ -563,33 +578,138 @@ final class Library: ObservableObject {
         defaults.removeObject(forKey: LibraryCollections.preferenceKey(profileID: id))
         defaults.removeObject(forKey: SmartLibraryFilters.preferenceKey(profileID: id))
         defaults.removeObject(forKey: HomeLayout.preferenceKey(profileID: id))
+        defaults.removeObject(forKey: PlaybackPlaylists.preferenceKey(id))
         ViewerProfile.saveAll(profiles)
         if activeProfileID == id { switchProfile(to: "default") }
     }
 
+    private func permittedInQueue(_ film: Film) -> Bool {
+        isAllowedForActiveProfile(film) && (privateFoldersUnlocked || !isPrivate(film))
+    }
+
+    private func playableInQueue(_ film: Film) -> Bool {
+        guard permittedInQueue(film) else { return false }
+        if isServerOffline(film) || film.url.scheme == "mavlo-cloud" {
+            guard let entry = OfflineDownloads.shared.entry(serverID: film.remoteServerID, itemID: film.remoteItemID) else { return false }
+            return offlineFilm(entry.title) != nil
+        }
+        return !film.url.isFileURL || FileManager.default.isReadableFile(atPath: film.url.path)
+    }
+
     func enqueueNext(_ film: Film) {
-        upNextQueue.removeAll { $0 == film }
+        guard permittedInQueue(film) else { return }
+        upNextQueue.removeAll { $0.id == film.id }
         upNextQueue.insert(film, at: 0)
     }
 
     func enqueueBack(_ film: Film) {
-        guard !upNextQueue.contains(film) else { return }
+        guard permittedInQueue(film), !upNextQueue.contains(where: { $0.id == film.id }) else { return }
         upNextQueue.append(film)
     }
 
     func enqueueCollection(_ list: [Film]) {
-        for f in list where !upNextQueue.contains(f) {
-            upNextQueue.append(f)
-        }
+        var ids = Set(upNextQueue.map(\.id))
+        upNextQueue.append(contentsOf: list.filter { permittedInQueue($0) && ids.insert($0.id).inserted })
+    }
+
+    func moveInQueue(_ film: Film, by offset: Int) {
+        guard let index = upNextQueue.firstIndex(where: { $0.id == film.id }),
+              upNextQueue.indices.contains(index + offset) else { return }
+        upNextQueue.swapAt(index, index + offset)
     }
 
     func removeFromQueue(_ film: Film) {
-        upNextQueue.removeAll { $0 == film }
+        upNextQueue.removeAll { $0.id == film.id }
+        playedQueue.removeAll { $0.id == film.id }
     }
+
+    func shuffleQueue() { upNextQueue.shuffle() }
 
     func clearQueue() {
         upNextQueue.removeAll()
+        playedQueue.removeAll()
     }
+
+    private func playlistKey(_ film: Film) -> String {
+        film.remoteServerID == nil ? film.key : ServerCatalogueTitle.hash(film.id)
+    }
+
+    private var eligiblePlaylistTitles: [String: Film] {
+        Dictionary(films.filter { permittedInQueue($0) }.map { (playlistKey($0), $0) },
+                   uniquingKeysWith: { first, _ in first })
+    }
+
+    func enqueuePlaylist(_ playlist: SavedPlaybackPlaylist, shuffle: Bool) {
+        let available = eligiblePlaylistTitles
+        let titles = playlist.keys.compactMap { available[$0] }
+        enqueueCollection(shuffle ? titles.shuffled() : titles)
+    }
+
+    @discardableResult
+    func saveQueue(named name: String) throws -> Int {
+        let available = eligiblePlaylistTitles
+        let keys = upNextQueue.filter { !isPrivate($0) && ($0.url.isFileURL || $0.remoteServerID != nil) }
+            .map(playlistKey).filter { available[$0] != nil }
+        try savedPlaylists.create(name, keys: keys)
+        savedPlaylists.save(activeProfileID, to: defaults)
+        return keys.count
+    }
+
+    func renamePlaylist(_ id: UUID, name: String) throws {
+        try savedPlaylists.rename(id, to: name)
+        savedPlaylists.save(activeProfileID, to: defaults)
+    }
+
+    func removePlaylist(_ id: UUID) {
+        savedPlaylists.remove(id)
+        savedPlaylists.save(activeProfileID, to: defaults)
+    }
+
+    @discardableResult
+    func importPlaylist(_ url: URL) throws -> [Film] {
+        let urls = try PlaylistFile.load(url)
+        let hls = urls.count == 1 && urls.first == url
+        let entries = urls.compactMap { url -> Film? in
+            let film: Film
+            if url.isFileURL {
+                guard extensions.contains(url.pathExtension.lowercased()) || hls,
+                      FileManager.default.isReadableFile(atPath: url.path),
+                      (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+                film = films.first(where: { $0.url == url }) ?? Film(url)
+            } else {
+                film = Film(remoteURL: url, title: url.lastPathComponent, sourceName: "Playlist")
+            }
+            return permittedInQueue(film) ? film : nil
+        }
+        guard !entries.isEmpty else { throw APIError(message: "No playable entries were found in the playlist.") }
+        enqueueCollection(entries)
+        return entries
+    }
+
+    func exportQueue(to url: URL) throws {
+        let urls = upNextQueue.compactMap { film -> URL? in
+            guard film.url.isFileURL, permittedInQueue(film), !isPrivate(film) else { return nil }
+            return film.url
+        }
+        guard !urls.isEmpty else { throw APIError(message: "The queue has no local files to export.") }
+        try PlaylistFile.encode(urls).write(to: url, options: .atomic)
+    }
+
+    func playQueue(_ requested: Film? = nil) {
+        guard !playing else { return }
+        if let target = requested ?? upNextQueue.first(where: playableInQueue) {
+            play(target)
+        } else {
+            offlinePlaybackNotice = "No items in the queue are available to play."
+        }
+    }
+
+    func playNextInQueue() {
+        guard let target = upNextQueue.first(where: playableInQueue) else { return }
+        playback?.close()
+        play(target)
+    }
+
     let trakt = Trakt()
     @Published var generation = 0
     @Published private(set) var roots = defaults.stringArray(forKey: "roots") ?? []
@@ -862,6 +982,7 @@ final class Library: ObservableObject {
         collections = LibraryCollections.load(profileID: activeProfileID, from: defaults)
         smartFilters = SmartLibraryFilters.load(profileID: activeProfileID, from: defaults)
         homeLayout = HomeLayout.load(profileID: activeProfileID, from: defaults)
+        savedPlaylists = PlaybackPlaylists.load(activeProfileID, from: defaults)
         for film in films where values["tmdbMatch." + film.key] != nil {
             info.removeValue(forKey: film.id)
             unmatchedIDs.remove(film.id)
@@ -952,12 +1073,32 @@ final class Library: ObservableObject {
         guard let idx = videos.firstIndex(where: { $0.standardizedFileURL == fileURL.standardizedFileURL }),
               idx + 1 < videos.count else { return }
         let upcoming = videos[(idx + 1)...].prefix(12).map { Film($0) }
-        for f in upcoming {
-            if !upNextQueue.contains(f) { upNextQueue.append(f) }
-        }
+        enqueueCollection(Array(upcoming))
     }
 
     func openDropped(urls: [URL]) {
+        var firstPlaylistItem: Film?
+        let playlistFiles = urls.filter { $0.isFileURL && PlaylistFile.extensions.contains($0.pathExtension.lowercased()) }
+        for url in playlistFiles {
+            do {
+                let imported = try importPlaylist(url)
+                if firstPlaylistItem == nil { firstPlaylistItem = imported.first(where: playableInQueue) }
+            } catch { NSApp.presentError(error) }
+        }
+        if playlistFiles.count == urls.count {
+            if !playing, let firstPlaylistItem { play(firstPlaylistItem) }
+            return
+        }
+        let media = urls.filter {
+            $0.isFileURL && extensions.contains($0.pathExtension.lowercased()) &&
+                (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }.map { url in films.first(where: { $0.url == url }) ?? Film(url) }.filter(permittedInQueue)
+        if media.count > 1 {
+            if playback != nil { playback?.close() }
+            enqueueCollection(Array(media.dropFirst()))
+            play(media[0])
+            return
+        }
         if urls.count == 1, let only = urls.first, only.isFileURL { enqueueFinderSiblings(after: only) }
         var addedFolder = false
         for url in urls {
@@ -1871,14 +2012,19 @@ final class Library: ObservableObject {
         message = ""
         select(film)
         defaults.set(film.id, forKey: "last")
-        if upNextQueue.first == film {
-            upNextQueue.removeFirst()
+        let wasQueued = upNextQueue.contains { $0.id == film.id }
+        if wasQueued {
+            upNextQueue.removeAll { $0.id == film.id }
+            if !playedQueue.contains(where: { $0.id == film.id }) { playedQueue.append(film) }
+        } else if !restart {
+            playedQueue.removeAll()
         }
         let offset = restart ? 0 : (progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key)))
         let lastTS = lastWatchedDate(for: film)
         let resumeRewind: Double = (!restart && offset > 0 && offset < 95 && lastTS > 0
             && (Date().timeIntervalSinceReferenceDate - lastTS) >= 120) ? 3.0 : 0.0
-        let upNext = upNextQueue.first(where: { $0 != film }) ?? nextEpisode(after: film)
+        let upNext = upNextQueue.first(where: { $0.id != film.id && playableInQueue($0) })
+            ?? nextEpisode(after: film)
         let shouldAutoplayNext = defaults.object(forKey: "autoplayNextEpisode") as? Bool ?? true
         var creditsCompleted = false
         var lastServerCheckpoint = Date.distantPast
@@ -1899,8 +2045,9 @@ final class Library: ObservableObject {
                 guard let self else { return }
                 Task { @MainActor in
                     guard self.activeProfileID == viewerID else { return }
+                    let target = self.upNextQueue.first(where: self.playableInQueue) ?? next
                     self.playback?.close()
-                    self.play(next)
+                    self.play(target)
                 }
             }
         ) { [weak self] event, value in
@@ -1969,10 +2116,25 @@ final class Library: ObservableObject {
             if ["end", "stop", "error", "cancel"].contains(event) {
                 let completedNaturally = (event == "end")
                 playback = nil
-                if completedNaturally, shouldAutoplayNext, let upNext {
+                if completedNaturally {
                     Task { @MainActor in
-                        guard self.activeProfileID == viewerID else { return }
-                        self.play(upNext)
+                        guard self.activeProfileID == viewerID, !self.playing else { return }
+                        if self.queueRepeat == .one, self.playableInQueue(film) {
+                            self.play(film, restart: true)
+                            return
+                        }
+                        if self.queueRepeat == .all, wasQueued, !self.upNextQueue.contains(where: self.playableInQueue) {
+                            let repeated = self.playedQueue
+                            self.playedQueue.removeAll()
+                            self.enqueueCollection(repeated)
+                        }
+                        if let queued = self.upNextQueue.first(where: self.playableInQueue) {
+                            self.play(queued)
+                        } else if shouldAutoplayNext, let next = self.nextEpisode(after: film), self.playableInQueue(next) {
+                            self.play(next)
+                        } else {
+                            self.precomputeLetterbox()
+                        }
                     }
                 } else {
                     precomputeLetterbox()

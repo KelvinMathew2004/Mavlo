@@ -6507,7 +6507,21 @@ struct Mavlo: App {
     @State private var theaterSetupOpen = false
     @State private var openURLSheetOpen = false
     @State private var streamURLInput = ""
+    @State private var playbackQueueOpen = false
+    @State private var playbackJumpOpen = false
+    @State private var playbackJumpInput = ""
+    @State private var playbackJumpTarget: ObjectIdentifier?
+    @State private var mediaExportFilm: Film?
     @Environment(\.scenePhase) private var scenePhase
+
+    private func openPlaybackFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.movie, .video] + extensions.union(PlaylistFile.extensions)
+            .compactMap { UTType(filenameExtension: $0) }
+        guard panel.runModal() == .OK else { return }
+        library.openDropped(urls: panel.urls)
+    }
 
     private func presentAutomaticUpdateIfPossible() {
         guard scenePhase == .active, !library.playing, !updatesOpen,
@@ -6521,7 +6535,7 @@ struct Mavlo: App {
         WindowGroup {
             ZStack {
                 if let playback = library.playback {
-                    Screening(player: playback).id(playback.film.id)
+                    Screening(player: playback).id(ObjectIdentifier(playback))
                 } else {
                     Home(library: library)
                 }
@@ -6574,6 +6588,20 @@ struct Mavlo: App {
                 Text("Review the connected display and audio output, or open the assistant later in Settings.")
             }
             .sheet(isPresented: $theaterSetupOpen) { TheaterSetupView() }
+            .sheet(isPresented: $playbackQueueOpen) { PlaybackQueueView(library: library) }
+            .sheet(item: $mediaExportFilm) { film in MediaExportView(source: film.url) }
+            .alert("Jump to Time", isPresented: $playbackJumpOpen) {
+                TextField("Time", text: $playbackJumpInput)
+                Button("Jump") {
+                    guard let seconds = PlaybackTimeEntry.seconds(playbackJumpInput),
+                          let playback = library.playback, ObjectIdentifier(playback) == playbackJumpTarget else { return }
+                    playback.seek(to: seconds)
+                }
+                .disabled(PlaybackTimeEntry.seconds(playbackJumpInput) == nil)
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Enter seconds, minutes:seconds, or hours:minutes:seconds.")
+            }
             .sheet(isPresented: $updatesOpen) {
                 ReleaseUpdateView(updater: releaseUpdater)
             }
@@ -6602,6 +6630,15 @@ struct Mavlo: App {
         }
         .defaultSize(width: 1200, height: 780)
         .commands {
+            PlaybackMenuCommands(library: library, showQueue: { playbackQueueOpen = true }, showTimeEntry: {
+                guard let playback = library.playback else { return }
+                playbackJumpTarget = ObjectIdentifier(playback)
+                playbackJumpInput = ""
+                playbackJumpOpen = true
+            }, showExport: {
+                guard let film = library.playback?.film else { return }
+                mediaExportFilm = library.integrityTarget(for: film)
+            })
             CommandGroup(after: .help) {
                 Button("Play Audio Sync Test") { Task { await library.playAudioSyncTest() } }
                     .disabled(library.playing || library.preparingAudioSyncTest)
@@ -6627,7 +6664,8 @@ struct Mavlo: App {
                 }
             }
             CommandGroup(replacing: .newItem) {
-                Button("Add Movies or Folders…") { library.browse() }.keyboardShortcut("o", modifiers: .command)
+                Button("Open Files…") { openPlaybackFiles() }.keyboardShortcut("o", modifiers: .command)
+                Button("Add Movies or Folders…") { library.browse() }.keyboardShortcut("o", modifiers: [.command, .shift])
                 Button("Open Stream or URL…") { openURLSheetOpen = true }.keyboardShortcut("u", modifiers: .command)
                 Button("Rescan Library") { library.scan() }.keyboardShortcut("r", modifiers: .command)
                 if !library.privateFolders.isEmpty {

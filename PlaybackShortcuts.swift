@@ -47,8 +47,8 @@ struct PlaybackKey: Codable, Hashable {
         guard command else { return false }
         if control && key == "f" { return true }
         // Keep macOS editing, app/window commands and Mavlo's File menu available.
-        return ["space", "tab", "q", "w", "h", "m", ",", "o", "u", "r", "c", "v", "x", "a", "z"].contains(key)
-            || (key == "l" && shift)
+        return ["space", "tab", "q", "w", "h", "m", ",", "o", "u", "r", "c", "v", "x", "a", "z", "j"].contains(key)
+            || (["k", "l"].contains(key) && shift)
     }
 
     var displayName: String {

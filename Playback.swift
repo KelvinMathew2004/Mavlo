@@ -2280,8 +2280,8 @@ private enum TrackFormatter {
         return parts.joined(separator: " · ")
     }
 
-    static func subtitleLabel(lang: String, title: String, forced: Bool, fallbackID: String) -> String {
-        let language = languageName(for: lang)
+    static func subtitleLabel(lang: String, title: String, forced: Bool, fallbackID: String, external: Bool) -> String {
+        let language = SubtitleTrackMetadata.languageName(lang)
         let lowerTitle = title.lowercased()
         var qualifiers = [String]()
         if forced || lowerTitle.contains("forced") { qualifiers.append("Forced") }
@@ -2289,14 +2289,7 @@ private enum TrackFormatter {
         if lowerTitle.contains("commentary") { qualifiers.append("Commentary") }
         if lowerTitle.contains("signs") || lowerTitle.contains("songs") { qualifiers.append("Signs & Songs") }
 
-        var parts = [String]()
-        if let language {
-            parts.append(language)
-        } else if !title.isEmpty {
-            parts.append(title)
-        } else {
-            parts.append("Track \(fallbackID)")
-        }
+        var parts = [language ?? SubtitleTrackMetadata.readableTitle(title, external: external, fallbackID: fallbackID)]
         parts.append(contentsOf: qualifiers)
         return parts.joined(separator: " · ")
     }
@@ -2725,8 +2718,9 @@ enum OnlineSubtitleClient {
 
         let items = (decoded.subtitles ?? []).compactMap { item -> OnlineSubtitle? in
             guard let subURL = URL(string: item.url) else { return nil }
-            let name = TrackFormatter.languageName(for: item.lang) ?? item.lang.uppercased()
-            return OnlineSubtitle(id: item.id, lang: item.lang.lowercased(), displayLang: name, url: subURL)
+            let language = SubtitleTrackMetadata.languageTag(item.lang) ?? ""
+            let name = SubtitleTrackMetadata.languageName(language) ?? "Unknown language"
+            return OnlineSubtitle(id: item.id, lang: language, displayLang: name, url: subURL)
         }
 
         func rankStyledFirst(_ list: [OnlineSubtitle]) -> [OnlineSubtitle] {
@@ -2734,9 +2728,8 @@ enum OnlineSubtitleClient {
             let plain = list.filter { let e = $0.url.pathExtension.lowercased(); return e != "ass" && e != "ssa" }
             return styled + plain
         }
-        let prefs = Set(preferredLangs.map { $0.lowercased() })
-        let preferred = rankStyledFirst(items.filter { prefs.contains($0.lang) || prefs.contains(String($0.lang.prefix(2))) })
-        let others = rankStyledFirst(items.filter { !(prefs.contains($0.lang) || prefs.contains(String($0.lang.prefix(2)))) })
+        let preferred = rankStyledFirst(items.filter { SubtitleTrackMetadata.matches($0.lang, preferences: preferredLangs) })
+        let others = rankStyledFirst(items.filter { !SubtitleTrackMetadata.matches($0.lang, preferences: preferredLangs) })
         return preferred + others
     }
 
@@ -2745,7 +2738,8 @@ enum OnlineSubtitleClient {
               (resp as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty else { return nil }
         let safeID = sub.id.filter { $0.isLetter || $0.isNumber }
         let urlExt = sub.url.pathExtension.lowercased()
-        let preview = String(decoding: data.prefix(2048), as: UTF8.self)
+        let prepared = DownloadedSubtitleText.prepared(data)
+        let preview = prepared.text.map { String($0.prefix(2048)) } ?? String(decoding: data.prefix(2048), as: UTF8.self)
         let ext: String
         if urlExt == "ass" || urlExt == "ssa" || preview.contains("[Script Info]") || preview.contains("Dialogue:") {
             ext = urlExt == "ssa" ? "ssa" : "ass"
@@ -2754,9 +2748,10 @@ enum OnlineSubtitleClient {
         } else {
             ext = "srt"
         }
-        let dest = cache.appendingPathComponent("osub-\(filmKey)-\(safeID).\(ext)")
+        let language = SubtitleTrackMetadata.languageTag(sub.lang) ?? "und"
+        let dest = cache.appendingPathComponent("osub-\(filmKey)-\(safeID).\(language).\(ext)")
         do {
-            try data.write(to: dest, options: .atomic)
+            try prepared.data.write(to: dest, options: .atomic)
             return dest
         } catch { return nil }
     }
@@ -3688,6 +3683,7 @@ final class Playback: ObservableObject {
     private var segmentTask: Task<Void, Never>?
     private var onlineSubTask: Task<Void, Never>?
     private var autoSubTask: Task<Void, Never>?
+    private var externalSubtitleTask: Task<Void, Never>?
     private var statusTask: Task<Void, Never>?
     private var prewarmTask: Task<Void, Never>?
     private var shazamTask: Task<Void, Never>?
@@ -3779,6 +3775,16 @@ final class Playback: ObservableObject {
         if mid { return "Mid-Credits Scene" }
         if post { return "Post-Credits Scene" }
         return nil
+    }
+
+    func creditsEndEstimate(at time: Double) -> Double? {
+        guard film.episode == nil, match?.stingers_checked == true,
+              match?.original_language != nil else { return nil }
+        let segmentStarts = segments.filter { $0.kind == .credits }.map(\.start)
+        let chapterStarts = chapterMarks.filter { TraktPlaybackPolicy.chapterStartsCredits($0.title) }.map(\.time)
+        return PlaybackEndEstimate.creditsStart(duration: duration, position: time,
+            starts: segmentStarts + chapterStarts, chapters: chapterMarks.map(\.title),
+            midCredits: match?.has_mid_credits, postCredits: match?.has_post_credits)
     }
 
     func dismissStingerBanner() {
@@ -6091,12 +6097,12 @@ final class Playback: ObservableObject {
             subtitleRawAss = ""
             subtitleCueStyle = EmbeddedSubCueStyle()
         } else if cleanSDH {
-            subtitleText = SDHSubtitleCleaner.clean(rawSubtitleText, isAss: false)
-            subtitleRawAss = SDHSubtitleCleaner.clean(rawSubtitleAss, isAss: true)
+            subtitleText = SDHSubtitleCleaner.clean(DownloadedSubtitleText.repairPunctuation(rawSubtitleText), isAss: false)
+            subtitleRawAss = SDHSubtitleCleaner.clean(DownloadedSubtitleText.repairPunctuation(rawSubtitleAss), isAss: true)
             subtitleCueStyle = subtitleText.isEmpty ? EmbeddedSubCueStyle() : parseCueStyle(from: rawSubtitleAss)
         } else {
-            subtitleText = rawSubtitleText
-            subtitleRawAss = rawSubtitleAss
+            subtitleText = DownloadedSubtitleText.repairPunctuation(rawSubtitleText)
+            subtitleRawAss = DownloadedSubtitleText.repairPunctuation(rawSubtitleAss)
             subtitleCueStyle = parseCueStyle(from: rawSubtitleAss)
         }
         syncPiPSubtitle()
@@ -6511,14 +6517,26 @@ final class Playback: ObservableObject {
         }
     }
 
-    func loadExternalSubtitle(_ url: URL) {
+    func loadExternalSubtitle(_ url: URL, notify: Bool = true) {
         autoSubTask?.cancel()
-        subsVisible = true
-        surface.send(["sub-add", url.path, "select"])
-        syncedTrack = nil
-        subDelay = 0
-        surface.send(["set", "sub-delay", "0"])
-        showSyncStatus("Loaded " + url.lastPathComponent)
+        externalSubtitleTask?.cancel()
+        let tag = SubtitleTrackMetadata.languageFromFilename(url.path) ?? "und"
+        let qualifiedName = ServerCatalogueTitle.hash(url.path) + "." + tag + "." + url.pathExtension
+        let destination = cache.appendingPathComponent("repaired-subtitle-" + qualifiedName)
+        externalSubtitleTask = Task { [weak self] in
+            let file = await Task.detached(priority: .utility) {
+                DownloadedSubtitleText.preparedFile(url, destination: destination)
+            }.value
+            guard let self, !finished, !Task.isCancelled else { return }
+            subsVisible = true
+            let lang = SubtitleTrackMetadata.languageFromFilename(url.path) ?? ""
+            let title = SubtitleTrackMetadata.languageName(lang) ?? url.deletingPathExtension().lastPathComponent
+            surface.send(["sub-add", file.path, "select", title, lang])
+            syncedTrack = nil
+            subDelay = 0
+            surface.send(["set", "sub-delay", "0"])
+            if notify { showSyncStatus("Loaded " + url.lastPathComponent) }
+        }
     }
 
     func searchOnlineSubtitles() {
@@ -6557,6 +6575,7 @@ final class Playback: ObservableObject {
 
     func loadOnlineSubtitle(_ sub: OnlineSubtitle) {
         autoSubTask?.cancel()
+        externalSubtitleTask?.cancel()
         let key = film.key
         showSyncStatus("Downloading \(sub.displayLang) subtitles…")
         Task(priority: .userInitiated) { [weak self] in
@@ -6586,9 +6605,7 @@ final class Playback: ObservableObject {
         let prefs = preferredLanguages(forKey: "language")
         let subTracks = tracks.filter { $0.kind == "sub" }
         let hasPreferred = subTracks.contains { track in
-            let l = track.lang.lowercased()
-            let base = l.split(separator: "-").first.map(String.init) ?? l
-            return prefs.contains(l) || prefs.contains(base)
+            SubtitleTrackMetadata.matches(track.lang, preferences: prefs)
         }
         guard !hasPreferred else { return }
 
@@ -6609,8 +6626,7 @@ final class Playback: ObservableObject {
             }
             guard let self, let imdbID, !Task.isCancelled, !finished else { return }
             let results = await OnlineSubtitleClient.search(imdbID: imdbID, season: season, episode: episode, preferredLangs: prefs)
-            let prefSet = Set(prefs)
-            guard let best = results.first(where: { prefSet.contains($0.lang) || prefSet.contains(String($0.lang.prefix(2))) }),
+            guard let best = results.first(where: { SubtitleTrackMetadata.matches($0.lang, preferences: prefs) }),
                   !Task.isCancelled, !finished else { return }
             guard let file = await OnlineSubtitleClient.download(best, filmKey: key),
                   !Task.isCancelled, !finished else { return }
@@ -7233,10 +7249,7 @@ final class Playback: ObservableObject {
                         surface.send(["sub-add", file.path, "auto", track.title, track.language])
                     }
                 }
-                if let subtitle {
-                    subsVisible = true
-                    surface.send(["sub-add", subtitle.path, "select"])
-                }
+                if let subtitle { loadExternalSubtitle(subtitle, notify: false) }
                 refreshTracks()
                 applyPreferredAudio()
                 applySavedSubtitleAndAudioDelay()
@@ -7515,10 +7528,12 @@ final class Playback: ObservableObject {
         }
 
         if secondaryCaptions != "no" && !secondaryCaptions.isEmpty {
-            let secText = surface.read("secondary-sub-text").trimmingCharacters(in: .whitespacesAndNewlines)
+            let secText = DownloadedSubtitleText.repairPunctuation(
+                surface.read("secondary-sub-text").trimmingCharacters(in: .whitespacesAndNewlines)
+            )
             if secText != secondarySubtitleText {
                 secondarySubtitleText = secText
-                secondarySubtitleRawAss = secText.isEmpty ? "" : surface.read("secondary-sub-text/ass")
+                secondarySubtitleRawAss = secText.isEmpty ? "" : DownloadedSubtitleText.repairPunctuation(surface.read("secondary-sub-text/ass"))
             }
         } else if !secondarySubtitleText.isEmpty {
             secondarySubtitleText = ""
@@ -8041,7 +8056,12 @@ final class Playback: ObservableObject {
             let kind = surface.read(key + "type")
             guard kind == "audio" || kind == "sub" else { continue }
             let id = surface.read(key + "id")
-            let lang = surface.read(key + "lang")
+            let reportedLanguage = surface.read(key + "lang")
+            let externalPath = kind == "sub" ? surface.read(key + "external-filename") : ""
+            let lang = kind == "sub"
+                ? (SubtitleTrackMetadata.languageTag(reportedLanguage)
+                    ?? SubtitleTrackMetadata.languageFromFilename(externalPath) ?? "")
+                : reportedLanguage
             let rawTitle = surface.read(key + "title")
             let codec = surface.read(key + "codec")
             let channels = Int(surface.read(key + "demux-channel-count")) ?? 0
@@ -8049,7 +8069,7 @@ final class Playback: ObservableObject {
             let isImage = surface.read(key + "image") == "yes"
             let label = kind == "audio"
                 ? TrackFormatter.audioLabel(lang: lang, title: rawTitle, codec: codec, channels: channels, fallbackID: id)
-                : TrackFormatter.subtitleLabel(lang: lang, title: rawTitle, forced: forced, fallbackID: id)
+                : TrackFormatter.subtitleLabel(lang: lang, title: rawTitle, forced: forced, fallbackID: id, external: !externalPath.isEmpty)
             list.append(Track(
                 id: id,
                 title: label,
@@ -8069,7 +8089,10 @@ final class Playback: ObservableObject {
     }
 
     func choose(_ property: String, _ id: String) {
-        if property == "sid" { autoSubTask?.cancel() }
+        if property == "sid" {
+            autoSubTask?.cancel()
+            externalSubtitleTask?.cancel()
+        }
         if property == "aid" {
             softAudioTransition { [weak self] in self?.surface.send(["set", property, id]) }
         } else {
@@ -8721,6 +8744,7 @@ final class Playback: ObservableObject {
         segmentTask?.cancel()
         onlineSubTask?.cancel()
         autoSubTask?.cancel()
+        externalSubtitleTask?.cancel()
         prewarmTask?.cancel()
         shazamTask?.cancel()
         syncTask?.cancel()
@@ -10321,6 +10345,8 @@ struct Screening: View {
     private var controls: some View {
         let displayTime = drag ?? player.time
         let remaining = max(0, player.duration - displayTime)
+        let creditsEstimate = player.creditsEndEstimate(at: displayTime)
+        let endEstimate = creditsEstimate.map { max(0, $0 - displayTime) } ?? remaining
         return VStack(spacing: 12) {
             ZStack {
                 HStack(spacing: 10) {
@@ -10435,7 +10461,10 @@ struct Screening: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.84))
                     if player.duration > 60 {
-                        Text("Ends \(endsAtClock(remaining))")
+                        Group {
+                            if creditsEstimate != nil { Text("Credits at \(endsAtClock(endEstimate))") }
+                            else { Text("Ends \(endsAtClock(endEstimate))") }
+                        }
                             .font(.system(size: 9.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(.white.opacity(0.50))
                     }

@@ -65,6 +65,7 @@ cat > "$app/Info.plist" <<'PLIST'
       <string>webm</string><string>mpg</string><string>mpeg</string><string>wmv</string>
       <string>flv</string><string>vob</string><string>ogv</string><string>mxf</string>
       <string>3gp</string><string>iso</string><string>img</string><string>dsf</string><string>dff</string>
+      <string>m3u</string><string>m3u8</string><string>pls</string>
     </array>
     <key>LSItemContentTypes</key>
     <array>
