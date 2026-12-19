@@ -240,6 +240,12 @@ swiftc ReleaseUpdateManifest.swift SignedReleaseVerifier.swift Tests/ReleaseUpda
 .build/ReleaseUpdateTests
 ```
 
+### Server compatibility
+
+After building Mavlo with `build.sh`, run `bash Tests/run-server-compatibility.sh`. The runner uses the existing libmpv build and starts a local fixture, so it needs no server credentials. Set `MAVLO_MPV_DIR` if libmpv was built outside `.build/mpv`.
+
+The suite compiles the production clients and checks each server’s authenticated catalogue, expired and refreshed credentials, watch-state timestamps and writes, external subtitles, original media bytes, and download progress. It covers distinct library, media-source, part, and subtitle IDs, including multiple renditions. The fixtures validate request and response handling. They do not replace testing against live server versions.
+
 ## Credits
 
 Powered by [mpv](https://github.com/mpv-player/mpv), [FFmpeg](https://ffmpeg.org/), [libass](https://github.com/libass/libass), and [libplacebo](https://code.videolan.org/videolan/libplacebo), rendered natively through Apple's Metal, CoreAudio, VideoToolbox, AVKit, and Vision frameworks. Provider trademarks and logos belong to their respective owners.

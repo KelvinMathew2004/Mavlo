@@ -219,7 +219,9 @@ extension MediaServerClient {
                 return
             }
             if change.event == .reset || (!state.watched && remote?.watched == true) {
-                _ = try await response(serviceRequest(server, path: played, method: "DELETE"))
+                let emby = server.kind == .emby
+                _ = try await response(serviceRequest(server, path: emby ? played + "/Delete" : played,
+                                                       method: emby ? "POST" : "DELETE"))
             }
             if complete || (state.watched && remote?.watched == false) {
                 _ = try await response(serviceRequest(server, path: played, method: "POST"))

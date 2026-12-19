@@ -6381,7 +6381,9 @@ final class MavloAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+#if !MAVLO_SERVER_COMPATIBILITY_TESTS
 @main
+#endif
 struct Mavlo: App {
     @NSApplicationDelegateAdaptor(MavloAppDelegate.self) private var appDelegate
     @StateObject private var library = Library()

@@ -50,7 +50,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Persist partial downloads across relaunches and resume with freshly authorized byte-range requests.
 - [x] Add optional storage limits and sidecar subtitle downloads.
 - [x] Queue server watch-state updates while offline. Reconcile server timestamps and isolate queues by server sign-in.
-- [ ] Add a per-server compatibility suite for authentication, token expiry, watch state, subtitles, estimates, and alternate source IDs.
+- [x] Add a loopback compatibility suite for Plex, Jellyfin, and Emby covering authentication, token expiry, watch state, subtitles, download estimates, and distinct source IDs.
 - [x] Keep the last successful server listing visible when a running session loses its connection.
 - [x] Persist a credential-free server catalogue for offline browsing across relaunches.
 - [ ] Evaluate cloud storage sources after offline mode is stable, beginning with the services users request.
