@@ -96,6 +96,7 @@ final class Trakt: ObservableObject {
     @Published var status = ""
     @Published var connecting = false
     @Published var connected = false
+    @Published private(set) var watchStatus = ""
 
     private var activeProfileID: String = defaults.string(forKey: "activeProfileID") ?? "default"
     private(set) var sessionID = UUID()
@@ -105,11 +106,28 @@ final class Trakt: ObservableObject {
         sessionID = UUID()
         pending?.cancel()
         pending = nil
+        watchStatus = ""
+        failedCompletion = nil
         refreshTask?.cancel()
         refreshTask = nil
     }
 
     private var pending: Task<Void, Never>?
+
+    private struct HTTPFailure: LocalizedError {
+        let code: Int
+        let path: String
+        let retryAfter: TimeInterval?
+        var errorDescription: String? { "Trakt returned HTTP \(code) for \(path)." }
+    }
+
+    private var failedCompletion: (film: Film, match: Match?)?
+    var canRetryCompletion: Bool { failedCompletion != nil }
+
+    func retryCompletion() {
+        guard let failedCompletion else { return }
+        send(failedCompletion.film, failedCompletion.match, event: "stop", progress: 100)
+    }
     private var client: String { defaults.string(forKey: "client") ?? "" }
 
     var oauthAccountKey: String {
@@ -121,6 +139,15 @@ final class Trakt: ObservableObject {
     }
 
     init() {
+        if Bundle.main.bundleIdentifier == "com.kelvinmathew.mavlo",
+           let restored = TraktPlaybackPolicy.restoredClient(
+               current: defaults.string(forKey: "client"),
+               legacy: ["local.Mavlo", "local.Defuse.signed", "local.Defuse"].map { domain in
+                   defaults.persistentDomain(forName: domain)?["client"] as? String
+               }
+           ) {
+            defaults.set(restored, forKey: "client")
+        }
         refreshConnectionState()
     }
 
@@ -155,7 +182,9 @@ final class Trakt: ObservableObject {
         let (data, response) = try await URLSession.shared.data(for: request)
         let http = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(http) else {
-            throw APIError(message: "Trakt returned HTTP \(http) for \(path)")
+            let retryAfter = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")
+                .flatMap { TimeInterval($0) }
+            throw HTTPFailure(code: http, path: path, retryAfter: retryAfter)
         }
         return try JSONSerialization.jsonObject(with: data) as? JSON ?? [:]
     }
@@ -216,12 +245,12 @@ final class Trakt: ObservableObject {
         }
     }
 
-    func access() async throws -> String {
+    func access(forceRefresh: Bool = false) async throws -> String {
         guard connected, !client.isEmpty else { throw APIError(message: "Reconnect Trakt") }
         if let refreshTask { return try await refreshTask.value }
         let token = try JSONSerialization.jsonObject(with: Data(Vault.read(oauthAccountKey).utf8)) as? JSON ?? [:]
         let expiry = (token["created_at"] as? Double ?? 0) + (token["expires_in"] as? Double ?? 0)
-        if expiry >= Date().timeIntervalSince1970 + 90, let value = token["access_token"] as? String {
+        if !forceRefresh, expiry >= Date().timeIntervalSince1970 + 90, let value = token["access_token"] as? String {
             return value
         }
 
@@ -283,18 +312,60 @@ final class Trakt: ObservableObject {
         return ids
     }
 
+    private func postPlayback(_ path: String, body: JSON, session: UUID, identifier: String,
+                              completion: Bool) async throws -> JSON {
+        var refresh = false
+        var refreshed = false
+        var retried = false
+        while true {
+            guard sessionID == session, client == identifier, connected, !Task.isCancelled else {
+                throw CancellationError()
+            }
+            let token = try await access(forceRefresh: refresh)
+            refresh = false
+            guard sessionID == session, client == identifier, !Task.isCancelled else { throw CancellationError() }
+            do {
+                return try await post(path, body, token: token)
+            } catch let error as HTTPFailure where completion && error.code == 409 {
+                return ["action": "scrobble"]
+            } catch let error as HTTPFailure where error.code == 401 && !refreshed {
+                refreshed = true
+                refresh = true
+            } catch let error as HTTPFailure where completion && !retried &&
+                ((500...599).contains(error.code) || (error.code == 429 && (error.retryAfter ?? 3) <= 10)) {
+                retried = true
+                try await Task.sleep(for: .seconds(max(1, error.retryAfter ?? 3)))
+            } catch let error as URLError where completion && !retried &&
+                [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains(error.code) {
+                retried = true
+                try await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+
     func send(_ film: Film, _ match: Match?, event: String, progress: Double = 0, rating: Int? = nil) {
-        guard connected, !client.isEmpty else { return }
-        let clampedProgress = progress.isFinite ? min(100.0, max(0.0, (progress * 100.0).rounded() / 100.0)) : 0.0
+        guard activeProfileID != "guest" else { return }
+        let completion = rating == nil && event == "stop" && progress.isFinite && progress >= 100
+        guard connected, !client.isEmpty else {
+            if completion {
+                watchStatus = "Watched in Mavlo. Connect Trakt to sync this viewing."
+                failedCompletion = (film, match)
+            }
+            return
+        }
+        let clampedProgress = TraktPlaybackPolicy.normalizedProgress(progress)
         let session = sessionID
         let identifier = client
         let previous = pending
         pending = Task {
             await previous?.value
             guard sessionID == session, client == identifier, connected, !Task.isCancelled else { return }
-            var item: JSON = ["title": film.title]
-            if let year = Int(film.year) { item["year"] = year }
-            if let match { item["ids"] = ["tmdb": match.id] }
+            var item: JSON = ["title": match?.title ?? match?.name ?? film.title]
+            let date = film.episode == nil ? match?.release_date : match?.first_air_date
+            if let year = Int(String((date ?? film.year).prefix(4))) { item["year"] = year }
+            if let id = match?.id ?? (film.episode == nil ? film.remoteTMDBID : nil), id > 0 {
+                item["ids"] = ["tmdb": id]
+            }
             var body: JSON = ["movie": item, "progress": clampedProgress]
             if let season = film.season, let number = film.episode {
                 let episode: JSON = ["number": number, "season": season]
@@ -308,20 +379,35 @@ final class Trakt: ObservableObject {
                 body = ["movies": [item]]
             }
             do {
-                let token = try await access()
+                let endpoint = rating == nil
+                    ? TraktPlaybackPolicy.endpoint(event: event, progress: progress)
+                    : "sync/ratings"
+                let response = try await postPlayback(endpoint, body: body, session: session,
+                                                      identifier: identifier, completion: completion)
                 guard sessionID == session, client == identifier, !Task.isCancelled else { return }
-                let endpoint = rating == nil ? "scrobble/" + event : "sync/ratings"
-                let response = try await post(endpoint, body, token: token)
                 if let missing = response["not_found"] as? JSON,
                    missing.values.contains(where: { ($0 as? [Any])?.isEmpty == false }) {
-                    throw APIError(message: "Trakt couldn't match " + film.title)
+                    throw APIError(message: "Trakt couldn’t match this title. Check its metadata match.")
                 }
-                let actionText = rating == nil
-                    ? "Trakt · " + (response["action"] as? String ?? event)
-                    : "Rating synced to Trakt"
-                if sessionID == session { status = actionText }
+                if completion {
+                    guard TraktPlaybackPolicy.confirmedCompletion(action: response["action"] as? String) else {
+                        throw APIError(message: "Trakt did not confirm the completed viewing.")
+                    }
+                    if failedCompletion?.film.id == film.id { failedCompletion = nil }
+                    watchStatus = "Watched on Trakt · " + film.title
+                } else {
+                    status = rating == nil
+                        ? "Trakt · " + (response["action"] as? String ?? event)
+                        : "Rating synced to Trakt"
+                }
             } catch {
-                if sessionID == session { status = error.localizedDescription }
+                guard sessionID == session, client == identifier, !Task.isCancelled else { return }
+                if completion {
+                    failedCompletion = (film, match)
+                    watchStatus = "Watched in Mavlo. Trakt sync failed. " + error.localizedDescription
+                } else {
+                    status = error.localizedDescription
+                }
             }
         }
     }

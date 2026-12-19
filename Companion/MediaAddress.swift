@@ -18,10 +18,4 @@ struct MediaAddress: Hashable, Sendable {
     var resumeKey: String {
         "companion.resume." + SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
     }
-
-    static func resumePosition(_ position: Double, duration: Double) -> Double {
-        guard position.isFinite, duration.isFinite, duration > 0, position >= 5,
-              position < duration - min(15, duration * 0.05) else { return 0 }
-        return position
-    }
 }

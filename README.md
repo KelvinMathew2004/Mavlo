@@ -266,6 +266,14 @@ Run `bash Tests/run-playback-fixtures.sh` after building libmpv. The suite gener
 
 Run `bash Tests/run-pip-fixture.sh` in a logged-in macOS graphical session for the native PiP regression. It opens an independent synthetic-video window, checks entry and return three times with the production player and PiP controller, and checks that programmatic exit does not pause playback. The test prints the route and display backing scale.
 
+### Audio sync calibration
+
+Choose **Help → Play Audio Sync Test**. Open the player’s audio controls and adjust **Audio Sync** until the quiet tone aligns with the square flashing. Save the delay for the current output when it lines up. The clip loops through Mavlo’s regular playback pipeline and uses stereo PCM. Confirm the result with a real Atmos track if the receiver reports a different delay for encoded audio.
+
+### Trakt watch tracking
+
+Mavlo sends a completed viewing at a named credits chapter, a detected credits segment, or natural playback end. Pausing or leaving a title early saves progress. **Settings → Accounts → Trakt** shows when Trakt confirms a viewing. **Retry Watched Sync** retries a failed viewing during the current app session. After reconnecting, **Sync Last Watched Title** can send the last completed local viewing.
+
 ### Playback diagnostics and dependencies
 
 Choose **Help → Export Playback Diagnostics…** to save a JSON report of the current playback session and the most recent playback failure. The report includes selected technical measurements and categorized log signals. The export omits movie titles, paths, server addresses, device identities, credentials, and raw log messages. **Help → Export Redacted Crash Summary…** creates a separate local JSON summary from a Mavlo macOS .ips report you select. Review the saved file before sharing it.

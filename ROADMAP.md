@@ -41,6 +41,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Save and reapply live Library filters per viewer.
 - [x] Add optional Home shelves with viewer-specific order, visibility, and a reset to the original layout.
 - [x] Offer the theater assistant during first launch for new libraries and keep it available in Settings.
+- [x] Add a looping flash-and-tone audio sync test with per-output delay saving.
 - [x] Save per-display cinema presets for SDR projection, OLED, and laptop playback.
 - [x] Add playback shortcut editing with conflict detection and a reset action.
 - [x] Add customizable playback gestures with a reset action.
@@ -79,5 +80,5 @@ The original audit also requires follow-through beyond the current Mac milestone
 
 - [ ] Confirm the project’s distribution license and the corresponding source and build information for bundled dependencies and shaders.
 - [ ] Implement and validate direct Google Drive, Dropbox, and OneDrive adapters. The current Mac release candidate uses Finder-backed folders and WebDAV.
-- [ ] Complete the mobile library, offline playback, and playback handoff. The companion currently opens direct HTTPS video and HLS.
+- Defer mobile library UI and distribution. Keep playback rules reusable by the existing companion prototype.
 - [ ] Verify the release build with two Apple Accounts, an Epson HDMI display and Atmos receiver, a non-Retina display, and a clean Mac. The local signed candidate and synthetic fixture results do not exercise those environments.

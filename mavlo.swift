@@ -6013,6 +6013,9 @@ struct Preferences: View {
                         Button("Sync History") {
                             library.syncTraktNow()
                         }
+                        if library.lastWatchedTraktTitle != nil && !trakt.canRetryCompletion {
+                            Button("Sync Last Watched Title") { library.syncLastWatchedToTrakt() }
+                        }
                     } else {
                         Button("Connect Trakt (\(library.activeProfile.name))") {
                             client = client.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6028,6 +6031,12 @@ struct Preferences: View {
                     Spacer()
                     Link("Register app", destination: URL(string: "https://trakt.tv/oauth/applications")!)
                         .font(.caption)
+                }
+                if !trakt.watchStatus.isEmpty {
+                    Text(trakt.watchStatus).font(.caption).foregroundStyle(.secondary)
+                    if trakt.connected && trakt.canRetryCompletion {
+                        Button("Retry Watched Sync") { trakt.retryCompletion() }
+                    }
                 }
                 if !trakt.status.isEmpty {
                     Text(trakt.status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -6505,6 +6514,8 @@ struct Mavlo: App {
         .defaultSize(width: 1200, height: 780)
         .commands {
             CommandGroup(after: .help) {
+                Button("Play Audio Sync Test") { Task { await library.playAudioSyncTest() } }
+                    .disabled(library.playing || library.preparingAudioSyncTest)
                 Button("Export Redacted Crash Summary…") {
                     CrashReportExportPanel.export()
                 }

@@ -9,7 +9,7 @@ From the repository root, with Xcode 27 installed on an Apple silicon Mac:
 ```sh
 bash Companion/build-simulator.sh tvos
 bash Companion/build-simulator.sh ios
-swiftc Companion/MediaAddress.swift Tests/CompanionMediaTests.swift -o /tmp/mavlo-companion-tests
+swiftc PlaybackResume.swift Companion/MediaAddress.swift Tests/CompanionMediaTests.swift -o /tmp/mavlo-companion-tests
 /tmp/mavlo-companion-tests
 ```
 

@@ -11,7 +11,7 @@ output="${MAVLO_COMPANION_OUTPUT:-$PWD/../.build/companion-$platform}"
 app="$output/MavloCompanion.app"
 mkdir -p "$app"
 xcrun --sdk "$sdk" swiftc -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "$target" \
-    -parse-as-library MediaAddress.swift MavloCompanion.swift -o "$app/MavloCompanion"
+    -parse-as-library ../PlaybackResume.swift MediaAddress.swift MavloCompanion.swift -o "$app/MavloCompanion"
 python3 - "$app" "$family" "$bundle_platform" <<'PY'
 import plistlib, sys
 from pathlib import Path

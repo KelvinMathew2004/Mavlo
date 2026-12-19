@@ -102,7 +102,7 @@ private struct CompanionPlayback: View {
             let playback = AVPlayer(playerItem: item)
             player = playback
             let duration = try? await asset.load(.duration)
-            let resume = MediaAddress.resumePosition(UserDefaults.standard.double(forKey: media.resumeKey),
+            let resume = PlaybackResume.resumePosition(UserDefaults.standard.double(forKey: media.resumeKey),
                                                       duration: duration?.seconds ?? .nan)
             if resume > 0 {
                 _ = await playback.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
@@ -131,7 +131,7 @@ private struct CompanionPlayback: View {
         let duration = item.duration.seconds
         let position = playback.currentTime().seconds
         guard duration.isFinite, duration > 0, position.isFinite else { return }
-        let saved = MediaAddress.resumePosition(position, duration: duration)
+        let saved = PlaybackResume.resumePosition(position, duration: duration)
         if saved > 0 { UserDefaults.standard.set(saved, forKey: media.resumeKey) }
         else { UserDefaults.standard.removeObject(forKey: media.resumeKey) }
     }

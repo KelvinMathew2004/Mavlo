@@ -2563,7 +2563,7 @@ enum SegmentLookup {
                       nextTime - ch.time <= 210 {
                 found.append(SkipSegment(id: "ch-intro-\(idx)", kind: .intro, start: ch.time, end: nextTime))
             } else if !found.contains(where: { $0.kind == .credits }),
-                      (lower.contains("credit") || lower.contains("ending") || lower.contains("outro")),
+                      TraktPlaybackPolicy.chapterStartsCredits(ch.title),
                       ch.time > duration * 0.65 {
                 found.append(SkipSegment(id: "ch-credits-\(idx)", kind: .credits, start: ch.time, end: nextTime))
             }
@@ -3502,6 +3502,7 @@ actor SpeakerSubtitleTracker {
 final class Playback: ObservableObject {
     let surface = MovieView()
     let film: Film
+    let isAudioSyncTest: Bool
     let match: Match?
     let nextEpisode: Film?
     let bluRayTitle: BluRayTitle?
@@ -3887,9 +3888,11 @@ final class Playback: ObservableObject {
          resumeRewindSeconds: Double = 0.0,
          subtitle: URL?,
          bluRayTitle: BluRayTitle? = nil,
+         isAudioSyncTest: Bool = false,
          onPlayNext: ((Film) -> Void)? = nil,
          report: @escaping (String, Double) -> Void) {
         self.film = film
+        self.isAudioSyncTest = isAudioSyncTest
         self.match = match
         self.nextEpisode = nextEpisode
         self.servers = servers
@@ -3904,7 +3907,7 @@ final class Playback: ObservableObject {
     }
 
     private var percent: Double {
-        duration > 0 ? min(100, max(0, time * 100 / duration)) : offset
+        PlaybackResume.percentage(elapsed: time, duration: duration) ?? offset
     }
 
     var activeSegment: SkipSegment? {
@@ -4692,7 +4695,7 @@ final class Playback: ObservableObject {
     }
 
     func run() async {
-        let keepBars = defaults.bool(forKey: "keepBlackBars")
+        let keepBars = isAudioSyncTest || defaults.bool(forKey: "keepBlackBars")
         let ambientBrightness = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
         let ambientSpread = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
         surface.setAmbientEnabled(ambientEnabled, brightness: ambientBrightness, spread: ambientSpread)
@@ -4865,6 +4868,10 @@ final class Playback: ObservableObject {
             }
         }
         if hideSubs { options["sid"] = "no" }
+        if isAudioSyncTest {
+            options["loop-file"] = "inf"
+            options["sub-auto"] = "no"
+        }
         guard !finished else { return }
 
         lastAppliedSwresample = swresampleOption(for: route.device)
@@ -5652,15 +5659,19 @@ final class Playback: ObservableObject {
     }
 
     func setAudioDelay(_ value: Double) {
-        audioDelay = (value * 1000).rounded() / 1000
-        let devBase = resolvedAudioDevice.map { defaults.double(forKey: "deviceAudioDelay." + $0.uid) } ?? 0
-        let movieDelta = ((audioDelay - devBase) * 1000).rounded() / 1000
-        if abs(movieDelta) >= 0.005 {
-            defaults.set(movieDelta, forKey: "movieAudioOffset." + film.key)
-        } else {
-            defaults.removeObject(forKey: "movieAudioOffset." + film.key)
+        guard value.isFinite else { return }
+        let adjusted = isAudioSyncTest ? min(0.5, max(-0.5, value)) : value
+        audioDelay = (adjusted * 1000).rounded() / 1000
+        if !isAudioSyncTest {
+            let devBase = resolvedAudioDevice.map { defaults.double(forKey: "deviceAudioDelay." + $0.uid) } ?? 0
+            let movieDelta = ((audioDelay - devBase) * 1000).rounded() / 1000
+            if abs(movieDelta) >= 0.005 {
+                defaults.set(movieDelta, forKey: "movieAudioOffset." + film.key)
+            } else {
+                defaults.removeObject(forKey: "movieAudioOffset." + film.key)
+            }
+            defaults.removeObject(forKey: "audiodelay." + film.key)
         }
-        defaults.removeObject(forKey: "audiodelay." + film.key)
         surface.send(["set", "audio-delay", String(format: "%.3f", audioDelay)])
         if spatialAudioActive {
             spatialAudio.seek(to: max(0, time - audioDelay))
@@ -7174,7 +7185,7 @@ final class Playback: ObservableObject {
         if !debandChecked { checkAutoDeband() }
         if !bwdifApplied { checkAutoBWDIF() }
         if !refreshSynced { checkRefreshRate() }
-        if !segmentsLoaded && duration > 30 { loadSkipSegments() }
+        if !isAudioSyncTest && !segmentsLoaded && duration > 30 { loadSkipSegments() }
         if !intermissionChecked && duration >= 8400 { checkIntermissionIfNeeded() }
         if !stingerNotified, stingerLabel != nil, duration >= 3600 {
             let hasCreditsSeg = segments.contains { $0.kind == .credits }
@@ -7206,7 +7217,7 @@ final class Playback: ObservableObject {
                 if showSpecs { refreshSpecs() }
             }
         }
-        if !letterboxStarted && !letterboxVerified && duration > 0 { checkLetterbox() }
+        if !isAudioSyncTest && !letterboxStarted && !letterboxVerified && duration > 0 { checkLetterbox() }
         if !prewarmStarted && duration > 15 && film.url.isFileURL {
             prewarmStarted = true
             let f = film
@@ -7285,9 +7296,12 @@ final class Playback: ObservableObject {
                 checkDolbyVisionProfile5()
             }
         }
-        if !creditsCompletedSent,
-           let cred = segments.first(where: { $0.kind == .credits }),
-           time >= cred.start {
+        let declaredCredits = segments.filter { $0.kind == .credits }.map(\.start)
+        let chapterCredits = chapterMarks.filter { TraktPlaybackPolicy.chapterStartsCredits($0.title) }.map(\.time)
+        if !creditsCompletedSent, TraktPlaybackPolicy.completedAtCredits(
+            time: time, duration: duration, playing: !paused,
+            secondsSinceSeek: Date().timeIntervalSince(lastSeekAt), starts: declaredCredits + chapterCredits
+        ) {
             creditsCompletedSent = true
             report("credits", 100)
             triggerStingerBannerIfAvailable()
@@ -7857,7 +7871,7 @@ final class Playback: ObservableObject {
         }
         if let total = Double(surface.read("duration")), total.isFinite, total != duration {
             duration = total
-            if total > 0 && defaults.double(forKey: "duration." + film.key) <= 0 {
+            if !isAudioSyncTest && total > 0 && defaults.double(forKey: "duration." + film.key) <= 0 {
                 defaults.set(total, forKey: "duration." + film.key)
             }
         }
@@ -8563,7 +8577,7 @@ final class Playback: ObservableObject {
         try? FileManager.default.removeItem(at: cache.appendingPathComponent("live_status.json"))
         surface.shutdown()
         if error { report("error", position) }
-        else if started { report("stop", position) }
+        else if started { report(completed ? "end" : "stop", position) }
         else { report("cancel", position) }
     }
 }
@@ -9419,7 +9433,11 @@ struct Screening: View {
                         Button("+50ms") { player.adjustAudioDelay(by: 0.05) }
                     }
                     .controlSize(.small)
-                    if !player.currentAudioDeviceName.isEmpty && abs(player.audioDelay) >= 0.005 {
+                    if player.isAudioSyncTest {
+                        Text("Hear the tone before the flash? Increase the delay. Hear it after the flash? Decrease it.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !player.currentAudioDeviceName.isEmpty && (player.isAudioSyncTest || abs(player.audioDelay) >= 0.005) {
                         Button("Save default for \(player.currentAudioDeviceName)") {
                             player.saveAudioDelayForCurrentDevice()
                         }

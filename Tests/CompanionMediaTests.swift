@@ -11,10 +11,13 @@ struct CompanionMediaTests {
         for invalid in ["http://example.com/movie.mp4", "file:///movie.mp4", "https://user:password@example.com/movie.mp4", "https://example.com/#private", "https://", "https://example.com/\nvideo"] {
             precondition(MediaAddress(invalid) == nil, "accepted invalid URL")
         }
-        precondition(MediaAddress.resumePosition(42, duration: 120) == 42)
-        precondition(MediaAddress.resumePosition(119, duration: 120) == 0)
-        precondition(MediaAddress.resumePosition(.nan, duration: 120) == 0)
-        precondition(MediaAddress.resumePosition(80, duration: .infinity) == 0)
+        precondition(PlaybackResume.resumePosition(42, duration: 120) == 42)
+        precondition(PlaybackResume.resumePosition(119, duration: 120) == 0)
+        precondition(PlaybackResume.resumePosition(.nan, duration: 120) == 0)
+        precondition(PlaybackResume.resumePosition(80, duration: .infinity) == 0)
+        precondition(PlaybackResume.percentage(elapsed: 50, duration: 100) == 50)
+        precondition(PlaybackResume.percentage(elapsed: 105, duration: 100) == 100)
+        precondition(PlaybackResume.percentage(elapsed: .nan, duration: 100) == nil)
         print("Companion media address and resume checks passed")
     }
 }

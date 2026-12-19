@@ -202,6 +202,7 @@ final class Library: ObservableObject {
     @Published var progress = [String: Double]()
     @Published var playback: Playback?
     var playing: Bool { playback != nil }
+    @Published private(set) var preparingAudioSyncTest = false
     @Published var message = ""
     @Published var rating = 0
     @Published var hardwareSummary = ""
@@ -1091,6 +1092,19 @@ final class Library: ObservableObject {
         Task { await CloudSyncManager.shared.push(filmKey: conflict.id, record: record) }
     }
 
+    var lastWatchedTraktTitle: Film? {
+        guard let id = defaults.string(forKey: "last"),
+              let film = films.first(where: { $0.id == id }),
+              isWatched(film), isAllowedForActiveProfile(film),
+              privateFoldersUnlocked || !isPrivate(film) else { return nil }
+        return film
+    }
+
+    func syncLastWatchedToTrakt() {
+        guard let film = lastWatchedTraktTitle else { return }
+        trakt.send(film, info[film.id], event: "stop", progress: 100)
+    }
+
     /// Manually or automatically pulls watch progress, watched checkmarks, and ratings from Trakt.
     func syncTraktNow() {
         let currentFilms = films
@@ -1486,7 +1500,7 @@ final class Library: ObservableObject {
             defaults.set(true, forKey: pKey("watched.", film.key))
             defaults.set(ts, forKey: pKey("lastWatched.", film.key))
             mirrorStateByMediaID(film, progress: 100.0, watched: true, lastWatched: ts)
-            if !isGuestProfile, trakt.connected {
+            if !isGuestProfile {
                 trakt.send(film, info[film.id], event: "stop", progress: 100)
             }
             queueServerWatch(film, event: .watched, progress: 100)
@@ -1646,7 +1660,7 @@ final class Library: ObservableObject {
     }
 
     func isWatched(_ film: Film) -> Bool {
-        defaults.bool(forKey: pKey("watched.", film.key)) || (progress[film.id] ?? 0) >= 80
+        defaults.bool(forKey: pKey("watched.", film.key)) || (progress[film.id] ?? 0) >= 100
     }
 
     func metadata(_ film: Film) async {
@@ -1713,6 +1727,27 @@ final class Library: ObservableObject {
             .first
     }
 
+    func playAudioSyncTest() async {
+        guard !playing, !preparingAudioSyncTest else { return }
+        preparingAudioSyncTest = true
+        defer { preparingAudioSyncTest = false }
+        let viewer = activeProfileID
+        let tool = bundledToolPath("ffmpeg")
+        do {
+            let url = try await Task.detached(priority: .userInitiated) {
+                try AudioSyncCalibration.generate(in: cache, ffmpeg: tool)
+            }.value
+            guard !Task.isCancelled, !playing, activeProfileID == viewer else { return }
+            playback = Playback(film: Film(url), offset: 0, subtitle: nil, isAudioSyncTest: true) { [weak self] event, _ in
+                guard let self, ["end", "stop", "error", "cancel"].contains(event) else { return }
+                self.playback = nil
+                if event == "error" { NSApp.presentError(AudioSyncCalibration.GenerationError.failed) }
+            }
+        } catch {
+            NSApp.presentError(error)
+        }
+    }
+
     func play(_ requested: Film, restart: Bool = false, subtitle: URL? = nil, bluRayTitle: BluRayTitle? = nil) {
         guard !playing else { return }
         let film = currentServerFilm(requested)
@@ -1760,16 +1795,19 @@ final class Library: ObservableObject {
                 guard let self else { return }
                 Task { @MainActor in
                     guard self.activeProfileID == viewerID else { return }
-                    self.playback?.close(completed: true)
+                    self.playback?.close()
                     self.play(next)
                 }
             }
         ) { [weak self] event, value in
             guard let self, activeProfileID == viewerID else { return }
             if event == "error" { message = "Playback failed. See playback.log in ~/Library/Caches/Mavlo." }
-            if event == "credits" {
+            if (event == "credits" || event == "end"), !creditsCompleted {
                 creditsCompleted = true
-                if !self.isGuestProfile { WatchStatsStore.shared.recordCompletion(filmKey: film.key) }
+                if !self.isGuestProfile {
+                    WatchStatsStore.shared.recordCompletion(filmKey: film.key)
+                    WatchStatsStore.shared.flush()
+                }
                 let ts = Date().timeIntervalSinceReferenceDate
                 progress[film.id] = 100
                 defaults.set(100.0, forKey: pKey("resume.", film.key))
@@ -1777,7 +1815,7 @@ final class Library: ObservableObject {
                 defaults.set(ts, forKey: pKey("lastWatched.", film.key))
                 mirrorStateByMediaID(film, progress: 100.0, watched: true, lastWatched: ts)
                 if !isGuestProfile {
-                    if trakt.connected { trakt.send(film, info[film.id], event: "stop", progress: 100) }
+                    trakt.send(film, info[film.id], event: "stop", progress: 100)
                     if activeProfileID == "default" {
                         self.pushCloudState(for: film)
                         if let watchScope {
@@ -1786,20 +1824,15 @@ final class Library: ObservableObject {
                         }
                     }
                 }
-                return
             }
-            if event != "error" && event != "cancel" {
-                let effectiveValue = (creditsCompleted && event == "stop") ? 100.0 : value
+            if event == "credits" { return }
+            if !creditsCompleted && event != "error" && event != "cancel" {
+                let effectiveValue = min(99.0, TraktPlaybackPolicy.normalizedProgress(value))
                 let ts = Date().timeIntervalSinceReferenceDate
                 progress[film.id] = effectiveValue
                 defaults.set(effectiveValue, forKey: pKey("resume.", film.key))
                 defaults.set(ts, forKey: pKey("lastWatched.", film.key))
-                let done = effectiveValue >= 80
-                if done {
-                    defaults.set(true, forKey: pKey("watched.", film.key))
-                    if !self.isGuestProfile { WatchStatsStore.shared.recordCompletion(filmKey: film.key) }
-                }
-                mirrorStateByMediaID(film, progress: effectiveValue, watched: done ? true : nil, lastWatched: ts)
+                mirrorStateByMediaID(film, progress: effectiveValue, watched: nil, lastWatched: ts)
                 if !self.isGuestProfile {
                     if event == "progress" { WatchStatsStore.shared.recordPlaybackSeconds(3.0) }
                     else if event == "pause" || event == "stop" { WatchStatsStore.shared.flush() }
@@ -1808,19 +1841,19 @@ final class Library: ObservableObject {
                     lastCloudCheckpoint = Date()
                     pushCloudState(for: film)
                 }
-                if event == "progress", let watchScope, !creditsCompleted, Date().timeIntervalSince(lastServerCheckpoint) >= 30 {
+                if event == "progress", let watchScope, Date().timeIntervalSince(lastServerCheckpoint) >= 30 {
                     lastServerCheckpoint = Date()
                     queueServerWatch(film, event: .start, progress: effectiveValue,
                                      duration: playback?.duration ?? 0, scope: watchScope, deferFlush: true)
                 }
                 if event != "progress" {
                     if !isGuestProfile {
-                        if trakt.connected && !(creditsCompleted && event == "stop") {
+                        if trakt.connected {
                             trakt.send(film, info[film.id], event: event, progress: effectiveValue)
                         }
                         if activeProfileID == "default" {
                             self.pushCloudState(for: film)
-                            if let watchScope, !creditsCompleted {
+                            if let watchScope {
                                 let action: ServerWatchChange.Event = event == "pause" ? .pause : (event == "stop" ? .stop : .start)
                                 queueServerWatch(film, event: action, progress: effectiveValue,
                                                  duration: playback?.duration ?? 0, scope: watchScope)
@@ -1829,8 +1862,8 @@ final class Library: ObservableObject {
                     }
                 }
             }
-            if ["stop", "error", "cancel"].contains(event) {
-                let completedNaturally = (event == "stop" && value >= 99.5)
+            if ["end", "stop", "error", "cancel"].contains(event) {
+                let completedNaturally = (event == "end")
                 playback = nil
                 if completedNaturally, shouldAutoplayNext, let upNext {
                     Task { @MainActor in
