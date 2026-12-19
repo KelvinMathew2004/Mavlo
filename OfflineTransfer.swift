@@ -20,6 +20,7 @@ final class OfflineTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
     private let partial: URL
     private let checkpointURL: URL
     private let resource: String
+    private let budget: OfflineStorageBudget
     private let progress: @Sendable (Double?) -> Void
     private let completion: @Sendable (Result) -> Void
     private var session: URLSession?
@@ -33,9 +34,10 @@ final class OfflineTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
     private var lastUpdate = Date.distantPast
 
     init(request: URLRequest, configuration: URLSessionConfiguration, partial: URL, checkpoint: URL,
-         progress: @escaping @Sendable (Double?) -> Void, completion: @escaping @Sendable (Result) -> Void) {
+         budget: OfflineStorageBudget, progress: @escaping @Sendable (Double?) -> Void, completion: @escaping @Sendable (Result) -> Void) {
         self.partial = partial
         self.checkpointURL = checkpoint
+        self.budget = budget
         var components = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
         // Reauthorization can change the query token, while the media resource stays the same.
         components?.user = nil
@@ -60,6 +62,7 @@ final class OfflineTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
             request.setValue(saved.validator, forHTTPHeaderField: "If-Range")
         } else {
             try? FileManager.default.removeItem(at: partial)
+            budget.reconcile(partial)
             try? FileManager.default.removeItem(at: checkpoint)
         }
         let queue = OperationQueue()
@@ -125,6 +128,10 @@ final class OfflineTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
             total = response.expectedContentLength > 0 ? response.expectedContentLength : nil
         }
 
+        if let total, !budget.fits(partial, bytes: total) {
+            reject(.failed("Download exceeds the storage limit.")); return
+        }
+
         do {
             if offset == 0 {
                 try? FileManager.default.removeItem(at: partial)
@@ -132,6 +139,7 @@ final class OfflineTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
                     throw CocoaError(.fileWriteUnknown)
                 }
             }
+            if offset == 0 { budget.reconcile(partial) }
             file = try FileHandle(forWritingTo: partial)
             if offset > 0 { try file?.seek(toOffset: UInt64(offset)) }
             if let safeValidator = validator ?? (offset > 0 ? checkpoint?.validator : nil) {
@@ -153,6 +161,11 @@ final class OfflineTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
             let next = received + Int64(data.count)
             guard total.map({ next <= $0 }) ?? true else {
                 result = .failed("The server sent more data than expected.")
+                dataTask.cancel()
+                return
+            }
+            guard budget.fits(partial, bytes: next, reserve: true) else {
+                result = .failed("Download reached the storage limit.")
                 dataTask.cancel()
                 return
             }
@@ -180,6 +193,7 @@ final class OfflineTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
             }
         }
         file = nil
+        budget.reconcile(partial)
         let outcome: Result
         if let result { outcome = result }
         else if (error as? URLError)?.code == .cancelled { outcome = .cancelled }

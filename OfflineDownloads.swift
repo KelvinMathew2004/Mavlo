@@ -15,6 +15,7 @@ struct OfflineTitle: Codable, Identifiable, Equatable, Sendable {
     let certification: String?
     let sourceName: String
     var bytes: Int64
+    var watchScope: ServerWatchScope? = nil
 
     var hasValidMediaKey: Bool {
         mediaKey.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil
@@ -44,6 +45,10 @@ final class OfflineDownloads: ObservableObject {
     }
 
     @Published private(set) var entries: [Entry] = []
+    @Published private(set) var limit: Int64?
+    @Published private(set) var sidecars: [UUID: [OfflineSidecar]] = [:]
+    private let budget: OfflineStorageBudget
+    private let preferences: UserDefaults
     private let directory: URL
     private let configuration: URLSessionConfiguration
     private var transfers: [UUID: OfflineTransfer] = [:]
@@ -51,9 +56,14 @@ final class OfflineDownloads: ObservableObject {
     private var requests: [UUID: URLRequest] = [:]
     private var restartAfterPause = Set<UUID>()
 
-    init(directory: URL? = nil, configuration: URLSessionConfiguration = .ephemeral) {
+    init(directory: URL? = nil, configuration: URLSessionConfiguration = .ephemeral, preferences: UserDefaults = .standard) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         self.directory = directory ?? support.appendingPathComponent("Mavlo/Offline", isDirectory: true)
+        self.preferences = preferences
+        let bytes = preferences.integer(forKey: "offlineLimitBytes")
+        let initialLimit = bytes > 0 ? Int64(bytes) : nil
+        self.limit = initialLimit
+        self.budget = OfflineStorageBudget(directory: self.directory, limit: initialLimit)
         configuration.timeoutIntervalForRequest = 35
         configuration.timeoutIntervalForResource = 24 * 3600
         configuration.urlCache = nil
@@ -73,6 +83,62 @@ final class OfflineDownloads: ObservableObject {
                 return Entry(title: title, phase: .paused)
             }
         }
+        for entry in entries {
+            let folder = subtitleDirectory(entry.id)
+            if let data = try? Data(contentsOf: folder.appendingPathComponent("index.json")),
+               let tracks = try? JSONDecoder().decode([OfflineSidecar].self, from: data) {
+                sidecars[entry.id] = tracks.filter {
+                    $0.valid && FileManager.default.isReadableFile(atPath: folder.appendingPathComponent($0.filename).path)
+                }
+            }
+        }
+    }
+
+    var usedBytes: Int64 { budget.usedBytes }
+
+    func setLimit(_ bytes: Int64?) {
+        budget.setLimit(bytes)
+        preferences.set(bytes ?? 0, forKey: "offlineLimitBytes")
+        limit = bytes
+    }
+
+    private func subtitleDirectory(_ id: UUID) -> URL {
+        directory.appendingPathComponent(id.uuidString + ".subtitles", isDirectory: true)
+    }
+
+    func subtitleFiles(_ id: UUID) -> [(OfflineSidecar, URL)] {
+        let folder = subtitleDirectory(id)
+        return (sidecars[id] ?? []).compactMap { track in
+            let url = folder.appendingPathComponent(track.filename)
+            return FileManager.default.isReadableFile(atPath: url.path) ? (track, url) : nil
+        }
+    }
+
+    func saveSubtitle(_ track: OfflineSidecar, data: Data, for id: UUID) throws {
+        guard entries.contains(where: { $0.id == id && $0.phase == .ready }),
+              track.valid, OfflineSubtitles.valid(data, format: track.format) else { throw URLError(.cannotDecodeContentData) }
+        let existing = sidecars[id] ?? []
+        guard !existing.contains(where: { $0.id == track.id }) else { return }
+        let folder = subtitleDirectory(id)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent(track.filename)
+        guard budget.fits(file, bytes: Int64(data.count), reserve: true) else {
+            throw APIStorageError()
+        }
+        do {
+            try data.write(to: file, options: .atomic)
+            let updated = existing + [track]
+            try JSONEncoder().encode(updated).write(to: folder.appendingPathComponent("index.json"), options: .atomic)
+            sidecars[id] = updated
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            budget.reconcile(file)
+            throw error
+        }
+    }
+
+    private struct APIStorageError: LocalizedError {
+        var errorDescription: String? { "Subtitle download exceeds the storage limit." }
     }
 
     private func mediaURL(_ id: UUID) -> URL { directory.appendingPathComponent(id.uuidString + ".media") }
@@ -86,6 +152,16 @@ final class OfflineDownloads: ObservableObject {
     func entry(serverID: UUID?, itemID: String?) -> Entry? {
         guard let serverID, let itemID else { return nil }
         return entries.first { $0.title.serverID == serverID && $0.title.itemID == itemID }
+    }
+
+    func bindLegacyWatchScope(_ scope: ServerWatchScope, itemID: String, verifiedMediaKey: String) {
+        guard let index = entries.firstIndex(where: {
+            $0.title.serverID == scope.serverID && $0.title.itemID == itemID &&
+                $0.title.mediaKey == verifiedMediaKey && $0.title.watchScope == nil
+        }) else { return }
+        entries[index].title.watchScope = scope
+        do { try save() }
+        catch { entries[index].title.watchScope = nil }
     }
 
     func file(for title: OfflineTitle) -> URL? {
@@ -141,8 +217,16 @@ final class OfflineDownloads: ObservableObject {
 
     func remove(_ id: UUID) throws {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        let subtitles = subtitleDirectory(id)
+        if FileManager.default.fileExists(atPath: subtitles.path) {
+            let files = (try? FileManager.default.contentsOfDirectory(at: subtitles, includingPropertiesForKeys: nil)) ?? []
+            try FileManager.default.removeItem(at: subtitles)
+            for file in files { budget.reconcile(file) }
+            sidecars.removeValue(forKey: id)
+        }
         if FileManager.default.fileExists(atPath: mediaURL(id).path) {
             try FileManager.default.removeItem(at: mediaURL(id))
+            budget.reconcile(mediaURL(id))
         }
         restartAfterPause.remove(id)
         requests.removeValue(forKey: id)
@@ -154,6 +238,7 @@ final class OfflineDownloads: ObservableObject {
 
     private func discardPartial(_ id: UUID) {
         try? FileManager.default.removeItem(at: partialURL(id))
+        budget.reconcile(partialURL(id))
         try? FileManager.default.removeItem(at: checkpointURL(id))
     }
 
@@ -170,7 +255,7 @@ final class OfflineDownloads: ObservableObject {
         let attempt = UUID()
         attempts[id] = attempt
         let transfer = OfflineTransfer(request: request, configuration: configuration, partial: partialURL(id),
-                                       checkpoint: checkpointURL(id), progress: { [weak self] fraction in
+                                       checkpoint: checkpointURL(id), budget: budget, progress: { [weak self] fraction in
             Task { @MainActor in
                 guard let self, self.attempts[id] == attempt,
                       case .downloading = self.entries.first(where: { $0.id == id })?.phase else { return }
@@ -197,6 +282,7 @@ final class OfflineDownloads: ObservableObject {
         case .complete(let bytes):
             do {
                 try FileManager.default.moveItem(at: partialURL(id), to: mediaURL(id))
+                budget.move(partialURL(id), to: mediaURL(id))
                 entries[index].title.bytes = bytes
                 entries[index].phase = .ready
                 try save()

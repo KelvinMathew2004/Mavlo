@@ -11,7 +11,8 @@ cleanup() {
     rm -rf "$tmp"
 }
 trap cleanup EXIT
-swiftc -enable-bare-slash-regex OfflineTransfer.swift OfflineDownloads.swift ServerReconnect.swift Tests/OfflineDownloadsTests.swift -o "$tmp/checks"
+swiftc -enable-bare-slash-regex OfflineTransfer.swift OfflineStorageBudget.swift OfflineSubtitles.swift ServerWatchQueue.swift OfflineDownloads.swift ServerReconnect.swift Tests/OfflineDownloadsTests.swift -o "$tmp/checks"
+swiftc OfflineSubtitles.swift ServerPlaybackDecision.swift ServerWatchQueue.swift ServerWatchSync.swift Tests/ServerWatchServiceTests.swift -o "$tmp/watch"
 python3 Tests/OfflineFixture.py "$tmp/endpoint" &
 fixture_pid=$!
 for attempt in {1..100}; do
@@ -19,3 +20,5 @@ for attempt in {1..100}; do
     sleep 0.05
 done
 "$tmp/checks" "$(cat "$tmp/endpoint")"
+
+"$tmp/watch" "$(cat "$tmp/endpoint")"

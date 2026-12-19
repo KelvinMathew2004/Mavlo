@@ -2838,64 +2838,6 @@ enum MonoChannelRepairProbe {
     }
 }
 
-// MARK: - 22. Direct Jellyfin / Emby / Plex Server Watch-Progress Push
-
-actor MediaServerScrobbler {
-    static let shared = MediaServerScrobbler()
-
-    func push(film: Film, servers: [MediaServer], event: String, progress: Double, duration: Double) async {
-        guard let sid = film.remoteServerID,
-              let itemID = film.remoteItemID,
-              !itemID.isEmpty,
-              let server = servers.first(where: { $0.id == sid }) else { return }
-
-        var base = server.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !base.contains("://") { base = "http://" + base }
-        while base.hasSuffix("/") { base.removeLast() }
-        let key = server.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !base.isEmpty, !key.isEmpty else { return }
-
-        let totalSec = duration > 0 ? duration : (film.remoteDuration ?? 0)
-        let posSec = totalSec > 0 ? (totalSec * min(100, max(0, progress)) / 100.0) : 0
-
-        switch server.kind {
-        case .jellyfin, .emby:
-            let ticks = Int64((posSec * 10_000_000.0).rounded())
-            let endpoint = (event == "stop" || event == "credits") ? "/Sessions/Playing/Stopped" : "/Sessions/Playing/Progress"
-            guard let url = URL(string: base + endpoint) else { return }
-            var req = URLRequest(url: url, timeoutInterval: 6)
-            req.httpMethod = "POST"
-            req.setValue(key, forHTTPHeaderField: "X-Emby-Token")
-            req.setValue(ServerPlaybackIdentity.embyAuthorization, forHTTPHeaderField: "X-Emby-Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let body: [String: Any] = [
-                "ItemId": itemID,
-                "PositionTicks": ticks,
-                "IsPaused": event == "pause"
-            ]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-            _ = try? await URLSession.shared.data(for: req)
-
-        case .plex:
-            let state = (event == "stop" || event == "credits") ? "stopped" : (event == "pause" ? "paused" : "playing")
-            let ms = Int((posSec * 1000.0).rounded())
-            let durMs = Int((totalSec * 1000.0).rounded())
-            if progress >= 90 || event == "credits" {
-                if let url = URL(string: "\(base)/:/scrobble?identifier=com.plexapp.plugins.library&key=\(itemID)&X-Plex-Token=\(key)") {
-                    _ = try? await URLSession.shared.data(from: url)
-                }
-            } else if let url = URL(string: "\(base)/:/timeline?ratingKey=\(itemID)&key=/library/metadata/\(itemID)&state=\(state)&time=\(ms)&duration=\(durMs)&X-Plex-Token=\(key)") {
-                var request = URLRequest(url: url)
-                request.setValue(ServerPlaybackIdentity.clientID, forHTTPHeaderField: "X-Plex-Client-Identifier")
-                _ = try? await URLSession.shared.data(for: request)
-            }
-
-        default:
-            break
-        }
-    }
-}
-
 // MARK: - 23. Hide Window Toolbar Title ("Mavlo") Cleanly
 
 struct WindowTitleHider: NSViewRepresentable {

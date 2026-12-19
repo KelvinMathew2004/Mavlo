@@ -1670,6 +1670,8 @@ private struct OfflineLibrarySheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var errorMessage = ""
     @State private var reauthorizing = Set<UUID>()
+    @State private var fetchingSubtitles = Set<UUID>()
+    private let gigabytes: Int64 = 1_000_000_000
 
     var body: some View {
         let visible = downloads.entries.filter { library.canViewOfflineTitle($0.title) }
@@ -1678,6 +1680,21 @@ private struct OfflineLibrarySheet: View {
                 Text("Downloads").font(.title2.bold())
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            HStack {
+                Text("\(ByteCountFormatter.string(fromByteCount: downloads.usedBytes, countStyle: .file)) used")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Picker("Storage Limit", selection: Binding(
+                    get: { downloads.limit ?? 0 },
+                    set: { downloads.setLimit($0 > 0 ? $0 : nil) }
+                )) {
+                    Text("Unlimited").tag(Int64(0))
+                    ForEach([10, 25, 50, 100, 250], id: \.self) { amount in
+                        Text("\(amount) GB").tag(Int64(amount) * gigabytes)
+                    }
+                }
+                .fixedSize()
             }
             if visible.isEmpty {
                 ContentUnavailableView("No Downloads Yet", systemImage: "arrow.down.circle",
@@ -1717,7 +1734,9 @@ private struct OfflineLibrarySheet: View {
                 .font(.caption).foregroundStyle(.secondary)
         case .failed(let message): Text(message).font(.caption).foregroundStyle(.secondary)
         case .ready:
-            Text(ByteCountFormatter.string(fromByteCount: entry.title.bytes, countStyle: .file))
+            let size = ByteCountFormatter.string(fromByteCount: entry.title.bytes, countStyle: .file)
+            let count = downloads.sidecars[entry.id]?.count ?? 0
+            Text(count == 0 ? size : "\(size) · \(count) external subtitle tracks")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -1732,6 +1751,14 @@ private struct OfflineLibrarySheet: View {
         case .failed:
             Button("Retry") { authorizeRetry(entry) }.disabled(reauthorizing.contains(entry.id))
         case .ready:
+            Button {
+                fetchSubtitles(entry)
+            } label: {
+                Image(systemName: "captions.bubble")
+            }
+            .help("Download external subtitles")
+            .accessibilityLabel("Download external subtitles")
+            .disabled(fetchingSubtitles.contains(entry.id))
             if let film = library.offlineFilm(entry.title) {
                 Button("Play") {
                     dismiss()
@@ -1748,6 +1775,20 @@ private struct OfflineLibrarySheet: View {
         .help("Remove download")
         .accessibilityLabel("Remove download")
         .disabled(library.playing)
+    }
+
+    private func fetchSubtitles(_ entry: OfflineDownloads.Entry) {
+        guard fetchingSubtitles.insert(entry.id).inserted else { return }
+        errorMessage = ""
+        Task {
+            defer { fetchingSubtitles.remove(entry.id) }
+            do {
+                let count = try await library.downloadOfflineSubtitles(entry.title)
+                if count == 0 { errorMessage = "No supported external subtitles were found." }
+            } catch {
+                errorMessage = error is URLError ? "Couldn’t download subtitles from the server." : error.localizedDescription
+            }
+        }
     }
 
     private func authorizeRetry(_ entry: OfflineDownloads.Entry) {
@@ -5282,6 +5323,7 @@ struct Preferences: View {
     @State var newServerName = ""
     @State var newServerURL = ""
     @State var newServerKey = ""
+    @State private var newServerWatchUser = ""
     @State private var editingServerID: UUID?
     @State private var pendingLibraryBackup: LibraryBackup?
     @State private var backupMessage: String?
@@ -6119,6 +6161,7 @@ struct Preferences: View {
                                 newServerName = server.name
                                 newServerURL = server.baseURL
                                 newServerKey = server.apiKey
+                                newServerWatchUser = server.watchUserID ?? ""
                             }
                             Button(role: .destructive) { library.removeServer(server.id) } label: {
                                 Image(systemName: "trash")
@@ -6170,14 +6213,20 @@ struct Preferences: View {
                     (newServerKind == .m3u ? "Bearer Token (optional)" : "API Key"))),
                     text: $newServerKey
                 )
+                if newServerKind == .jellyfin || newServerKind == .emby {
+                    TextField("Watch Sync User ID (optional)", text: $newServerWatchUser)
+                        .help("Enter the server user ID when the API key is not tied to a user sign-in.")
+                }
                 TextField("Label (optional)", text: $newServerName)
                 Button(editingServerID == nil ? "Add Source" : "Save Source") {
+                    let userID = newServerWatchUser.trimmingCharacters(in: .whitespacesAndNewlines)
                     let server = MediaServer(
                         id: editingServerID ?? UUID(),
                         kind: newServerKind,
                         name: newServerName.trimmingCharacters(in: .whitespacesAndNewlines),
                         baseURL: newServerURL.trimmingCharacters(in: .whitespacesAndNewlines),
-                        apiKey: newServerKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                        apiKey: newServerKey.trimmingCharacters(in: .whitespacesAndNewlines),
+                        watchUserID: userID.isEmpty || (newServerKind != .emby && newServerKind != .jellyfin) ? nil : userID
                     )
                     if editingServerID == nil { library.addServer(server) }
                     else { library.updateServer(server) }
@@ -6185,15 +6234,21 @@ struct Preferences: View {
                     newServerName = ""
                     newServerURL = ""
                     newServerKey = ""
+                    newServerWatchUser = ""
                 }
                 .disabled(newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                          (needsKey && newServerKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                          (needsKey && newServerKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ||
+                          ((newServerKind == .jellyfin || newServerKind == .emby) &&
+                           !newServerWatchUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                           newServerWatchUser.trimmingCharacters(in: .whitespacesAndNewlines)
+                            .range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) == nil))
                 if editingServerID != nil {
                     Button("Cancel Editing") {
                         editingServerID = nil
                         newServerName = ""
                         newServerURL = ""
                         newServerKey = ""
+                        newServerWatchUser = ""
                     }
                 }
                 if library.servers.contains(where: { $0.kind == .plex || $0.kind == .jellyfin || $0.kind == .emby }) {

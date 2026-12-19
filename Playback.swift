@@ -7014,6 +7014,11 @@ final class Playback: ObservableObject {
                 refreshChapters()
                 refreshEditions()
                 loadBluRaySidecarSubtitles()
+                if let id = film.offlineDownloadID {
+                    for (track, file) in OfflineDownloads.shared.subtitleFiles(id) {
+                        surface.send(["sub-add", file.path, "auto", track.title, track.language])
+                    }
+                }
                 if let subtitle {
                     subsVisible = true
                     surface.send(["sub-add", subtitle.path, "select"])

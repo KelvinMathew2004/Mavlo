@@ -65,6 +65,7 @@ struct Film: Identifiable, Hashable, Sendable {
     let extras: [URL]
     private(set) var offlineKey: String?
     private(set) var offlineCertification: String?
+    private(set) var offlineDownloadID: UUID?
 
     var label: String {
         if let season, let episode { return "S\(season) E\(episode)" }
@@ -260,6 +261,7 @@ struct Film: Identifiable, Hashable, Sendable {
         extras = []
         offlineKey = download.mediaKey
         offlineCertification = download.certification
+        offlineDownloadID = download.id
     }
 
     static func scan(_ paths: [String], excluding protectedRoots: Set<String> = []) -> [Film] {
@@ -499,6 +501,7 @@ struct MediaServer: Identifiable, Codable, Hashable, Sendable {
     var name: String
     var baseURL: String
     var apiKey: String
+    var watchUserID: String? = nil
 
     var supportsOfflineCatalogue: Bool { [.plex, .jellyfin, .emby].contains(kind) }
     var catalogueEndpointKey: String { ServerCatalogue.endpointKey(kind: kind.rawValue, address: baseURL) }
@@ -509,7 +512,7 @@ struct MediaServer: Identifiable, Codable, Hashable, Sendable {
 actor MediaServerClient {
     static let shared = MediaServerClient()
 
-    private func normalizedBase(_ raw: String) -> String {
+    func normalizedBase(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if !s.contains("://") { s = "http://" + s }
         while s.hasSuffix("/") { s.removeLast() }

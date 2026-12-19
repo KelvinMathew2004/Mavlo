@@ -48,8 +48,8 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Retry interrupted Plex, Jellyfin, and Emby playback at the last position and expose a manual source refresh.
 - [x] Download original Plex, Jellyfin, and Emby media with embedded tracks, in-session pause and retry, and removal controls.
 - [x] Persist partial downloads across relaunches and resume with freshly authorized byte-range requests.
-- [ ] Add optional storage limits and sidecar subtitle downloads.
-- [ ] Queue server watch-state updates while offline. Merge by timestamp and account after reconnecting.
+- [x] Add optional storage limits and sidecar subtitle downloads.
+- [x] Queue server watch-state updates while offline. Reconcile server timestamps and isolate queues by server sign-in.
 - [ ] Add a per-server compatibility suite for authentication, token expiry, watch state, subtitles, estimates, and alternate source IDs.
 - [x] Keep the last successful server listing visible when a running session loses its connection.
 - [x] Persist a credential-free server catalogue for offline browsing across relaunches.

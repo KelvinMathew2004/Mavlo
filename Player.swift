@@ -398,7 +398,7 @@ final class Library: ObservableObject {
         guard let mid = mediaIdentityKey(for: film, match: match) else { return }
         let localProg = progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key))
         let localWatched = defaults.bool(forKey: pKey("watched.", film.key))
-        if !hasIndependentProgress(film), localProg <= 0.1 && !localWatched {
+        if !hasIndependentProgress(film), !hasPendingWatchState(film), localProg <= 0.1 && !localWatched {
             let savedProg = defaults.double(forKey: pKey("resume.", mid))
             let savedWatched = defaults.bool(forKey: pKey("watched.", mid))
             let savedTS = defaults.double(forKey: pKey("lastWatched.", mid))
@@ -589,6 +589,57 @@ final class Library: ObservableObject {
     @Published var offlinePlaybackNotice: String?
     private var retainedServerCatalog = [UUID: [Film]]()
     private let serverCatalogue = ServerCatalogue()
+    private let serverWatch = ServerWatchSync()
+
+    private func watchServer(_ film: Film) -> MediaServer? {
+        servers.first { $0.id == film.remoteServerID && $0.supportsOfflineCatalogue && !$0.apiKey.isEmpty }
+    }
+
+    private func hasPendingWatchState(_ film: Film) -> Bool {
+        guard activeProfileID == "default", let server = watchServer(film), let item = film.remoteItemID else { return false }
+        return serverWatch.hasPending(server: server, itemID: item)
+    }
+
+    private func flushServerWatch(_ server: MediaServer) {
+        guard activeProfileID == "default", !unreachableServerIDs.contains(server.id) else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            await serverWatch.flush(server, current: { [weak self] in
+                guard let self else { return false }
+                return self.activeProfileID == "default" && self.servers.contains(server)
+            }, playbackItem: { [weak self] in
+                guard let film = self?.playback?.film, film.remoteServerID == server.id else { return nil }
+                return film.remoteItemID
+            }, applyRemote: { [weak self] change, state in
+                self?.applyServerWatch(change, state: state)
+            })
+        }
+    }
+
+    private func applyServerWatch(_ change: ServerWatchChange, state: ServerWatchState) {
+        let key = change.mediaKey
+        let id = ServerCatalogueTitle.identity(serverID: change.scope.serverID, itemID: change.itemID)
+        progress[id] = state.progress
+        defaults.set(state.progress, forKey: pKey("resume.", key))
+        defaults.set(state.watched, forKey: pKey("watched.", key))
+        if let date = state.date { defaults.set(date.timeIntervalSinceReferenceDate, forKey: pKey("lastWatched.", key)) }
+    }
+
+    private func queueServerWatch(_ film: Film, event: ServerWatchChange.Event,
+                                  progress: Double, duration: Double = 0,
+                                  scope: ServerWatchScope? = nil, deferFlush: Bool = false) {
+        guard activeProfileID == "default", let server = watchServer(film),
+              scope.map({ $0 == server.watchScope }) ?? true,
+              let itemID = film.remoteItemID else { return }
+        let state = ServerWatchState(progress: min(100, max(0, progress)),
+                                     watched: event != .reset && (event == .watched || isWatched(film)),
+                                     duration: max(0, duration > 0 ? duration : (film.remoteDuration ?? 0)), date: .now)
+        let change = ServerWatchChange(id: UUID(), scope: server.watchScope, itemID: itemID, mediaKey: film.key,
+                                       state: state, event: event,
+                                       needsMerge: isServerOffline(film) || !film.isRemote || playback?.film.offlineDownloadID != nil)
+        serverWatch.enqueue(change)
+        if !deferFlush { flushServerWatch(server) }
+    }
 
     func currentServerFilm(_ film: Film) -> Film {
         guard film.remoteServerID != nil else { return film }
@@ -610,11 +661,12 @@ final class Library: ObservableObject {
     func downloadForOffline(_ requested: Film) {
         let film = currentServerFilm(requested)
         guard canDownload(film), let serverID = film.remoteServerID, let itemID = film.remoteItemID else { return }
-        let entry = OfflineTitle(id: UUID(), serverID: serverID, itemID: itemID,
+        var entry = OfflineTitle(id: UUID(), serverID: serverID, itemID: itemID,
                                  mediaKey: film.key, title: film.title, year: film.year, season: film.season,
                                  episode: film.episode, tmdbID: info[film.id]?.id ?? film.remoteTMDBID,
                                  duration: film.remoteDuration, certification: info[film.id]?.certification,
                                  sourceName: film.sourceName ?? "Server", bytes: 0)
+        entry.watchScope = watchServer(film)?.watchScope
         var request = URLRequest(url: film.url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         OfflineDownloads.shared.enqueue(entry, request: request)
@@ -634,6 +686,31 @@ final class Library: ObservableObject {
         } catch {
             OfflineDownloads.shared.requestFailed(title.id, message: "Couldn’t reconnect to the server. Check the source and try again.")
         }
+    }
+
+    func downloadOfflineSubtitles(_ title: OfflineTitle) async throws -> Int {
+        guard canViewOfflineTitle(title),
+              let server = servers.first(where: { $0.id == title.serverID && $0.supportsOfflineCatalogue }),
+              title.watchScope.map({ $0 == server.watchScope }) ?? true else {
+            throw APIError(message: "Reconnect the original server sign-in to download subtitles.")
+        }
+        let viewer = activeProfileID
+        let requests = try await MediaServerClient.shared.offlineSubtitleRequests(server, itemID: title.itemID)
+        var firstError: Error?
+        for (track, request) in requests {
+            if OfflineDownloads.shared.sidecars[title.id]?.contains(where: { $0.id == track.id }) == true { continue }
+            do {
+                let data = try await OfflineSubtitles.fetch(request, format: track.format, session: ServerScopedHTTP.session)
+                guard viewer == activeProfileID, servers.contains(server), canViewOfflineTitle(title) else { throw CancellationError() }
+                try Task.checkCancellation()
+                try OfflineDownloads.shared.saveSubtitle(track, data: data, for: title.id)
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
+        return OfflineDownloads.shared.sidecars[title.id]?.count ?? 0
     }
 
     func canViewOfflineTitle(_ title: OfflineTitle) -> Bool {
@@ -924,9 +1001,11 @@ final class Library: ObservableObject {
             guard let rec = remote[film.key] else { continue }
             let localUpdated = defaults.double(forKey: "cloudUpdated." + film.key)
             if rec.updatedAt > localUpdated + 1.0 {
-                progress[film.id] = rec.progress
-                defaults.set(rec.progress, forKey: "resume." + film.key)
-                defaults.set(rec.watched, forKey: "watched." + film.key)
+                if !hasPendingWatchState(film) {
+                    progress[film.id] = rec.progress
+                    defaults.set(rec.progress, forKey: "resume." + film.key)
+                    defaults.set(rec.watched, forKey: "watched." + film.key)
+                }
                 if rec.rating > 0 { defaults.set(rec.rating, forKey: "rating." + film.key) }
                 if abs(rec.audioDelay) >= 0.005 { defaults.set(rec.audioDelay, forKey: "audiodelay." + film.key) }
                 if abs(rec.subDelay) >= 0.01 { defaults.set(rec.subDelay, forKey: "subdelay." + film.key) }
@@ -985,7 +1064,7 @@ final class Library: ObservableObject {
         let localProg = progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key))
         let shouldAdoptProgress = localTS <= 0 || entry.updatedAt > localTS + 5.0 || (localProg <= 0.5 && (entry.progress != nil || entry.watched))
 
-        if !hasIndependentProgress(film), shouldAdoptProgress {
+        if !hasIndependentProgress(film), !hasPendingWatchState(film), shouldAdoptProgress {
             if let p = entry.progress, p > 0.5 && p < 95.0 {
                 progress[film.id] = p
                 defaults.set(p, forKey: pKey("resume.", film.key))
@@ -1138,6 +1217,13 @@ final class Library: ObservableObject {
                     }
                     retainedServerCatalog[server.id] = stable
                     if server.supportsOfflineCatalogue {
+                        let scope = server.watchScope
+                        let downloads = OfflineDownloads.shared
+                        for title in downloads.entries.map(\.title) where title.serverID == server.id && title.watchScope == nil {
+                            if let original = fetched.first(where: { $0.remoteItemID == title.itemID }) {
+                                downloads.bindLegacyWatchScope(scope, itemID: title.itemID, verifiedMediaKey: original.key)
+                            }
+                        }
                         try? serverCatalogue.save(stable.compactMap(\.catalogueTitle), serverID: server.id,
                                                   endpointKey: server.catalogueEndpointKey)
                     }
@@ -1155,6 +1241,9 @@ final class Library: ObservableObject {
             guard !Task.isCancelled else { return }
             unreachableServerIDs = unreachable
             revealScannedLibrary(local + remote)
+            for server in configuredServers where server.supportsOfflineCatalogue {
+                flushServerWatch(server)
+            }
             let library = films
             if let activeSelection = selected {
                 await metadata(activeSelection)
@@ -1305,6 +1394,7 @@ final class Library: ObservableObject {
             defaults.removeObject(forKey: pKey("watched.", mid))
             defaults.removeObject(forKey: pKey("lastWatched.", mid))
         }
+        queueServerWatch(film, event: .reset, progress: 0)
         pushCloudState(for: film)
     }
 
@@ -1321,6 +1411,7 @@ final class Library: ObservableObject {
             if !isGuestProfile, trakt.connected {
                 trakt.send(film, info[film.id], event: "stop", progress: 100)
             }
+            queueServerWatch(film, event: .watched, progress: 100)
             pushCloudState(for: film)
         }
     }
@@ -1569,7 +1660,10 @@ final class Library: ObservableObject {
         let upNext = upNextQueue.first(where: { $0 != film }) ?? nextEpisode(after: film)
         let shouldAutoplayNext = defaults.object(forKey: "autoplayNextEpisode") as? Bool ?? true
         var creditsCompleted = false
+        var lastServerCheckpoint = Date.distantPast
         let viewerID = activeProfileID
+        let playingDownload = localCopy != nil || film.offlineDownloadID != nil
+        let watchScope = playingDownload ? downloaded?.title.watchScope : watchServer(film)?.watchScope
         playback = Playback(
             film: localCopy ?? film,
             match: info[film.id],
@@ -1603,9 +1697,10 @@ final class Library: ObservableObject {
                     if trakt.connected { trakt.send(film, info[film.id], event: "stop", progress: 100) }
                     if activeProfileID == "default" {
                         self.pushCloudState(for: film)
-                        let svs = self.servers
-                        let dur = self.playback?.duration ?? 0
-                        Task { await MediaServerScrobbler.shared.push(film: film, servers: svs, event: "credits", progress: 100, duration: dur) }
+                        if let watchScope {
+                            queueServerWatch(film, event: .watched, progress: 100,
+                                             duration: playback?.duration ?? 0, scope: watchScope)
+                        }
                     }
                 }
                 return
@@ -1626,6 +1721,11 @@ final class Library: ObservableObject {
                     if event == "progress" { WatchStatsStore.shared.recordPlaybackSeconds(3.0) }
                     else if event == "pause" || event == "stop" { WatchStatsStore.shared.flush() }
                 }
+                if event == "progress", let watchScope, !creditsCompleted, Date().timeIntervalSince(lastServerCheckpoint) >= 30 {
+                    lastServerCheckpoint = Date()
+                    queueServerWatch(film, event: .start, progress: effectiveValue,
+                                     duration: playback?.duration ?? 0, scope: watchScope, deferFlush: true)
+                }
                 if event != "progress" {
                     if !isGuestProfile {
                         if trakt.connected && !(creditsCompleted && event == "stop") {
@@ -1633,9 +1733,11 @@ final class Library: ObservableObject {
                         }
                         if activeProfileID == "default" {
                             self.pushCloudState(for: film)
-                            let svs = self.servers
-                            let dur = self.playback?.duration ?? 0
-                            Task { await MediaServerScrobbler.shared.push(film: film, servers: svs, event: event, progress: effectiveValue, duration: dur) }
+                            if let watchScope, !creditsCompleted {
+                                let action: ServerWatchChange.Event = event == "pause" ? .pause : (event == "stop" ? .stop : .start)
+                                queueServerWatch(film, event: action, progress: effectiveValue,
+                                                 duration: playback?.duration ?? 0, scope: watchScope)
+                            }
                         }
                     }
                 }
