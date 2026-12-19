@@ -1698,7 +1698,7 @@ private struct OfflineLibrarySheet: View {
             }
             if visible.isEmpty {
                 ContentUnavailableView("No Downloads Yet", systemImage: "arrow.down.circle",
-                                       description: Text("Choose Download for Offline in a Plex, Jellyfin, or Emby title’s menu."))
+                                       description: Text("Choose Download for Offline in a Plex, Jellyfin, Emby, or WebDAV title’s menu."))
             } else {
                 List(visible) { entry in
                     HStack(spacing: 12) {

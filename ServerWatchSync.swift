@@ -244,7 +244,7 @@ extension MediaServerClient {
         }
     }
 
-    func offlineSubtitleRequests(_ server: MediaServer, itemID: String) async throws -> [(OfflineSidecar, URLRequest)] {
+    func mediaServerSubtitleRequests(_ server: MediaServer, itemID: String) async throws -> [(OfflineSidecar, URLRequest)] {
         guard itemID.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else { throw URLError(.badURL) }
         let plex = server.kind == .plex
         let path = plex ? "/library/metadata/\(itemID)" : "/Items/\(itemID)/PlaybackInfo"

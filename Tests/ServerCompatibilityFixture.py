@@ -25,6 +25,7 @@ LOCK = Lock()
 DAV_ROOT = "/dav/Movies/"
 DAV_FILE = DAV_ROOT + "Cloud%20Film%202026.mkv"
 DAV_AUTH = "Basic " + base64.b64encode(b"fixture:app-password").decode()
+DAV_RENEWED = "Basic " + base64.b64encode(b"fixture:renewed-password").decode()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -135,7 +136,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"error": "Unrecognized fixture route"}, 404)
 
     def webdav(self, path):
-        if self.headers.get("Authorization") != DAV_AUTH:
+        if self.command == "PROPFIND":
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.headers.get("Authorization") not in (DAV_AUTH, DAV_RENEWED):
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="Cloud fixture"')
             self.send_header("Content-Length", "0")
@@ -148,8 +151,17 @@ class Handler(BaseHTTPRequestHandler):
   <d:response><d:href>{DAV_ROOT}Season%201/</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>
   <d:response><d:href>{DAV_FILE}</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>
   <d:response><d:href>{DAV_ROOT}readme.txt</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>
+  <d:response><d:href>{DAV_ROOT}Cloud%20Film%202026.eng.srt</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>{DAV_ROOT}Cloud%20Film%2020260.eng.srt</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>
+  <d:response><d:href>{DAV_ROOT}NoAccess.mkv</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>
+  <d:response><d:href>{DAV_ROOT}Folder.mkv</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>https://elsewhere.test/dav/Movies/Other.mkv</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>
+  <d:response><d:href>{DAV_ROOT}../Traversal.mkv</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>
 </d:multistatus>'''
             self.send_data(listing.encode(), "application/xml", 207)
+            return
+        if self.command == "GET" and path == DAV_ROOT + "Cloud%20Film%202026.eng.srt":
+            self.send_data(SUBTITLE, "application/x-subrip")
             return
         if self.command == "GET" and path == DAV_FILE:
             if self.headers.get("Range") == "bytes=16-31":
@@ -160,6 +172,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("ETag", '"fixture-media"')
                 self.end_headers()
                 self.wfile.write(PAYLOAD[16:32])
+            elif self.headers.get("Range", "").startswith("bytes="):
+                start = int(self.headers["Range"][6:].split("-")[0])
+                if self.headers.get("If-Range") != '"fixture-media"' or self.headers.get("Authorization") != DAV_RENEWED:
+                    self.reply({"error": "Expected fresh DAV authorization with validator"}, 400)
+                    return
+                payload = PAYLOAD[start:]
+                self.send_response(206)
+                self.send_header("Content-Type", "video/x-matroska")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Content-Range", f"bytes {start}-{len(PAYLOAD)-1}/{len(PAYLOAD)}")
+                self.send_header("ETag", '"fixture-media"')
+                self.end_headers()
+                self.wfile.write(payload)
+            elif self.headers.get("Authorization") == DAV_RENEWED:
+                self.reply({"error": "Expected resumed byte range"}, 400)
             else:
                 self.media("webdav")
             return

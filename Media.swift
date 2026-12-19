@@ -503,8 +503,11 @@ struct MediaServer: Identifiable, Codable, Hashable, Sendable {
     var apiKey: String
     var watchUserID: String? = nil
 
-    var supportsOfflineCatalogue: Bool { [.plex, .jellyfin, .emby].contains(kind) }
-    var catalogueEndpointKey: String { ServerCatalogue.endpointKey(kind: kind.rawValue, address: baseURL) }
+    var supportsWatchSync: Bool { [.plex, .jellyfin, .emby].contains(kind) }
+    var supportsOfflineCatalogue: Bool { supportsWatchSync || kind == .webdav }
+    var catalogueEndpointKey: String {
+        kind == .webdav ? WebDAVSource.endpointKey(self) : ServerCatalogue.endpointKey(kind: kind.rawValue, address: baseURL)
+    }
 }
 
 /// Imports movies and TV episodes from Jellyfin, Emby, Plex, SMB network shares, WebDAV, or M3U playlists
@@ -521,7 +524,7 @@ actor MediaServerClient {
 
     func playbackDecision(for film: Film, servers: [MediaServer]) async -> ServerPlaybackDecision? {
         guard let serverID = film.remoteServerID, let itemID = film.remoteItemID,
-              let server = servers.first(where: { $0.id == serverID }), server.supportsOfflineCatalogue,
+              let server = servers.first(where: { $0.id == serverID }), server.supportsWatchSync,
               !server.apiKey.isEmpty else { return nil }
         let plex = server.kind == .plex
         guard let url = URL(string: normalizedBase(server.baseURL) + (plex ? "/status/sessions" : "/Sessions")) else { return nil }
@@ -537,7 +540,8 @@ actor MediaServerClient {
     }
 
     func originalDownloadRequest(itemID: String, server: MediaServer) async throws -> URLRequest {
-        guard server.supportsOfflineCatalogue, !server.apiKey.isEmpty,
+        if server.kind == .webdav { return try WebDAVSource(server: server).downloadRequest(itemID: itemID) }
+        guard server.supportsWatchSync, !server.apiKey.isEmpty,
               itemID.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else { throw URLError(.userAuthenticationRequired) }
         let base = normalizedBase(server.baseURL)
         guard var endpoint = URLComponents(string: base + "/Videos/\(itemID)/stream") else { throw URLError(.badURL) }
@@ -742,44 +746,13 @@ actor MediaServerClient {
         return films
     }
 
-    private func fetchWebDAV(_ server: MediaServer) async throws -> [Film] {
-        let base = normalizedBase(server.baseURL)
-        guard let rootURL = URL(string: base + "/") else { throw URLError(.badURL) }
-        var req = URLRequest(url: rootURL, timeoutInterval: 15)
-        req.httpMethod = "PROPFIND"
-        req.setValue("1", forHTTPHeaderField: "Depth")
-        let creds = server.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !creds.isEmpty, let authData = creds.data(using: .utf8) {
-            req.setValue("Basic " + authData.base64EncodedString(), forHTTPHeaderField: "Authorization")
-        }
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200...299).contains(code),
-              let xml = String(data: data, encoding: .utf8) else { throw URLError(.badServerResponse) }
+    func offlineSubtitleRequests(_ server: MediaServer, itemID: String) async throws -> [(OfflineSidecar, URLRequest)] {
+        if server.kind == .webdav { return try await WebDAVSource(server: server).subtitles(itemID: itemID) }
+        return try await mediaServerSubtitleRequests(server, itemID: itemID)
+    }
 
-        let source = server.name.isEmpty ? "WebDAV" : server.name
-        var films = [Film]()
-        var seen = Set<String>()
-        for match in xml.matches(of: /(?i)<(?:[a-z0-9]+:)?href>([^<]+)<\/(?:[a-z0-9]+:)?href>/) {
-            let rawHref = String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let resolved = URL(string: rawHref, relativeTo: rootURL)?.absoluteURL else { continue }
-            let ext = resolved.pathExtension.lowercased()
-            guard extensions.contains(ext) else { continue }
-            var finalURL = resolved
-            if !creds.isEmpty, var comps = URLComponents(url: resolved, resolvingAgainstBaseURL: false) {
-                let parts = creds.split(separator: ":", maxSplits: 1).map(String.init)
-                if parts.count == 2 {
-                    comps.user = parts[0]
-                    comps.password = parts[1]
-                    if let authed = comps.url { finalURL = authed }
-                }
-            }
-            guard seen.insert(finalURL.absoluteString).inserted else { continue }
-            let name = resolved.deletingPathExtension().lastPathComponent.removingPercentEncoding
-                ?? resolved.deletingPathExtension().lastPathComponent
-            films.append(Film(remoteURL: finalURL, title: name, sourceName: source))
-        }
-        return films
+    private func fetchWebDAV(_ server: MediaServer) async throws -> [Film] {
+        try await WebDAVSource(server: server).films()
     }
 
     private func fetchM3U(_ server: MediaServer) async throws -> [Film] {

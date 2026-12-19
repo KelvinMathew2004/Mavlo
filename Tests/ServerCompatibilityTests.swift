@@ -48,7 +48,7 @@ struct ServerCompatibilityTests {
             print("\(kind.rawValue) compatibility checks passed")
         }
         try await verifyCloudPaths(endpoint: args[1], root: root.appendingPathComponent("Cloud"))
-        print("Synced folder and WebDAV evaluation checks passed")
+        print("Synced folder and WebDAV offline checks passed")
     }
 
     @MainActor
@@ -75,27 +75,96 @@ struct ServerCompatibilityTests {
         var invalid = source
         invalid.apiKey = "fixture:wrong-password"
         try await denied("WebDAV listing") { _ = try await client.fetchFilms(from: invalid) }
-        try expect(!source.supportsOfflineCatalogue && film.catalogueTitle == nil,
-                   "The WebDAV offline catalogue capability changed")
-        try await denied("WebDAV app download route") {
+        try expect(source.supportsOfflineCatalogue && !source.supportsWatchSync, "DAV capability routing is incorrect")
+        let item = try require(film.remoteItemID, "DAV media identity missing")
+        let record = try require(film.catalogueTitle, "DAV catalogue record missing")
+        let catalogue = ServerCatalogue(directory: root.appendingPathComponent("Catalogue"))
+        try catalogue.save([record], serverID: source.id, endpointKey: source.catalogueEndpointKey)
+        let saved = try require(catalogue.load(serverID: source.id, endpointKey: source.catalogueEndpointKey).first,
+                                "DAV catalogue did not survive relaunch")
+        let placeholder = Film(catalogue: saved, serverID: source.id)
+        try expect(placeholder.isCataloguePlaceholder && placeholder.id == film.id && placeholder.key == film.key,
+                   "Offline title lost its stable identity")
+        let archive = try Data(contentsOf: root.appendingPathComponent("Catalogue/\(source.id.uuidString).json"))
+        try expect(!String(decoding: archive, as: UTF8.self).contains("app-password"),
+                   "Catalogue stored DAV credentials")
+
+        var renewed = source
+        renewed.apiKey = "fixture:renewed-password"
+        let refreshed = try await client.fetchFilms(from: renewed)
+        try expect(refreshed.first?.id == film.id && refreshed.first?.key == film.key &&
+                   renewed.catalogueEndpointKey == source.catalogueEndpointKey,
+                   "Credential renewal broke DAV identity")
+        var otherUser = source
+        otherUser.apiKey = "other-user:app-password"
+        try expect(catalogue.load(serverID: source.id, endpointKey: otherUser.catalogueEndpointKey).isEmpty,
+                   "Different DAV account inherited the old catalogue")
+        try await denied("Different DAV account") {
+            _ = try await client.originalDownloadRequest(itemID: item, server: otherUser)
+        }
+        try await denied("Invalid DAV identity") {
             _ = try await client.originalDownloadRequest(itemID: "fixture-item", server: source)
         }
 
-        // Supply the authorization explicitly to probe transport without changing library capabilities.
-        var components = try require(URLComponents(url: film.url, resolvingAgainstBaseURL: false), "Invalid DAV movie URL")
-        components.user = nil
-        components.password = nil
-        let resource = try require(components.url, "Invalid DAV resource URL")
-        var request = URLRequest(url: resource)
-        request.setValue("Basic " + Data(source.apiKey.utf8).base64EncodedString(), forHTTPHeaderField: "Authorization")
+        let request = try await client.originalDownloadRequest(itemID: item, server: source)
+        try expect(request.url?.user == nil && request.url?.password == nil
+                   && request.value(forHTTPHeaderField: "Authorization") != nil,
+                   "DAV download should authenticate using a header")
         var range = request
         range.setValue("bytes=16-31", forHTTPHeaderField: "Range")
         let (sample, response) = try await ServerScopedHTTP.session.data(for: range)
         let http = response as? HTTPURLResponse
         try expect(http?.statusCode == 206 && http?.value(forHTTPHeaderField: "Content-Range") == "bytes 16-31/524288"
                    && sample == Data("0123456789abcdef".utf8), "WebDAV byte-range probe did not return the selected bytes")
-        try await verifyDownload(request, film: film, item: "fixture-item", root: root,
-                                 unknownLength: false, serverID: source.id)
+
+        let subtitleRequests = try await client.offlineSubtitleRequests(renewed, itemID: item)
+        try expect(subtitleRequests.count == 1, "DAV matched a similarly named movie's subtitle")
+        let (track, subtitleRequest) = try require(subtitleRequests.first, "DAV sidecar not found")
+        try expect(track.language == "eng" && track.format == "srt", "Wrong DAV subtitle language")
+        let subtitle = try await OfflineSubtitles.fetch(subtitleRequest, format: track.format, session: ServerScopedHTTP.session)
+
+        let suiteName = "Mavlo.DAVCompatibility." + UUID().uuidString
+        let prefs = try require(UserDefaults(suiteName: suiteName), "Could not isolate preferences")
+        defer { prefs.removePersistentDomain(forName: suiteName) }
+        let directory = root.appendingPathComponent("Downloads")
+        let store = OfflineDownloads(directory: directory, preferences: prefs)
+        let title = OfflineTitle(id: UUID(), serverID: source.id, itemID: item, mediaKey: film.key,
+                                 title: film.title, year: film.year, season: film.season, episode: film.episode,
+                                 tmdbID: nil, duration: nil, certification: nil, sourceName: "DAV fixture", bytes: 0)
+        store.enqueue(title, request: request)
+        try await wait("DAV did not receive a partial file") {
+            if case .downloading(let fraction) = store.entry(serverID: source.id, itemID: item)?.phase {
+                return (fraction ?? 0) > 0 && (fraction ?? 0) < 1
+            }
+            return false
+        }
+        store.pause(title.id)
+        try await Task.sleep(for: .milliseconds(650))
+        let reopened = OfflineDownloads(directory: directory, preferences: prefs)
+        try expect(reopened.entry(serverID: source.id, itemID: item)?.phase == .paused &&
+                   reopened.partialBytes(title.id) > 0, "DAV partial file did not survive relaunch")
+        let freshRequest = try await client.originalDownloadRequest(itemID: item, server: renewed)
+        reopened.retry(title.id, request: freshRequest)
+        try await wait("DAV resume did not complete") {
+            reopened.entry(serverID: source.id, itemID: item)?.phase == .ready
+        }
+        let finished = try require(reopened.file(for: title), "DAV download missing")
+        let bytes = try Data(contentsOf: finished)
+        try expect(bytes == Data(String(repeating: "0123456789abcdef", count: 32768).utf8),
+                   "Resumed DAV download differs from the original")
+        try reopened.saveSubtitle(track, data: subtitle, for: title.id)
+        let restored = OfflineDownloads(directory: directory, preferences: prefs)
+        try expect(restored.subtitleFiles(title.id).count == 1, "DAV subtitle did not persist")
+        let copy = Film(download: title, file: finished)
+        try expect(!copy.isRemote && copy.id == film.id && copy.key == film.key, "Downloaded DAV media identity changed")
+
+    }
+
+    @MainActor
+    private static func wait(_ failure: String, until condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(12)
+        while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        try expect(condition(), failure)
     }
 
     @MainActor

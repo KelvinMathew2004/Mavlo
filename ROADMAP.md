@@ -54,7 +54,8 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Keep the last successful server listing visible when a running session loses its connection.
 - [x] Persist a credential-free server catalogue for offline browsing across relaunches.
 - [x] [Evaluate cloud storage sources](CLOUD_STORAGE.md) for the local library, WebDAV, and offline transfer engine.
-- [ ] Prototype WebDAV offline downloads and validate the catalogue, range, and subtitle behavior against live providers.
+- [x] Prototype WebDAV offline downloads, a persistent catalogue, and matching text sidecars.
+- [ ] Verify WebDAV listing, range/resume, and subtitles against live cloud provider accounts.
 
 ## P3 · Companion experiences
 

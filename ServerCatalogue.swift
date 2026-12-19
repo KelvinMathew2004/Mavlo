@@ -15,7 +15,7 @@ struct ServerCatalogueTitle: Codable, Equatable, Sendable {
     let addedDate: Date
 
     var isValid: Bool {
-        itemID.count <= 256 && itemID.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil &&
+        itemID.count <= (itemID.hasPrefix("dav_") ? 6144 : 256) && itemID.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil &&
             mediaKey.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil
     }
 

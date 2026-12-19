@@ -89,6 +89,26 @@ final class OfflineTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
         return (start, end, total)
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let original = task.originalRequest,
+              let authorization = original.value(forHTTPHeaderField: "Authorization"),
+              authorization.lowercased().hasPrefix("basic ") else {
+            completionHandler(request)
+            return
+        }
+        func port(_ url: URL) -> Int { url.port ?? (url.scheme == "https" ? 443 : 80) }
+        guard let origin = original.url, let destination = request.url,
+              origin.scheme == destination.scheme, origin.host?.lowercased() == destination.host?.lowercased(),
+              port(origin) == port(destination), destination.user == nil, destination.password == nil else {
+            completionHandler(nil)
+            return
+        }
+        var redirected = request
+        redirected.setValue(authorization, forHTTPHeaderField: "Authorization")
+        completionHandler(redirected)
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
         func reject(_ failure: Result) {

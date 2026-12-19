@@ -592,7 +592,7 @@ final class Library: ObservableObject {
     private let serverWatch = ServerWatchSync()
 
     private func watchServer(_ film: Film) -> MediaServer? {
-        servers.first { $0.id == film.remoteServerID && $0.supportsOfflineCatalogue && !$0.apiKey.isEmpty }
+        servers.first { $0.id == film.remoteServerID && $0.supportsWatchSync && !$0.apiKey.isEmpty }
     }
 
     private func hasPendingWatchState(_ film: Film) -> Bool {
@@ -654,7 +654,8 @@ final class Library: ObservableObject {
 
     func canDownload(_ film: Film) -> Bool {
         let current = currentServerFilm(film)
-        return !isServerOffline(current) && RemoteStreamTranscoder.supportsTranscoding(current, servers: servers)
+        return current.isRemote && current.remoteItemID != nil && !isServerOffline(current)
+            && servers.contains { $0.id == current.remoteServerID && $0.supportsOfflineCatalogue && ($0.kind == .webdav || !$0.apiKey.isEmpty) }
             && isAllowedForActiveProfile(current)
     }
 
@@ -668,6 +669,10 @@ final class Library: ObservableObject {
                                  sourceName: film.sourceName ?? "Server", bytes: 0)
         entry.watchScope = watchServer(film)?.watchScope
         var request = URLRequest(url: film.url)
+        if let server = servers.first(where: { $0.id == serverID }), server.kind == .webdav {
+            guard let original = try? WebDAVSource(server: server).downloadRequest(itemID: itemID) else { return }
+            request = original
+        }
         request.cachePolicy = .reloadIgnoringLocalCacheData
         OfflineDownloads.shared.enqueue(entry, request: request)
     }
@@ -1217,11 +1222,13 @@ final class Library: ObservableObject {
                     }
                     retainedServerCatalog[server.id] = stable
                     if server.supportsOfflineCatalogue {
-                        let scope = server.watchScope
-                        let downloads = OfflineDownloads.shared
-                        for title in downloads.entries.map(\.title) where title.serverID == server.id && title.watchScope == nil {
-                            if let original = fetched.first(where: { $0.remoteItemID == title.itemID }) {
-                                downloads.bindLegacyWatchScope(scope, itemID: title.itemID, verifiedMediaKey: original.key)
+                        if server.supportsWatchSync {
+                            let scope = server.watchScope
+                            let downloads = OfflineDownloads.shared
+                            for title in downloads.entries.map(\.title) where title.serverID == server.id && title.watchScope == nil {
+                                if let original = fetched.first(where: { $0.remoteItemID == title.itemID }) {
+                                    downloads.bindLegacyWatchScope(scope, itemID: title.itemID, verifiedMediaKey: original.key)
+                                }
                             }
                         }
                         try? serverCatalogue.save(stable.compactMap(\.catalogueTitle), serverID: server.id,
@@ -1241,7 +1248,7 @@ final class Library: ObservableObject {
             guard !Task.isCancelled else { return }
             unreachableServerIDs = unreachable
             revealScannedLibrary(local + remote)
-            for server in configuredServers where server.supportsOfflineCatalogue {
+            for server in configuredServers where server.supportsWatchSync {
                 flushServerWatch(server)
             }
             let library = films
