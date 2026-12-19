@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 mpv_dir=${MAVLO_MPV_DIR:-"$PWD/.build/mpv"}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-ffmpeg -v error -f lavfi -i 'testsrc2=size=640x360:rate=24:duration=12' -c:v libx264 -pix_fmt yuv420p "$work/fixture.mp4"
+ffmpeg -v error -f lavfi -i 'color=c=lime:size=640x360:rate=24:duration=12' -c:v libx264 -pix_fmt yuv420p "$work/fixture.mp4"
 mkdir -p "$work/PiPFixture.app/Contents/MacOS"
 cat > "$work/PiPFixture.app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

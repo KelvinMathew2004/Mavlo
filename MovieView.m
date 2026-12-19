@@ -1470,6 +1470,10 @@ enableBitstream:(BOOL)enableBitstream {
 
     // Generalized CoreAudio, Apple Silicon Dolby Atmos HDMI bitstream (TrueHD MAT 2.0 768kHz / DD+ Atmos 192kHz),
     // and conflict-free USB/Thunderbolt DAC coreaudio_exclusive Integer Hog routing.
+    mpv_observe_property(player, 1, "track-list", MPV_FORMAT_NONE);
+    mpv_observe_property(player, 2, "aid", MPV_FORMAT_NONE);
+    mpv_observe_property(player, 3, "sid", MPV_FORMAT_NONE);
+
     BOOL wantExclusive = enableBitstream || [options[@"audio-exclusive"] isEqualToString:@"yes"];
     if (wantExclusive) {
         NSString *exclusiveDevice = [self resolveMpvAudioDevice:audioDevice exclusive:YES];
@@ -1569,6 +1573,10 @@ enableBitstream:(BOOL)enableBitstream {
         });
         return NO;
     }
+
+    mpv_observe_property(player, 1, "track-list", MPV_FORMAT_NONE);
+    mpv_observe_property(player, 2, "aid", MPV_FORMAT_NONE);
+    mpv_observe_property(player, 3, "sid", MPV_FORMAT_NONE);
 
     BOOL wantExclusive = enableBitstream || [options[@"audio-exclusive"] isEqualToString:@"yes"];
     if (wantExclusive) {
@@ -2137,6 +2145,10 @@ enableBitstream:(BOOL)enableBitstream
     if (!player) return @"";
     mpv_event *event = mpv_wait_event(player, 0);
     if (event->event_id == MPV_EVENT_NONE) return @"";
+    if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+        if (event->reply_userdata == 1) return @"tracks-changed";
+        if (event->reply_userdata == 2 || event->reply_userdata == 3) return @"track-switched";
+    }
     if (event->event_id == MPV_EVENT_END_FILE) {
         mpv_event_end_file *end = event->data;
         if (end->reason == MPV_END_FILE_REASON_EOF) return @"eof";

@@ -566,7 +566,7 @@ final class CoreAudioRouteMonitor {
 /// Container view that hosts `MovieView` with edge-to-edge Auto Layout constraints so it can be
 /// cleanly reparented into native macOS Picture-in-Picture (`PIP.framework`) and restored seamlessly.
 final class PiPLayerHostView: NSView {
-    let displayLayer = AVSampleBufferDisplayLayer()
+    private(set) var displayLayer = AVSampleBufferDisplayLayer()
     var isPiPActive = false
 
     override init(frame: NSRect) {
@@ -578,20 +578,32 @@ final class PiPLayerHostView: NSView {
         let rootLayer = CALayer()
         rootLayer.backgroundColor = CGColor.clear
         layer = rootLayer
+        configureDisplayLayer(size: safeFrame.size)
+        alphaValue = 0.001
+    }
+
+    /// A retired AVKit controller can still be observing its old sample-buffer
+    /// layer. A new session must never enqueue video on that layer.
+    func prepareDisplayLayer(size: CGSize) {
+        if displayLayer.superlayer === layer { displayLayer.removeFromSuperlayer() }
+        displayLayer = AVSampleBufferDisplayLayer()
+        configureDisplayLayer(size: size)
+    }
+
+    private func configureDisplayLayer(size: CGSize) {
         // PiP CVPixelBuffers from MovieView are already cropped to the exact movie aspect ratio.
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = CGColor.black
         displayLayer.anchorPoint = .zero
         displayLayer.position = .zero
-        displayLayer.bounds = CGRect(origin: .zero, size: safeFrame.size)
+        displayLayer.bounds = CGRect(origin: .zero, size: size)
         var tb: CMTimebase?
         if CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb) == noErr, let tb {
             CMTimebaseSetTime(tb, time: .zero)
             CMTimebaseSetRate(tb, rate: 1.0)
             displayLayer.controlTimebase = tb
         }
-        rootLayer.addSublayer(displayLayer)
-        alphaValue = 0.001
+        layer?.addSublayer(displayLayer)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -1155,11 +1167,18 @@ private final class PiPBufferFeeder: @unchecked Sendable {
 @MainActor
 final class PiPController: NSObject {
     private var avPiP: AVPictureInPictureController?
-    private var retiringAVPiP: [ObjectIdentifier: AVPictureInPictureController] = [:]
+    private struct RetiringPiP {
+        let controller: AVPictureInPictureController
+        let layer: AVSampleBufferDisplayLayer?
+    }
+    private var retiringAVPiP: [ObjectIdentifier: RetiringPiP] = [:]
     private weak var pipDisplayLayer: AVSampleBufferDisplayLayer?
-    private let pipFeeder = PiPBufferFeeder()
+    private var pipFeeder = PiPBufferFeeder()
     private var usingSystemAVPiP = false
     private var startPollTask: Task<Void, Never>?
+    private var viewportTask: Task<Void, Never>?
+    private var windowsBeforePiP = Set<CGWindowID>()
+    private(set) var viewportWindowID: CGWindowID?
     private var didRestoreUI = false
     private var programmaticStop = false
 
@@ -1249,11 +1268,14 @@ final class PiPController: NSObject {
            let host = self.hostView,
            host.window != nil {
             let pipHost = host.pipLayerHost
+            windowsBeforePiP = Set(visiblePiPWindows().map(\.id))
+            viewportWindowID = nil
             let initW: CGFloat = 360.0
             let initH: CGFloat = max(140, round(initW / CGFloat(safeAspect)))
             pipHost.isPiPActive = true
             pipHost.frame = NSRect(x: 0, y: 0, width: initW, height: initH)
-            pipHost.setRenderSize(CGSize(width: initW, height: initH))
+            pipHost.prepareDisplayLayer(size: CGSize(width: initW, height: initH))
+            pipFeeder = PiPBufferFeeder()
             self.lastRenderSize = CGSize(width: initW, height: initH)
             self.debugWindowSource = "initial"
             let layer = pipHost.displayLayer
@@ -1320,13 +1342,108 @@ final class PiPController: NSObject {
         isTransitioning = false
         active = true
         debugWindowSource = "AVKit"
+        startViewportTracking(controller)
         onStateChange?(true)
+    }
+
+    private struct PiPWindow {
+        let id: CGWindowID
+        let size: CGSize
+        let own: Bool
+    }
+
+    /// Public WindowServer geometry is expressed in screen points. AVKit's
+    /// render-size delegate describes media demand, which may remain much
+    /// smaller than the actual floating window on Retina displays.
+    private func visiblePiPWindows() -> [PiPWindow] {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        var result: [CGWindowID: PiPWindow] = [:]
+        // AVKit can host PiP in our own AppKit window or a separate system process.
+        // AppKit window geometry remains available even when Screen Recording is off.
+        for window in NSApp.windows where window.isVisible && window !== hostView?.window && window.windowNumber > 0 {
+            let id = CGWindowID(window.windowNumber)
+            let size = window.contentView?.bounds.size ?? window.frame.size
+            if validViewportSize(size) {
+                result[id] = PiPWindow(id: id, size: size, own: true)
+            }
+        }
+        if let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                    kCGNullWindowID) as? [[String: Any]] {
+            for info in windows {
+                let pid = info[kCGWindowOwnerPID as String] as? pid_t
+                let owner = info[kCGWindowOwnerName as String] as? String
+                let own = pid == ownPID
+                guard own || owner == "PIPAgent",
+                      let id = info[kCGWindowNumber as String] as? CGWindowID,
+                      Int(id) != hostView?.window?.windowNumber, result[id] == nil,
+                      let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                      let rect = CGRect(dictionaryRepresentation: bounds),
+                      validViewportSize(rect.size),
+                      (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.05 else { continue }
+                result[id] = PiPWindow(id: id, size: rect.size, own: own)
+            }
+        }
+        return Array(result.values)
+    }
+
+    private func validViewportSize(_ size: CGSize) -> Bool {
+        size.width.isFinite && size.height.isFinite && size.width >= 120 && size.height >= 60
+    }
+
+    private func updateSystemViewport() {
+        guard usingSystemAVPiP, active, let host = hostView?.pipLayerHost else { return }
+        let candidates = visiblePiPWindows()
+        let window: PiPWindow?
+        if let id = viewportWindowID {
+            window = candidates.first { $0.id == id }
+            // Once bound, never resize from a different application's floating window.
+        } else {
+            let newWindows = candidates.filter { !windowsBeforePiP.contains($0.id) }
+            let matching = newWindows.filter {
+                abs(log(Double($0.size.width / $0.size.height) / currentAspect)) < 0.35
+            }
+            if matching.filter(\.own).count == 1 {
+                window = matching.first(where: \.own)
+            } else {
+                window = matching.count == 1 ? matching.first : nil
+            }
+            viewportWindowID = window?.id
+        }
+        guard let window else { return }
+        let size = window.size
+        if abs(host.displayLayer.bounds.width - size.width) >= 1
+            || abs(host.displayLayer.bounds.height - size.height) >= 1 {
+            host.setRenderSize(size)
+        }
+        lastRenderSize = size
+        debugWindowSource = "AVKit window"
+    }
+
+    private func startViewportTracking(_ controller: AVPictureInPictureController) {
+        viewportTask?.cancel()
+        updateSystemViewport()
+        viewportTask = Task { @MainActor [weak self, weak controller] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, let controller, !Task.isCancelled,
+                      self.usingSystemAVPiP, self.active, self.avPiP === controller else { return }
+                self.updateSystemViewport()
+            }
+        }
+    }
+
+    private func stopViewportTracking() {
+        viewportTask?.cancel()
+        viewportTask = nil
+        viewportWindowID = nil
+        windowsBeforePiP.removeAll()
     }
 
     private func fallbackFromSystem(_ controller: AVPictureInPictureController, awaitingStop: Bool) {
         guard usingSystemAVPiP, avPiP === controller, !active, let movieView else { return }
         startPollTask?.cancel()
         startPollTask = nil
+        stopViewportTracking()
         usingSystemAVPiP = false
         isTransitioning = false
         releaseSystemController(awaitingStop: awaitingStop)
@@ -1472,6 +1589,8 @@ final class PiPController: NSObject {
     private func releaseSystemController(awaitingStop: Bool) {
         guard let controller = avPiP else { return }
         avPiP = nil
+        let retiringLayer = pipDisplayLayer
+        pipDisplayLayer = nil
         pipSyncState.withLock { $0.controllerID = nil }
         guard awaitingStop else {
             controller.delegate = nil
@@ -1480,19 +1599,20 @@ final class PiPController: NSObject {
         // AVKit can deliver didStart/didStop after an immediate teardown. Keep
         // the old controller alive briefly so a late native window can close.
         let id = ObjectIdentifier(controller)
-        retiringAVPiP[id] = controller
+        retiringAVPiP[id] = RetiringPiP(controller: controller, layer: retiringLayer)
         Task { @MainActor [weak self, weak controller] in
             try? await Task.sleep(for: .seconds(5))
-            guard let self, let controller, self.retiringAVPiP[id] === controller else { return }
-            self.retiringAVPiP.removeValue(forKey: id)
+            guard let self, let controller, self.retiringAVPiP[id]?.controller === controller else { return }
             if controller.isPictureInPictureActive { controller.stopPictureInPicture() }
             controller.delegate = nil
+            self.retiringAVPiP.removeValue(forKey: id)
         }
     }
 
     private func finishSystemAVPiPStop(awaitingStop: Bool = false) {
         startPollTask?.cancel()
         startPollTask = nil
+        stopViewportTracking()
         let wasActive = active
         let shouldPauseOnClose = !didRestoreUI && !programmaticStop
         usingSystemAVPiP = false
@@ -1722,7 +1842,7 @@ extension PiPController: AVPictureInPictureControllerDelegate {
             if self.usingSystemAVPiP, self.avPiP === pictureInPictureController {
                 self.finishSystemAVPiPStop()
             } else if let retired = self.retiringAVPiP.removeValue(forKey: ObjectIdentifier(pictureInPictureController)) {
-                retired.delegate = nil
+                retired.controller.delegate = nil
             }
         }
     }
@@ -1755,19 +1875,12 @@ extension PiPController: AVPictureInPictureSampleBufferPlaybackDelegate {
     }
 
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
-        let pixels = CGSize(width: CGFloat(newRenderSize.width), height: CGFloat(newRenderSize.height))
-        guard pixels.width >= 16, pixels.height >= 16 else { return }
         Task { @MainActor [weak self] in
-            guard let self, self.usingSystemAVPiP, self.avPiP === pictureInPictureController,
-                  let host = self.hostView?.pipLayerHost else { return }
-            // AVKit reports pixels. The source layer is laid out in AppKit points.
-            let size = host.convertFromBacking(pixels)
-            guard size.width >= 16, size.height >= 16 else { return }
-            if host.displayLayer.bounds.size != size {
-                host.setRenderSize(size)
-            }
-            self.lastRenderSize = size
-            self.debugWindowSource = "AVKit"
+            guard let self, self.usingSystemAVPiP,
+                  self.avPiP === pictureInPictureController else { return }
+            // Render demand is not the viewport size. Refresh the public window
+            // geometry instead of shrinking the sample-buffer display layer.
+            self.updateSystemViewport()
         }
     }
 
@@ -6392,6 +6505,7 @@ final class Playback: ObservableObject {
     }
 
     func loadExternalSubtitle(_ url: URL) {
+        autoSubTask?.cancel()
         subsVisible = true
         surface.send(["sub-add", url.path, "select"])
         syncedTrack = nil
@@ -6435,6 +6549,7 @@ final class Playback: ObservableObject {
     }
 
     func loadOnlineSubtitle(_ sub: OnlineSubtitle) {
+        autoSubTask?.cancel()
         let key = film.key
         showSyncStatus("Downloading \(sub.displayLang) subtitles…")
         Task(priority: .userInitiated) { [weak self] in
@@ -6444,7 +6559,8 @@ final class Playback: ObservableObject {
             }
             guard let self, !finished else { return }
             subsVisible = true
-            surface.send(["sub-add", file.path, "select"])
+            let title = sub.displayLang
+            surface.send(["sub-add", file.path, "select", title, sub.lang])
             syncedTrack = nil
             subDelay = 0
             surface.send(["set", "sub-delay", "0"])
@@ -6492,7 +6608,7 @@ final class Playback: ObservableObject {
             guard let file = await OnlineSubtitleClient.download(best, filmKey: key),
                   !Task.isCancelled, !finished else { return }
             subsVisible = true
-            surface.send(["sub-add", file.path, "select"])
+            surface.send(["sub-add", file.path, "select", best.displayLang, best.lang])
             syncedTrack = nil
             subDelay = 0
             surface.send(["set", "sub-delay", "0"])
@@ -7091,6 +7207,7 @@ final class Playback: ObservableObject {
 
     private func tick() {
         refreshServerDecisionIfNeeded()
+        var tracksChanged = false
         while true {
             let event = surface.poll()
             if event.isEmpty { break }
@@ -7127,15 +7244,7 @@ final class Playback: ObservableObject {
                 startDynamicHDRAnalysis()
                 updateSpeakerTracking()
             case "tracks-changed", "track-switched":
-                refreshTracks()
-                syncNativeSubVisibility()
-                updateNativeAppleHDREngine()
-                updateSpeakerTracking()
-                updateSpatialAudioState(forceRestart: false)
-                updateAudiophileDAC()
-                updateResamplerMode()
-                maybeAutoSync()
-                if showSpecs { refreshSpecs() }
+                tracksChanged = true
             case "video-reconfig":
                 checkHardwareDecodeFastPath()
                 readVideoAspect()
@@ -7195,6 +7304,17 @@ final class Playback: ObservableObject {
                 return
             default: break
             }
+        }
+        if tracksChanged, loadedAt != nil {
+            refreshTracks()
+            syncNativeSubVisibility()
+            updateNativeAppleHDREngine()
+            updateSpeakerTracking()
+            updateSpatialAudioState(forceRestart: false)
+            updateAudiophileDAC()
+            updateResamplerMode()
+            maybeAutoSync()
+            if showSpecs { refreshSpecs() }
         }
         if reconnectingStream { return }
         if let stable = reconnectStableSince, Date().timeIntervalSince(stable) >= 10 {
@@ -7942,6 +8062,7 @@ final class Playback: ObservableObject {
     }
 
     func choose(_ property: String, _ id: String) {
+        if property == "sid" { autoSubTask?.cancel() }
         if property == "aid" {
             softAudioTransition { [weak self] in self?.surface.send(["set", property, id]) }
         } else {
