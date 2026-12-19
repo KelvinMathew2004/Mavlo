@@ -261,7 +261,7 @@ final class Library: ObservableObject {
     @Published var unmatchedIDs = Set<String>()
 
     private func isPrivate(_ film: Film) -> Bool {
-        isProtectedLibraryURL(film.bdmvRoot ?? film.url, roots: privateFolders)
+        film.isProtected(from: privateFolders)
     }
 
     func togglePrivateFolder(_ path: String) {

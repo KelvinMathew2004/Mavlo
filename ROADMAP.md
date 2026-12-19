@@ -17,14 +17,17 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [ ] Verify DD+ Atmos and TrueHD Atmos on a receiver. Record the source metadata, transport, and receiver indication separately.
 - [ ] Test the Epson playback path with SDR and HDR sources, 23.976/24 fps, display sleep, HDMI reconnect, and dark- and bright-room tone mapping.
 - [x] Test generated SDR, HDR10, and HLG source fixtures with the patched libmpv.
-- [ ] Test Dolby Vision profile 5, 7, and 8 fixtures and document any profile-specific fallback.
+- [x] Validate Dolby Vision profiles 5, 7, 8.1, and 8.4 with FFmpeg FATE fixtures and Mavlo’s embedded renderer using an SDR target.
+- [ ] Verify Dolby Vision output color against a reference display and confirm Profile 7 enhancement-layer behavior.
 - [x] Add an automated libmpv fixture suite for seek, pause, resume, subtitles, and changing aspect ratio.
 - [x] Automate repeated PiP entry and return with a graphical playback session. Verified three native AVKit cycles on the Mac’s 2× display, including immediate closure and re-entry.
-- [ ] Run the Developer ID release with the provisioning profile and notarization enabled. Install the final DMG on a clean Mac without Homebrew.
-- [ ] Verify SharePlay start, late join, resync, and missing titles on two Apple Accounts. Verify Shazam catalog matching in the same release build.
+- [x] Verify the local Developer ID candidate through notarization, stapling, Gatekeeper, and SharePlay entitlement inspection.
+- [ ] Test a clean install on a Mac without Homebrew and publish the final DMG after the audit is complete.
+- [ ] Verify SharePlay start, late join, resync, and missing titles on two Apple Accounts.
+- [x] Verify live Shazam catalog matching through Mavlo’s production song-identification code in a Developer ID test bundle.
 - [x] Generate an inventory of bundled dependency versions, installed license notices, and source links during DMG packaging.
-- [ ] Review any incomplete upstream notices before distributing a signed release.
-- [x] Add a user-initiated diagnostic export for failures. Redact file paths and credentials by default.
+- [ ] Review source-distribution obligations for the shipped GPL-enabled FFmpeg and the exact libmpv build. The signed candidate has notices for all 38 dependency packages.
+- [x] Add user-initiated playback diagnostics and a local, redacted macOS crash summary export.
 
 ## P1 · Library and theater usability
 
@@ -37,7 +40,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Add custom collections per viewer.
 - [x] Save and reapply live Library filters per viewer.
 - [x] Add optional Home shelves with viewer-specific order, visibility, and a reset to the original layout.
-- [x] Add a setup assistant using the existing calibration pattern, audio routing, and diagnostics.
+- [x] Offer the theater assistant during first launch for new libraries and keep it available in Settings.
 - [x] Save per-display cinema presets for SDR projection, OLED, and laptop playback.
 - [x] Add playback shortcut editing with conflict detection and a reset action.
 - [x] Add customizable playback gestures with a reset action.
@@ -69,3 +72,12 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] [Prototype a native Apple TV companion and evaluate the shared iPad and iPhone app](Companion/README.md).
 - [ ] Verify the Apple TV companion on tvOS hardware and expand the shared catalogue and media capabilities.
 - [x] [Evaluate extension boundaries for subtitle and metadata providers](Companion/PROVIDER_EXTENSIONS.md).
+
+## Public release gate
+
+The original audit also requires follow-through beyond the current Mac milestone.
+
+- [ ] Confirm the project’s distribution license and the corresponding source and build information for bundled dependencies and shaders.
+- [ ] Implement and validate direct Google Drive, Dropbox, and OneDrive adapters. The current Mac release candidate uses Finder-backed folders and WebDAV.
+- [ ] Complete the mobile library, offline playback, and playback handoff. The companion currently opens direct HTTPS video and HLS.
+- [ ] Verify the release build with two Apple Accounts, an Epson HDMI display and Atmos receiver, a non-Retina display, and a clean Mac. The local signed candidate and synthetic fixture results do not exercise those environments.

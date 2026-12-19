@@ -12,7 +12,7 @@ struct TheaterSetupSection: View {
     }
 }
 
-private struct TheaterSetupView: View {
+struct TheaterSetupView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var displays: [DisplaySync.OutputProfile] = []
     @State private var selectedDisplay: CGDirectDisplayID?

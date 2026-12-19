@@ -21,6 +21,15 @@ struct CouchRemoteProtocolTests {
         precondition(presence.count == 1 && presence.isListening)
         presence.prune(at: now.addingTimeInterval(16))
         precondition(presence.count == 0 && !presence.isListening)
+        var pairing = CouchRemotePairingLimit()
+        for _ in 0..<8 { precondition(pairing.recordFailure(from: "first", now: 1)) }
+        precondition(!pairing.recordFailure(from: "first", now: 2))
+        precondition(pairing.recordFailure(from: "second", now: 2))
+        precondition(pairing.recordFailure(from: "first", now: 31))
+        for index in 0..<254 { precondition(pairing.recordFailure(from: String(index), now: 31)) }
+        precondition(!pairing.recordFailure(from: "overflow", now: 31))
+        pairing.reset()
+        precondition(pairing.recordFailure(from: "overflow", now: 31))
         print("Couch remote protocol checks passed")
     }
 }

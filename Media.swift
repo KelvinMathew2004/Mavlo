@@ -13,12 +13,13 @@ func bundledToolPath(_ name: String) -> String {
 }
 
 /// Match full path components and resolve aliases expressed as symbolic links.
-func isProtectedLibraryURL(_ url: URL, roots: Set<String>) -> Bool {
-    guard url.isFileURL else { return false }
+func isProtectedLibraryURL(_ url: URL, roots: Set<String>, includingDescendants: Bool = false) -> Bool {
+    guard url.isFileURL, !roots.isEmpty else { return false }
     let path = url.resolvingSymlinksInPath().standardizedFileURL.path
     return roots.contains { root in
         let protected = URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL.path
         return path == protected || path.hasPrefix(protected.hasSuffix("/") ? protected : protected + "/")
+            || (includingDescendants && protected.hasPrefix(path.hasSuffix("/") ? path : path + "/"))
     }
 }
 
@@ -264,6 +265,18 @@ struct Film: Identifiable, Hashable, Sendable {
         offlineDownloadID = download.id
     }
 
+    func isProtected(from roots: Set<String>) -> Bool {
+        guard !roots.isEmpty else { return false }
+        if let discRoot = bdmvRoot, let folder = BluRayParser.bdmvDirectory(in: discRoot) {
+            return isProtectedLibraryURL(folder, roots: roots, includingDescendants: true)
+        }
+        if let discRoot = dvdRoot, let folder = Self.videoTSDirectory(in: discRoot) {
+            return isProtectedLibraryURL(folder, roots: roots, includingDescendants: true)
+        }
+        return isProtectedLibraryURL(bdmvRoot ?? dvdRoot ?? url, roots: roots)
+            || isProtectedLibraryURL(url, roots: roots)
+    }
+
     static func scan(_ paths: [String], excluding protectedRoots: Set<String> = []) -> [Film] {
         var regularFiles = Set<URL>()
         var extraFiles = [URL]()
@@ -280,14 +293,16 @@ struct Film: Identifiable, Hashable, Sendable {
                 continue
             }
 
-            if BluRayParser.bdmvDirectory(in: root) != nil {
+            if let discFolder = BluRayParser.bdmvDirectory(in: root) {
+                guard !isProtectedLibraryURL(discFolder, roots: protectedRoots, includingDescendants: true) else { continue }
                 let titles = BluRayParser.parseDisc(at: root)
                 if !titles.isEmpty && seenDiscRoots.insert(root.path).inserted {
                     discs.append(Film(bluRayRoot: root, titles: titles))
                 }
                 continue
             }
-            if videoTSDirectory(in: root) != nil {
+            if let discFolder = videoTSDirectory(in: root) {
+                guard !isProtectedLibraryURL(discFolder, roots: protectedRoots, includingDescendants: true) else { continue }
                 let discRoot = root.lastPathComponent.uppercased() == "VIDEO_TS" ? root.deletingLastPathComponent() : root
                 if seenDiscRoots.insert(discRoot.path).inserted {
                     discs.append(Film(dvdRoot: discRoot))
@@ -307,7 +322,11 @@ struct Film: Identifiable, Hashable, Sendable {
                 }
                 let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
                 if vals?.isDirectory == true {
-                    if BluRayParser.bdmvDirectory(in: url) != nil {
+                    if let discFolder = BluRayParser.bdmvDirectory(in: url) {
+                        guard !isProtectedLibraryURL(discFolder, roots: protectedRoots, includingDescendants: true) else {
+                            enumerator?.skipDescendants()
+                            continue
+                        }
                         let discRoot = url.lastPathComponent.uppercased() == "BDMV" ? url.deletingLastPathComponent() : url
                         if seenDiscRoots.insert(discRoot.path).inserted {
                             let titles = BluRayParser.parseDisc(at: discRoot)
@@ -318,7 +337,11 @@ struct Film: Identifiable, Hashable, Sendable {
                         enumerator?.skipDescendants()
                         continue
                     }
-                    if videoTSDirectory(in: url) != nil {
+                    if let discFolder = videoTSDirectory(in: url) {
+                        guard !isProtectedLibraryURL(discFolder, roots: protectedRoots, includingDescendants: true) else {
+                            enumerator?.skipDescendants()
+                            continue
+                        }
                         let discRoot = url.lastPathComponent.uppercased() == "VIDEO_TS" ? url.deletingLastPathComponent() : url
                         if seenDiscRoots.insert(discRoot.path).inserted {
                             discs.append(Film(dvdRoot: discRoot))

@@ -86,3 +86,26 @@ struct CouchRemotePresence {
 
     mutating func reset() { clients.removeAll() }
 }
+
+/// Bounds failed pairing requests from one address during a remote session.
+struct CouchRemotePairingLimit {
+    private let window: TimeInterval = 30
+    private let threshold = 8
+    private let capacity = 256
+    private var failures: [String: (since: TimeInterval, count: Int)] = [:]
+
+    /// Returns whether the listener should still show its normal pairing response.
+    mutating func recordFailure(from peer: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        if let record = failures[peer], now - record.since < window {
+            guard record.count < threshold else { return false }
+            failures[peer] = (record.since, record.count + 1)
+            return true
+        }
+        if failures.count >= capacity { failures = failures.filter { now - $0.value.since < window } }
+        guard failures.count < capacity || failures[peer] != nil else { return false }
+        failures[peer] = (now, 1)
+        return true
+    }
+
+    mutating func reset() { failures.removeAll() }
+}

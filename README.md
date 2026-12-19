@@ -262,13 +262,13 @@ The suite compiles the production clients and checks each server’s authenticat
 
 ### Playback fixtures
 
-Run `bash Tests/run-playback-fixtures.sh` after building libmpv. The suite generates short synthetic SDR, anamorphic, HDR10, and HLG clips and embedded/external subtitles with FFmpeg. It checks pause, seek, resume, track selection, aspect ratio changes, and color metadata using Mavlo’s patched libmpv, with headless audio and video output. To test your own Dolby Vision sources, pass three fixture files in profile 5, 7, and 8 order to the same script. The optional checks validate the track profile and decoder parameters. They still need genuine profile fixtures and display-rendering validation.
+Run `bash Tests/run-playback-fixtures.sh` after building libmpv. The suite generates short synthetic SDR, anamorphic, HDR10, and HLG clips and embedded/external subtitles with FFmpeg. It checks pause, seek, resume, track selection, aspect ratio changes, and color metadata using Mavlo’s patched libmpv, with headless audio and video output. To test your own Dolby Vision sources, pass three fixture files in profile 5, 7, and 8 order to the same script. The optional checks validate the track profile and decoder parameters. For the published FATE clips and the app’s graphical SDR-target test, see [Dolby Vision fixtures](Tests/DolbyVisionFixtures.md).
 
 Run `bash Tests/run-pip-fixture.sh` in a logged-in macOS graphical session for the native PiP regression. It opens an independent synthetic-video window, checks entry and return three times with the production player and PiP controller, and checks that programmatic exit does not pause playback. The test prints the route and display backing scale.
 
 ### Playback diagnostics and dependencies
 
-Choose **Help → Export Playback Diagnostics…** to save a JSON report of the current playback session and the most recent playback failure. The report includes selected technical measurements and categorized log signals. Movie titles, paths, server addresses, device identities, credentials, and raw log messages are excluded.
+Choose **Help → Export Playback Diagnostics…** to save a JSON report of the current playback session and the most recent playback failure. The report includes selected technical measurements and categorized log signals. The export omits movie titles, paths, server addresses, device identities, credentials, and raw log messages. **Help → Export Redacted Crash Summary…** creates a separate local JSON summary from a Mavlo macOS .ips report you select. Review the saved file before sharing it.
 
 The standalone DMG build generates `Contents/Resources/DependencyNotices/manifest.json` inside Mavlo.app. It records the bundled libraries and helpers, installed version or commit, original binary SHA-256, upstream source links, available installed license notices, and the mpv HDMI patch. Packages marked `review_required` need additional notice review before distribution.
 

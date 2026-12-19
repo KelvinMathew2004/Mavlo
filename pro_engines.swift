@@ -324,6 +324,8 @@ actor DynamicHDRAnalyzer {
             let side_data_type: String?
             let dv_profile: Int?
             let rpu_present_flag: Int?
+            let el_present_flag: Int?
+            let bl_present_flag: Int?
             let red_x: String?
             let red_y: String?
             let green_x: String?
@@ -412,7 +414,7 @@ actor DynamicHDRAnalyzer {
             task.executableURL = URL(fileURLWithPath: bundledToolPath("ffprobe"))
             task.qualityOfService = .utility
             task.arguments = [
-                "-v", "error", "-select_streams", "v:0",
+                "-v", "error", "-select_streams", "V",
                 "-show_streams",
                 "-of", "json", mediaPath
             ]
@@ -423,8 +425,19 @@ actor DynamicHDRAnalyzer {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()
             guard task.terminationStatus == 0 else { return nil }
-            let sideData = (try? JSONDecoder().decode(ProbeStreamResponse.self, from: data))?
-                .streams?.first?.side_data_list ?? []
+            let streams = (try? JSONDecoder().decode(ProbeStreamResponse.self, from: data))?.streams ?? []
+            var sideData = streams.first?.side_data_list ?? []
+            // Some Profile 7 MOV/MP4 files carry the Dolby Vision configuration
+            // only on a separate enhancement-layer track. Do not use metadata
+            // from arbitrary alternate video tracks.
+            if !sideData.contains(where: { $0.dv_profile != nil }),
+               let enhancement = streams.dropFirst().lazy.compactMap({ stream in
+                   stream.side_data_list?.first(where: {
+                       $0.dv_profile == 7 && $0.el_present_flag == 1 && $0.bl_present_flag == 0
+                   })
+               }).first {
+                sideData.append(enhancement)
+            }
 
             var dvProfile: Int?
             var hasRPU = false
@@ -471,7 +484,7 @@ actor DynamicHDRAnalyzer {
                 fTask.executableURL = URL(fileURLWithPath: bundledToolPath("ffprobe"))
                 fTask.qualityOfService = .utility
                 fTask.arguments = [
-                    "-v", "error", "-select_streams", "v:0",
+                    "-v", "error", "-select_streams", "V:0",
                     "-read_intervals", "%+#2",
                     "-show_frames",
                     "-of", "json", mediaPath
@@ -493,11 +506,8 @@ actor DynamicHDRAnalyzer {
                                 let kind = (sd["side_data_type"] as? String ?? "").lowercased()
                                 if kind.contains("dovi") || kind.contains("dolby vision") {
                                     hasRPU = true
-                                    if let p = sd["dv_profile"] as? Int { dvProfile = p }
-                                    else if let p = sd["rpu_type"] as? Int, dvProfile == nil, p == 2 {
-                                        // RPU type 2 with HDR10/HDR10+ base is Profile 8.1
-                                        if hasHDR10Plus || maxLuma >= 100 { dvProfile = 8 }
-                                    }
+                                    // RPU type alone cannot establish a Dolby Vision profile.
+                                    if dvProfile == nil, let p = sd["dv_profile"] as? Int { dvProfile = p }
                                 } else if kind.contains("2094-40") || kind.contains("hdr10+") || kind.contains("dynamic hdr") {
                                     hasHDR10Plus = true
                                 } else if kind.contains("mastering display"), displayInfo == nil {

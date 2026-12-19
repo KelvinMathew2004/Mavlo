@@ -6411,6 +6411,9 @@ struct Mavlo: App {
     @StateObject private var releaseUpdater = ReleaseUpdater()
     @State private var updatesOpen = false
     @State private var splashVisible = true
+    @AppStorage("offeredFirstLaunchTheaterSetup") private var offeredTheaterSetup = false
+    @State private var theaterOfferOpen = false
+    @State private var theaterSetupOpen = false
     @State private var openURLSheetOpen = false
     @State private var streamURLInput = ""
     @Environment(\.scenePhase) private var scenePhase
@@ -6432,7 +6435,12 @@ struct Mavlo: App {
                     Home(library: library)
                 }
                 if splashVisible {
-                    LaunchSplashView(isReady: library.initialScanDone) { splashVisible = false }
+                    LaunchSplashView(isReady: library.initialScanDone) {
+                        splashVisible = false
+                        guard !offeredTheaterSetup else { return }
+                        offeredTheaterSetup = true
+                        theaterOfferOpen = library.roots.isEmpty && library.servers.isEmpty && !library.playing
+                    }
                         .zIndex(10)
                 }
             }
@@ -6461,6 +6469,13 @@ struct Mavlo: App {
             .onChange(of: library.playing) { _, playing in
                 if !playing { presentAutomaticUpdateIfPossible() }
             }
+            .alert("Set Up Home Theater?", isPresented: $theaterOfferOpen) {
+                Button("Set Up") { theaterSetupOpen = true }
+                Button("Later", role: .cancel) { }
+            } message: {
+                Text("Review the connected display and audio output, or open the assistant later in Settings.")
+            }
+            .sheet(isPresented: $theaterSetupOpen) { TheaterSetupView() }
             .sheet(isPresented: $updatesOpen) {
                 ReleaseUpdateView(updater: releaseUpdater)
             }
@@ -6490,6 +6505,9 @@ struct Mavlo: App {
         .defaultSize(width: 1200, height: 780)
         .commands {
             CommandGroup(after: .help) {
+                Button("Export Redacted Crash Summary…") {
+                    CrashReportExportPanel.export()
+                }
                 Button("Export Playback Diagnostics…") {
                     let panel = NSSavePanel()
                     panel.nameFieldStringValue = "Mavlo-Diagnostics.json"

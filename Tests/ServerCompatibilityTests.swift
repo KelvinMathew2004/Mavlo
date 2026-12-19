@@ -47,8 +47,44 @@ struct ServerCompatibilityTests {
             }
             print("\(kind.rawValue) compatibility checks passed")
         }
+        try verifyLibraryProtection(root: root.appendingPathComponent("Protection"))
+        print("Protected folder, disc, and central playback checks passed")
         try await verifyCloudPaths(endpoint: args[1], root: root.appendingPathComponent("Cloud"))
         print("Synced folder and WebDAV offline checks passed")
+    }
+
+    @MainActor
+    private static func verifyLibraryProtection(root: URL) throws {
+        let privateFolder = root.appendingPathComponent("Private")
+        let discRoot = root.appendingPathComponent("Disc")
+        let videoTS = discRoot.appendingPathComponent("VIDEO_TS")
+        let legacyFolder = videoTS.appendingPathComponent("Private")
+        for folder in [privateFolder, legacyFolder] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let visible = root.appendingPathComponent("Public Movie.mkv")
+        let hidden = privateFolder.appendingPathComponent("Private Movie.mkv")
+        for file in [visible, hidden, videoTS.appendingPathComponent("VIDEO_TS.IFO")] {
+            try Data().write(to: file)
+        }
+        let protected: Set<String> = [privateFolder.path, legacyFolder.path]
+        let scanned = Film.scan([root.path], excluding: protected).map { $0.url.lastPathComponent }
+        try expect(scanned == [visible.lastPathComponent], "Unexpected titles in protected scan: \(scanned)")
+        try expect(Film.scan([discRoot.path], excluding: protected).isEmpty, "An explicit protected DVD root appeared in the library")
+        try expect(Film(dvdRoot: discRoot).isProtected(from: protected), "Playback did not recognize the protected DVD")
+        try expect(Film.scan([discRoot.path]).contains(where: \.isDVDDisc), "An unprotected DVD should remain discoverable")
+
+        let library = Library()
+        library.privateFolders = protected
+        library.privateFoldersUnlocked = false
+        library.profiles = [.primary]
+        library.activeProfileID = ViewerProfile.primary.id
+        library.play(Film(hidden))
+        try expect(!library.playing && !library.message.isEmpty, "The central playback gate accepted a locked title")
+        library.profiles[0].maturityLimit = .kids
+        library.message = ""
+        library.play(Film(visible))
+        try expect(!library.playing && !library.message.isEmpty, "The central playback gate accepted an unmatched title for a restricted viewer")
     }
 
     @MainActor

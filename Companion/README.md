@@ -17,7 +17,7 @@ The builds create independent simulator bundles in `.build/companion-tvos` and `
 
 ## Verification
 
-The shared source compiled and the simulator bundles passed ad-hoc code-signature verification for tvOS and iOS 27. The iPhone 18 Pro and iPad Pro 13-inch (M5) simulator smoke tests launched the app and displayed its opening controls. The URL and resume policy tests passed. The iPhone also played Apple’s public HLS test stream. The persisted position was about 24.8 seconds, and after terminating and relaunching the app the stream resumed past 30 seconds. Apple TV interaction and playback remain pending because the available simulator list had no tvOS runtime.
+The shared source compiled and the simulator bundles passed ad-hoc code-signature verification for tvOS and iOS 27. The iPhone 18 Pro and iPad Pro 13-inch (M5) simulator smoke tests launched the app and displayed its opening controls. The URL and resume policy tests passed. The iPhone also played Apple’s public HLS test stream. The persisted position was about 24.8 seconds, and after terminating and relaunching the app the stream resumed past 30 seconds. The tvOS 27 simulator played the same HLS stream and resumed at about 27 seconds after relaunching from a saved position near 23 seconds. Siri Remote and output verification still require Apple TV hardware.
 
 ## Platform evaluation
 

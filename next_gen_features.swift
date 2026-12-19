@@ -1765,6 +1765,7 @@ final class CouchRemoteServer: ObservableObject {
     @Published private(set) var connectedClients = 0
     @Published private(set) var sessionStatus = "Remote stopped"
     private var presence = CouchRemotePresence()
+    private var pairingLimit = CouchRemotePairingLimit()
     private var presenceTask: Task<Void, Never>?
 
     var stateProvider: (() -> StateSnapshot)?
@@ -1853,6 +1854,7 @@ final class CouchRemoteServer: ObservableObject {
         presenceTask?.cancel()
         presenceTask = nil
         presence.reset()
+        pairingLimit.reset()
         connectedClients = 0
         sessionStatus = "Remote stopped"
         token = ""
@@ -1887,27 +1889,39 @@ final class CouchRemoteServer: ObservableObject {
 
     nonisolated private func handleConnection(_ conn: NWConnection) {
         conn.start(queue: queue)
-        receiveRemoteHeader(conn, accumulated: Data())
+        let deadline = DispatchSource.makeTimerSource(queue: queue)
+        deadline.schedule(deadline: .now() + .seconds(5))
+        deadline.setEventHandler { conn.cancel() }
+        deadline.activate()
+        receiveRemoteHeader(conn, accumulated: Data(), deadline: deadline)
     }
 
-    nonisolated private func receiveRemoteHeader(_ conn: NWConnection, accumulated: Data) {
+    nonisolated private func receiveRemoteHeader(_ conn: NWConnection, accumulated: Data,
+                                                  deadline: any DispatchSourceTimer) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: CouchRemoteRequest.maximumHeaderBytes) { [weak self] data, _, complete, error in
-            guard let self, error == nil else { conn.cancel(); return }
+            guard let self, error == nil else { deadline.cancel(); conn.cancel(); return }
             var buffer = accumulated
             if let data { buffer.append(data) }
-            guard buffer.count <= CouchRemoteRequest.maximumHeaderBytes else { conn.cancel(); return }
+            guard buffer.count <= CouchRemoteRequest.maximumHeaderBytes else { deadline.cancel(); conn.cancel(); return }
             guard buffer.range(of: Data("\r\n\r\n".utf8)) != nil else {
-                if complete { conn.cancel() }
-                else { self.receiveRemoteHeader(conn, accumulated: buffer) }
+                if complete { deadline.cancel(); conn.cancel() }
+                else { self.receiveRemoteHeader(conn, accumulated: buffer, deadline: deadline) }
                 return
             }
+            deadline.cancel()
             guard let request = CouchRemoteRequest(buffer) else { conn.cancel(); return }
             let path = request.path
             let query = request.query
             Task { @MainActor [weak self] in
                 guard let self else { conn.cancel(); return }
                 guard !self.token.isEmpty, query["t"] == self.token else {
-                    self.sendResponse(status: "403 Forbidden", contentType: "text/plain", body: Data("Scan the QR code in Mavlo to pair.".utf8), on: conn)
+                    let peer: String
+                    if case let .hostPort(host, _) = conn.endpoint { peer = String(describing: host) }
+                    else { peer = "unknown" }
+                    let showPairing = self.pairingLimit.recordFailure(from: peer)
+                    let status = showPairing ? "403 Forbidden" : "429 Too Many Requests"
+                    let message = showPairing ? "Scan the QR code in Mavlo to pair." : "Wait before retrying pairing."
+                    self.sendResponse(status: status, contentType: "text/plain", body: Data(message.utf8), on: conn)
                     return
                 }
                 guard request.allowedMethod else {
