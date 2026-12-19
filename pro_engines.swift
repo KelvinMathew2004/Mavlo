@@ -14,65 +14,6 @@ import SwiftUI
 
 // MARK: - 1. Preferred Language Dropdown Catalog (Human Name -> ISO 639-2 / 639-1 Acronyms)
 
-/// Maps clean human-readable language names in Settings to the exact ISO 639-2/639-1 codes
-/// understood by libmpv (`alang` / `slang`), OpenSubtitles, and embedded MKV/MP4 tracks.
-struct PreferredLanguage: Identifiable, Hashable, Sendable {
-    let name: String
-    let codes: String
-    var id: String { codes }
-
-    static let all: [PreferredLanguage] = [
-        PreferredLanguage(name: "English", codes: "eng,en"),
-        PreferredLanguage(name: "Spanish", codes: "spa,es,es-419"),
-        PreferredLanguage(name: "French", codes: "fre,fra,fr"),
-        PreferredLanguage(name: "German", codes: "ger,deu,de"),
-        PreferredLanguage(name: "Italian", codes: "ita,it"),
-        PreferredLanguage(name: "Portuguese", codes: "por,pt,pt-br"),
-        PreferredLanguage(name: "Japanese", codes: "jpn,ja"),
-        PreferredLanguage(name: "Korean", codes: "kor,ko"),
-        PreferredLanguage(name: "Chinese", codes: "chi,zho,zh"),
-        PreferredLanguage(name: "Hindi", codes: "hin,hi"),
-        PreferredLanguage(name: "Malayalam", codes: "mal,ml"),
-        PreferredLanguage(name: "Tamil", codes: "tam,ta"),
-        PreferredLanguage(name: "Telugu", codes: "tel,te"),
-        PreferredLanguage(name: "Arabic", codes: "ara,ar"),
-        PreferredLanguage(name: "Russian", codes: "rus,ru"),
-        PreferredLanguage(name: "Dutch", codes: "dut,nld,nl"),
-        PreferredLanguage(name: "Swedish", codes: "swe,sv"),
-        PreferredLanguage(name: "Norwegian", codes: "nor,nob,no"),
-        PreferredLanguage(name: "Danish", codes: "dan,da"),
-        PreferredLanguage(name: "Finnish", codes: "fin,fi"),
-        PreferredLanguage(name: "Polish", codes: "pol,pl"),
-        PreferredLanguage(name: "Turkish", codes: "tur,tr"),
-        PreferredLanguage(name: "Thai", codes: "tha,th"),
-        PreferredLanguage(name: "Vietnamese", codes: "vie,vi"),
-        PreferredLanguage(name: "Indonesian", codes: "ind,id"),
-        PreferredLanguage(name: "Original / Auto", codes: "auto")
-    ]
-
-    /// Maps any stored setting string (including legacy manual text like "en" or "es") onto a valid picker tag.
-    static func normalizedTag(for raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if trimmed.isEmpty || trimmed == "auto" { return "auto" }
-        if all.contains(where: { $0.codes == trimmed }) { return trimmed }
-        let tokens = trimmed
-            .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == " " })
-            .map(String.init)
-        for item in all where item.codes != "auto" {
-            let itemTokens = Set(item.codes.split(separator: ",").map(String.init))
-            if tokens.contains(where: { itemTokens.contains($0) }) || tokens.contains(item.name.lowercased()) {
-                return item.codes
-            }
-        }
-        return "eng,en"
-    }
-
-    static func displayName(for raw: String) -> String {
-        let tag = normalizedTag(for: raw)
-        return all.first(where: { $0.codes == tag })?.name ?? "English"
-    }
-}
-
 // MARK: - 2. Blu-ray BDMV Folder & Binary .mpls Playlist / Chapter Parser
 
 struct BluRayTitle: Identifiable, Hashable, Codable, Sendable {
@@ -3893,9 +3834,15 @@ actor TraktHistorySync {
         var watched: Bool
         var rating: Int?
         var updatedAt: TimeInterval
+        var watchedAt: TimeInterval? = nil
     }
 
     struct Snapshot: Sendable {
+        var startedAt = Date().timeIntervalSinceReferenceDate
+        var moviesComplete = false
+        var episodesComplete = false
+        var moviesActivity: TimeInterval = 0
+        var episodesActivity: TimeInterval = 0
         var byMovieTMDB: [Int: Entry] = [:]
         var byMovieTitle: [String: Entry] = [:]
         var byEpisodeKey: [String: Entry] = [:]
@@ -3910,6 +3857,12 @@ actor TraktHistorySync {
                 .replacingOccurrences(of: "[^a-z0-9]+", with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
+    }
+
+    private struct LastActivities: Decodable {
+        struct Category: Decodable { let watched_at: String? }
+        let movies: Category?
+        let episodes: Category?
     }
 
     private struct TraktIDs: Decodable { let tmdb: Int? }
@@ -3977,7 +3930,11 @@ actor TraktHistorySync {
         req.setValue(clientID, forHTTPHeaderField: "trakt-api-key")
         req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+              let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        if path.hasPrefix("/sync/watched/"),
+           let pages = http.value(forHTTPHeaderField: "X-Pagination-Page-Count").flatMap(Int.init), pages > 1 {
+            return nil
+        }
         return try? JSONDecoder().decode(type, from: data)
     }
 
@@ -3986,7 +3943,10 @@ actor TraktHistorySync {
         if let p = incoming.progress, (cur.progress == nil || incoming.updatedAt >= cur.updatedAt) {
             cur.progress = p
         }
-        if incoming.watched { cur.watched = true }
+        if incoming.watched {
+            cur.watched = true
+            cur.watchedAt = max(cur.watchedAt ?? 0, incoming.watchedAt ?? incoming.updatedAt)
+        }
         if let r = incoming.rating, (cur.rating == nil || incoming.updatedAt >= cur.updatedAt) {
             cur.rating = r
         }
@@ -3998,6 +3958,8 @@ actor TraktHistorySync {
         let cleanClient = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanClient.isEmpty, let token = Self.extractAccessToken(from: rawOAuth) else { return nil }
 
+        let startedAt = Date().timeIntervalSinceReferenceDate
+        async let activityReq = getJSON(LastActivities.self, path: "/sync/last_activities", clientID: cleanClient, token: token)
         async let playbackReq = getJSON([PlaybackItem].self, path: "/sync/playback", clientID: cleanClient, token: token)
         async let watchedMoviesReq = getJSON([WatchedMovieItem].self, path: "/sync/watched/movies", clientID: cleanClient, token: token)
         async let watchedShowsReq = getJSON([WatchedShowItem].self, path: "/sync/watched/shows", clientID: cleanClient, token: token)
@@ -4005,12 +3967,20 @@ actor TraktHistorySync {
         async let epRatingsReq = getJSON([RatingItem].self, path: "/sync/ratings/episodes", clientID: cleanClient, token: token)
 
         let playback = await playbackReq ?? []
-        let watchedMovies = await watchedMoviesReq ?? []
-        let watchedShows = await watchedShowsReq ?? []
+        let movieHistory = await watchedMoviesReq
+        let episodeHistory = await watchedShowsReq
+        let watchedMovies = movieHistory ?? []
+        let watchedShows = episodeHistory ?? []
+        let activity = await activityReq
         let movieRatings = await movieRatingsReq ?? []
         let epRatings = await epRatingsReq ?? []
 
         var snap = Snapshot()
+        snap.startedAt = startedAt
+        snap.moviesComplete = movieHistory != nil
+        snap.episodesComplete = episodeHistory != nil
+        snap.moviesActivity = Self.parseDate(activity?.movies?.watched_at)
+        snap.episodesActivity = Self.parseDate(activity?.episodes?.watched_at)
 
         func recordMovie(_ movie: TraktMovie?, entry: Entry) {
             guard let movie else { return }
@@ -4042,7 +4012,7 @@ actor TraktHistorySync {
 
         for item in watchedMovies {
             let ts = Self.parseDate(item.last_watched_at)
-            recordMovie(item.movie, entry: Entry(progress: nil, watched: true, rating: nil, updatedAt: ts))
+            recordMovie(item.movie, entry: Entry(progress: nil, watched: true, rating: nil, updatedAt: ts, watchedAt: ts))
         }
 
         for item in watchedShows {
@@ -4053,7 +4023,7 @@ actor TraktHistorySync {
                     guard let eNum = ep.number else { continue }
                     let epTS = Self.parseDate(ep.last_watched_at)
                     recordEpisode(show: item.show, season: sNum, episode: eNum,
-                                  entry: Entry(progress: nil, watched: true, rating: nil, updatedAt: max(showTS, epTS)))
+                                  entry: Entry(progress: nil, watched: true, rating: nil, updatedAt: epTS > 0 ? epTS : showTS, watchedAt: epTS > 0 ? epTS : showTS))
                 }
             }
         }
@@ -4061,7 +4031,7 @@ actor TraktHistorySync {
         for item in playback {
             guard let p = item.progress, p > 0.5 else { continue }
             let ts = Self.parseDate(item.paused_at)
-            let entry = Entry(progress: min(99.0, p), watched: p >= 80.0, rating: nil, updatedAt: ts)
+            let entry = Entry(progress: min(99.0, p), watched: false, rating: nil, updatedAt: ts)
             if item.type == "movie" || item.movie != nil {
                 recordMovie(item.movie, entry: entry)
             } else if let ep = item.episode {
@@ -4082,7 +4052,7 @@ actor TraktHistorySync {
                           entry: Entry(progress: nil, watched: false, rating: r, updatedAt: ts))
         }
 
-        return snap.isEmpty ? nil : snap
+        return snap.isEmpty && !snap.moviesComplete && !snap.episodesComplete ? nil : snap
     }
 }
 

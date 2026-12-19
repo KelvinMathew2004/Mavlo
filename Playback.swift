@@ -1283,7 +1283,7 @@ final class PiPController: NSObject {
 
             startPollTask?.cancel()
             startPollTask = Task { @MainActor [weak self] in
-                for _ in 0..<28 {
+                for _ in 0..<60 {
                     guard let self, !Task.isCancelled else { return }
                     let validLayerBounds = layer.bounds.width.isFinite && layer.bounds.height.isFinite
                         && layer.bounds.width >= 16 && layer.bounds.height >= 16
@@ -1292,27 +1292,52 @@ final class PiPController: NSObject {
                         guard !Task.isCancelled, self.usingSystemAVPiP, pipHost.window != nil else { return }
                         controller.invalidatePlaybackState()
                         controller.startPictureInPicture()
+                        try? await Task.sleep(for: .seconds(3))
+                        guard !Task.isCancelled, self.avPiP === controller, !self.active else { return }
+                        if controller.isPictureInPictureActive {
+                            self.completeSystemEntry(controller)
+                        } else {
+                            self.fallbackFromSystem(controller, awaitingStop: true)
+                        }
                         return
                     }
                     self.movieView?.renderNextFrame {}
-                    try? await Task.sleep(for: .milliseconds(30))
+                    try? await Task.sleep(for: .milliseconds(50))
                 }
                 guard let self, !Task.isCancelled, !self.active else { return }
-                // Clean fallback if macOS AVKit refused sample-buffer PiP on this system
-                self.usingSystemAVPiP = false
-                self.isTransitioning = false
-                self.releaseSystemController(awaitingStop: false)
-                pipHost.isPiPActive = false
-                self.movieView?.setPiPFrameHandler(nil)
-                self.pipFeeder.flush()
-                self.pipFeeder.attach(nil)
-                self.enterFallbackPanel(movieView: movieView, aspect: safeAspect, paused: paused)
+                self.fallbackFromSystem(controller, awaitingStop: false)
             }
             return
         }
 
         enterFallbackPanel(movieView: movieView, aspect: aspect, paused: paused)
     }
+
+    private func completeSystemEntry(_ controller: AVPictureInPictureController) {
+        guard usingSystemAVPiP, avPiP === controller, !programmaticStop, !active else { return }
+        startPollTask?.cancel()
+        startPollTask = nil
+        isTransitioning = false
+        active = true
+        debugWindowSource = "AVKit"
+        onStateChange?(true)
+    }
+
+    private func fallbackFromSystem(_ controller: AVPictureInPictureController, awaitingStop: Bool) {
+        guard usingSystemAVPiP, avPiP === controller, !active, let movieView else { return }
+        startPollTask?.cancel()
+        startPollTask = nil
+        usingSystemAVPiP = false
+        isTransitioning = false
+        releaseSystemController(awaitingStop: awaitingStop)
+        hostView?.pipLayerHost.isPiPActive = false
+        movieView.setPiPFrameHandler(nil)
+        pipFeeder.flush()
+        pipFeeder.attach(nil)
+        enterFallbackPanel(movieView: movieView, aspect: currentAspect, paused: isPausedState)
+    }
+
+    var transitioning: Bool { isTransitioning }
 
     func update(paused: Bool, aspect: Double, time: Double? = nil, duration: Double? = nil, speed: Double = 1.0) {
         let changedPause = (isPausedState != paused)
@@ -1357,6 +1382,13 @@ final class PiPController: NSObject {
                 avPiP.stopPictureInPicture()
                 if immediate {
                     finishSystemAVPiPStop(awaitingStop: true)
+                } else {
+                    isTransitioning = true
+                    startPollTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(3))
+                        guard let self, !Task.isCancelled, self.avPiP === avPiP else { return }
+                        self.finishSystemAVPiPStop(awaitingStop: true)
+                    }
                 }
             } else {
                 finishSystemAVPiPStop(awaitingStop: true)
@@ -1459,6 +1491,8 @@ final class PiPController: NSObject {
     }
 
     private func finishSystemAVPiPStop(awaitingStop: Bool = false) {
+        startPollTask?.cancel()
+        startPollTask = nil
         let wasActive = active
         let shouldPauseOnClose = !didRestoreUI && !programmaticStop
         usingSystemAVPiP = false
@@ -1657,24 +1691,13 @@ extension PiPController: AVPictureInPictureControllerDelegate {
                 }
                 return
             }
-            self.isTransitioning = false
-            self.active = true
-            self.onStateChange?(true)
+            self.completeSystemEntry(pictureInPictureController)
         }
     }
 
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         Task { @MainActor [weak self] in
-            guard let self, self.usingSystemAVPiP, self.avPiP === pictureInPictureController,
-                  let mv = self.movieView else { return }
-            self.usingSystemAVPiP = false
-            self.isTransitioning = false
-            self.releaseSystemController(awaitingStop: false)
-            self.hostView?.pipLayerHost.isPiPActive = false
-            mv.setPiPFrameHandler(nil)
-            self.pipFeeder.flush()
-            self.pipFeeder.attach(nil)
-            self.enterFallbackPanel(movieView: mv, aspect: self.currentAspect, paused: self.isPausedState)
+            self?.fallbackFromSystem(pictureInPictureController, awaitingStop: false)
         }
     }
 
@@ -3683,6 +3706,7 @@ final class Playback: ObservableObject {
     @Published var speed = 1.0
     @Published var audioDelay = 0.0
     @Published var audioProfile = "normal"
+    @Published private(set) var dialogueAmount = DialogueEnhancement.amount(defaults.object(forKey: "dialogueBoost") as? Double ?? DialogueEnhancement.defaultAmount)
     @Published var eqBands: [Double] = Array(repeating: 0.0, count: 10)
     @Published var fillFrame = false
     @Published var inPiP = false
@@ -3735,7 +3759,6 @@ final class Playback: ObservableObject {
                 surface.send(["set", "sub-ass-override", "no"])
                 surface.send(["set", "sub-visibility", subsVisible ? "yes" : "no"])
                 updateNativeAppleHDREngine()
-                showSyncStatus("Styled ASS subtitles · Native libass")
             }
         }
     }
@@ -4747,7 +4770,8 @@ final class Playback: ObservableObject {
         let isAnimation = (match?.genreNames ?? []).contains { $0.caseInsensitiveCompare("Animation") == .orderedSame }
         let subSize = subtitleFontSize
         let subMode = subPlacementMode
-        let alang = preferredLanguages(forKey: "audioLanguage").joined(separator: ",")
+        let alang = PreferredLanguage.audioCodes(
+            for: defaults.string(forKey: "audioLanguage") ?? "eng,en", originalLanguage: match?.original_language)
         let slang = preferredLanguages(forKey: "language").joined(separator: ",")
         let hideSubs = subtitle == nil && defaults.bool(forKey: "hideSubs")
         subsVisible = !hideSubs
@@ -5506,6 +5530,14 @@ final class Playback: ObservableObject {
         showSyncStatus("EQ: \(name)")
     }
 
+    func setDialogueAmount(_ value: Double) {
+        dialogueAmount = DialogueEnhancement.amount(value)
+        defaults.set(dialogueAmount, forKey: "dialogueBoost")
+        scheduleAudioFilterChain(delayMs: 140)
+    }
+
+    var dialogueProcessingAvailable: Bool { !bitstream && !spatialAudioActive }
+
     func setAudioProfile(_ profile: String) {
         audioProfile = profile
         softAudioTransition { [weak self] in self?.applyAudioFilterChain() }
@@ -5523,11 +5555,13 @@ final class Playback: ObservableObject {
     private func applyAudioFilterChain() {
         var sourceChannels = 0
         var sourceCodec = ""
+        var sourceLayout = ""
         for i in 0..<(Int(surface.read("track-list/count")) ?? 0) {
             let prefix = "track-list/\(i)/"
             if surface.read(prefix + "type") == "audio", surface.read(prefix + "selected") == "yes" {
                 sourceChannels = Int(surface.read(prefix + "demux-channel-count")) ?? 0
                 sourceCodec = surface.read(prefix + "codec").lowercased()
+                sourceLayout = surface.read(prefix + "demux-channels")
                 break
             }
         }
@@ -5551,6 +5585,11 @@ final class Playback: ObservableObject {
             return
         }
         var filters = [String]()
+        // Enhance the original channels before optional stereo downmixing or virtualization.
+        if audioProfile == "dialogue" {
+            filters.append(contentsOf: DialogueEnhancement.filters(layout: sourceLayout,
+                channels: sourceChannels, strength: dialogueAmount))
+        }
         if let dev = resolvedAudioDevice {
             if dev.midiChannels == 1 {
                 filters.append("highpass=f=110")
@@ -5601,17 +5640,8 @@ final class Playback: ObservableObject {
         if defaults.bool(forKey: "enableLoudnessNorm"), abs(loudnessGain) >= 0.1 {
             filters.append(String(format: "volume=%.2fdB", loudnessGain))
         }
-        switch audioProfile {
-        case "dialogue":
-            if sourceChannels >= 6 && (resolvedAudioDevice?.midiChannels ?? 2) <= 2 {
-                filters.append("pan=stereo|FL=0.50*FL+0.95*FC+0.35*BL+0.35*SL|FR=0.50*FR+0.95*FC+0.35*BR+0.35*SR,highpass=f=100")
-            } else {
-                filters.append("highpass=f=120,equalizer=f=2400:width_type=q:width=1.2:g=4.5,acompressor=threshold=-20dB:ratio=2.5:attack=15:release=180")
-            }
-        case "night":
+        if audioProfile == "night" {
             filters.append("lowshelf=f=90:g=-3,dynaudnorm=f=250:g=31:r=0.35:m=8:s=15:c=1")
-        default:
-            break
         }
         let bitPerfectDAC = shouldUseExclusiveDAC(device: resolvedAudioDevice, bitstream: bitstream)
         if volume > 100.5 {
@@ -5733,8 +5763,10 @@ final class Playback: ObservableObject {
         )
     }
 
+    var pipTransitioning: Bool { pipController.transitioning }
+
     func togglePiP() {
-        if inPiP {
+        if inPiP || pipTransitioning {
             pipController.exit()
         } else {
             pipController.enter(
@@ -6464,7 +6496,7 @@ final class Playback: ObservableObject {
             syncedTrack = nil
             subDelay = 0
             surface.send(["set", "sub-delay", "0"])
-            showSyncStatus("Auto-loaded \(best.displayLang) subtitles")
+
         }
     }
 
@@ -7321,7 +7353,9 @@ final class Playback: ObservableObject {
             }
             lastRawDroppedFrames = rawDrops
         }
-        if inPiP { pipController.update(paused: paused, aspect: videoAspect, time: time, duration: duration, speed: speed) }
+        if inPiP || pipTransitioning {
+            pipController.update(paused: paused, aspect: videoAspect, time: time, duration: duration, speed: speed)
+        }
         if Date().timeIntervalSince(savedAt) >= 3 {
             savedAt = Date()
             nowPlaying.update(time: time, duration: duration, paused: paused)
@@ -7685,20 +7719,9 @@ final class Playback: ObservableObject {
             return
         }
 
-        let prefs = preferredLanguages(forKey: "audioLanguage")
-        guard !prefs.isEmpty else { return }
-        func matches(_ track: Track) -> Bool {
-            let lang = track.lang.lowercased()
-            let title = track.rawTitle.lowercased()
-            if !lang.isEmpty {
-                let base = lang.split(separator: "-").first.map(String.init) ?? lang
-                if prefs.contains(lang) || prefs.contains(base) { return true }
-            }
-            if prefs.contains("eng") || prefs.contains("en") {
-                if title.contains("english") { return true }
-            }
-            return false
-        }
+        let preferred = PreferredLanguage.orderedPreferences(for: defaults.string(forKey: "audioLanguage") ?? "eng,en")
+        guard !preferred.isEmpty else { return }
+        let original = match?.original_language
         func qualityScore(_ track: Track) -> Int {
             let t = (track.title + " " + track.rawTitle).lowercased()
             let c = track.codec.lowercased()
@@ -7719,8 +7742,15 @@ final class Playback: ObservableObject {
             else if t.contains("2.0") { score += 4 }
             return score
         }
-        let matching = audioTracks.filter(matches)
-        let chosen = matching.max(by: { qualityScore($0) < qualityScore($1) })
+        let ranked = audioTracks.compactMap { track -> (track: Track, rank: Int)? in
+            guard let rank = PreferredLanguage.audioRank(language: track.lang, title: track.rawTitle,
+                preferred: preferred, originalLanguage: original) else { return nil }
+            return (track, rank)
+        }
+        let chosen = ranked.min { lhs, rhs in
+            if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+            return qualityScore(lhs.track) > qualityScore(rhs.track)
+        }?.track
         if let chosen, chosen.id != audio {
             surface.send(["set", "aid", chosen.id])
             audio = chosen.id
@@ -8116,7 +8146,7 @@ final class Playback: ObservableObject {
         let trackID = captions
         syncedTrack = trackID
         syncTask?.cancel()
-        // Automatic background sync stays completely silent unless it actually finds and fixes an offset.
+        // Automatic background synchronization is silent; manual requests show feedback.
         if !automatic {
             syncing = true
             syncStatus = "Syncing subtitles to dialogue…"
@@ -8145,9 +8175,9 @@ final class Playback: ObservableObject {
                         var speedMap = defaults.dictionary(forKey: "subspeedmap." + film.key) as? [String: Double] ?? [:]
                         speedMap[trackID] = result.speed
                         defaults.set(speedMap, forKey: "subspeedmap." + film.key)
-                        showSyncStatus(String(format: "Subtitles synced (%+.1f s · %.4g× FPS)", rounded, result.speed))
+                        if !automatic { showSyncStatus(String(format: "Subtitles synced (%+.1f s · %.4g× FPS)", rounded, result.speed)) }
                     } else {
-                        showSyncStatus(String(format: "Subtitles synced (%+.1f s)", rounded))
+                        if !automatic { showSyncStatus(String(format: "Subtitles synced (%+.1f s)", rounded)) }
                     }
                 } else if !automatic {
                     showSyncStatus("Subtitles are already in sync")
@@ -9218,6 +9248,37 @@ struct Screening: View {
     @State private var audioOpen = false
     @State private var ambientOpen = false
     @State private var subOpen = false
+    @State private var subtitlePresets = SubtitlePresets.load(viewer: defaults.string(forKey: "activeProfileID") ?? "default", from: defaults)
+    @State private var subtitlePresetName = ""
+    @State private var saveSubtitlePresetOpen = false
+    @State private var subtitlePresetError = false
+
+    private var subtitlePresetViewer: String { defaults.string(forKey: "activeProfileID") ?? "default" }
+
+    private func persistSubtitlePresets() {
+        SubtitlePresets.save(subtitlePresets, viewer: subtitlePresetViewer, to: defaults)
+    }
+
+    private func saveCurrentSubtitlePreset() {
+        let style = SubtitleStylePreset(name: subtitlePresetName.trimmingCharacters(in: .whitespacesAndNewlines),
+            placement: player.subPlacementMode, size: player.subtitleFontSize,
+            screenPosition: player.subPosScreen, picturePosition: player.subPosPicture,
+            backdrop: player.subBackdrop, color: subColorPreset, font: subFontDesign)
+        if SubtitlePresets.add(style, to: &subtitlePresets) { persistSubtitlePresets() }
+        else { subtitlePresetError = true }
+    }
+
+    private func applySubtitlePreset(_ style: SubtitleStylePreset) {
+        player.subPlacementMode = style.placement
+        player.subtitleFontSize = style.size
+        player.subPosScreen = style.screenPosition
+        player.subPosPicture = style.picturePosition
+        player.subBackdrop = style.backdrop
+        subColorPreset = style.color
+        subFontDesign = style.font
+        player.saveSubtitleStyle()
+    }
+
     @State private var chaptersOpen = false
     @State private var hudVisible = true
     @State private var controlsHovered = false
@@ -9524,6 +9585,17 @@ struct Screening: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .controlSize(.small)
+                        .disabled(!player.dialogueProcessingAvailable)
+                        if player.audioProfile == "dialogue", player.dialogueProcessingAvailable {
+                            HStack {
+                                Text("Dialogue Boost").font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                Text("+\(player.dialogueAmount.formatted(.number.precision(.fractionLength(1)))) dB")
+                                    .font(.caption.monospacedDigit())
+                            }
+                            LiquidSlider(value: Binding(get: { player.dialogueAmount }, set: { player.setDialogueAmount($0) }),
+                                range: 0...6, step: 0.5, accessibilityTitle: "Dialogue boost", accessibilityUnit: " dB")
+                        }
                     }
                 }
 
@@ -9633,6 +9705,30 @@ struct Screening: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 6) {
+                    Menu {
+                        ForEach(subtitlePresets) { style in
+                            Button(style.name) { applySubtitlePreset(style) }
+                        }
+                        if !subtitlePresets.isEmpty { Divider() }
+                        Button("Save Current Style…") {
+                            subtitlePresetName = ""
+                            subOpen = false
+                            saveSubtitlePresetOpen = true
+                        }
+                        if !subtitlePresets.isEmpty {
+                            Menu("Delete Style") {
+                                ForEach(subtitlePresets) { style in
+                                    Button(style.name, role: .destructive) {
+                                        subtitlePresets.removeAll { $0.id == style.id }
+                                        persistSubtitlePresets()
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Saved Subtitle Styles", systemImage: "textformat")
+                    }
+                    .controlSize(.small)
                     Text("Placement").font(.caption).foregroundStyle(.secondary)
                     Picker("Placement", selection: Binding(
                         get: { player.subPlacementMode },
@@ -10610,6 +10706,8 @@ struct Screening: View {
               player.ready,
               !player.inAirPlayVideo,
               !player.inChromecast,
+              !player.inDLNA,
+              !player.pipTransitioning,
               !fullScreenTransitioning,
               Date() >= suppressAutoPiPUntil,
               let win = player.mainWindow else {
@@ -11419,6 +11517,16 @@ struct Screening: View {
             let dual = pendingTranslationDual
             await player.performOfflineTranslation(session: session, targetCode: target, asDual: dual)
             await MainActor.run { translationConfig = nil }
+        }
+        .alert("Save Subtitle Style", isPresented: $saveSubtitlePresetOpen) {
+            TextField("Name", text: $subtitlePresetName)
+            Button("Save") { saveCurrentSubtitlePreset() }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Could Not Save Subtitle Style", isPresented: $subtitlePresetError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Use a unique name, up to 60 characters. You can save up to 40 styles.")
         }
         .alert("Join Watch Party", isPresented: $joinPartyOpen) {
             TextField("Host IP:Port (e.g. 192.168.1.12:54321)", text: $joinPartyAddress)

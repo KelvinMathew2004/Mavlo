@@ -533,6 +533,29 @@ struct MediaServer: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+enum ServerSourceError: Error {
+    case http(Int)
+
+    static func require(_ response: URLResponse, status: Int = 200) throws {
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard http.statusCode == status else { throw Self.http(http.statusCode) }
+    }
+}
+
+enum ServerConnectionCheck: Equatable {
+    case connected(count: Int?, milliseconds: Int)
+    case failed(String)
+
+    var message: String {
+        switch self {
+        case let .connected(count, milliseconds):
+            if let count { return "Connected · \(count) titles · \(milliseconds) ms" }
+            return "Connected · \(milliseconds) ms"
+        case let .failed(reason): return reason
+        }
+    }
+}
+
 /// Imports movies and TV episodes from Jellyfin, Emby, Plex, SMB network shares, WebDAV, or M3U playlists
 /// so they appear and stream in Mavlo identically to local files.
 actor MediaServerClient {
@@ -598,6 +621,39 @@ actor MediaServerClient {
         return request
     }
 
+    func checkConnection(to server: MediaServer) async -> ServerConnectionCheck {
+        let start = ContinuousClock.now
+        do {
+            let count: Int?
+            if server.kind == .smb {
+                guard await SMBMountHelper.mount(rawURL: server.baseURL, credentials: server.apiKey) != nil else {
+                    return .failed("Could not mount the share. Check the address and credentials.")
+                }
+                count = nil
+            } else {
+                count = try await fetchFilms(from: server).count
+            }
+            let elapsed = start.duration(to: .now).components
+            return .connected(count: count, milliseconds: Int(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000))
+        } catch ServerSourceError.http(let status) {
+            if status == 401 || status == 403 { return .failed("Access denied. Check the source credentials.") }
+            if status == 404 { return .failed("Source endpoint was not found. Check the address.") }
+            return .failed("Server returned HTTP \(status).")
+        } catch let error as URLError {
+            switch error.code {
+            case .timedOut: return .failed("The connection timed out.")
+            case .badURL, .unsupportedURL: return .failed("Check the source address and credentials.")
+            case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost:
+                return .failed("The source could not be reached.")
+            case .serverCertificateUntrusted, .serverCertificateHasBadDate, .secureConnectionFailed:
+                return .failed("Could not establish a trusted secure connection.")
+            default: return .failed("The source did not return a valid response.")
+            }
+        } catch {
+            return .failed("The source did not return a valid catalogue.")
+        }
+    }
+
     func fetchFilms(from server: MediaServer) async throws -> [Film] {
         switch server.kind {
         case .jellyfin, .emby:
@@ -660,7 +716,7 @@ actor MediaServerClient {
         req.setValue(key, forHTTPHeaderField: "X-Emby-Token")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, resp) = try await URLSession.shared.data(for: req)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        try ServerSourceError.require(resp)
         let items = try JSONDecoder().decode(Response.self, from: data).Items ?? []
         let source = server.name.isEmpty ? server.kind.rawValue : server.name
 
@@ -732,7 +788,7 @@ actor MediaServerClient {
             req.setValue(token, forHTTPHeaderField: "X-Plex-Token")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             let (data, resp) = try await URLSession.shared.data(for: req)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+            try ServerSourceError.require(resp)
             return try JSONDecoder().decode(type, from: data)
         }
 
@@ -787,8 +843,8 @@ actor MediaServerClient {
             req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         }
         let (data, resp) = try await URLSession.shared.data(for: req)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200,
-              let text = String(data: data, encoding: .utf8) else { throw URLError(.badServerResponse) }
+        try ServerSourceError.require(resp)
+        guard let text = String(data: data, encoding: .utf8) else { throw URLError(.badServerResponse) }
 
         let source = server.name.isEmpty ? "Playlist" : server.name
         var films = [Film]()

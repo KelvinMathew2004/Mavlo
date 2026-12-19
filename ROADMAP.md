@@ -38,6 +38,10 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Add preview and confirmation for applying a corrected TV match to an entire show.
 - [x] Add library backup and restore for source locations, playback settings, pinned matches, and local watch state. Keep credentials out of backups and let users reconnect restored sources.
 - [x] Add custom collections per viewer.
+- [x] Add Favorites and Watchlist actions using viewer collections.
+- [x] Add reusable named subtitle style presets, including library backup.
+- [x] Add adjustable dialogue enhancement that preserves supported multichannel layouts.
+- [x] Add on-demand full-file audio and video decoding integrity checks for local and downloaded media.
 - [x] Save and reapply live Library filters per viewer.
 - [x] Add optional Home shelves with viewer-specific order, visibility, and a reset to the original layout.
 - [x] Offer the theater assistant during first launch for new libraries and keep it available in Settings.
@@ -51,6 +55,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 
 ## P2 · Media server and offline reliability
 
+- [x] Add a source connection and catalogue diagnostic with credential-expiry and network failure feedback.
 - [x] Show Direct Play, Direct Stream, or Transcode when the server reports its decision.
 - [x] Retry interrupted Plex, Jellyfin, and Emby playback at the last position and expose a manual source refresh.
 - [x] Download original Plex, Jellyfin, and Emby media with embedded tracks, in-session pause and retry, and removal controls.

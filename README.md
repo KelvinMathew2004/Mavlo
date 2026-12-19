@@ -42,13 +42,17 @@ Choose **Mavlo → Check for Updates** and optionally enable daily automatic che
 ### Dolby Atmos, Spatial Audio & Audiophile Sound
 - **HDMI Bitstream Passthrough:** Bit-exact Dolby Digital+ Atmos (`192 kHz`), Dolby TrueHD MAT 2.0 Atmos (`768 kHz`), AC-3, and DTS passthrough over HDMI via CoreAudio Exclusive mode, with automatic lossless 5.1/7.1 LPCM fallback.
 - **AirPods & Beats Spatial Audio:** Streams multichannel DD+ Atmos and discrete 5.1/7.1 tracks through Apple's Spatial Audio pipeline with head tracking.
+- **Preferred Audio Languages:** Choose several in Settings. An available original-language track takes priority when its language is selected, followed by your preferred list.
+- **Dialogue Enhancement:** Adjustable speech emphasis up to 6 dB, with center-channel balancing on supported multichannel PCM layouts. Receiver-controlled Atmos passthrough is available through the existing audio mode.
 - **Headphones & DACs:** Exclusive bit-perfect USB/Thunderbolt DAC mode, 10-band per-device Graphic EQ, AutoEQ `.txt` import, wired headphone crossfeed / SOFA HRTF room virtualization, and EBU R128 loudness normalization.
 
 ### Library, Streaming & Ecosystem
 - **4-Tab Liquid Glass UI:** `Home`, `Movies`, `TV`, and `Library` (with multi-category filtering by Type, Watch Status, Genre, Quality/Audio format, Decade, Rating, and Runtime), plus dedicated Movie & TV Detail pages.
 - **Sources:** Local folders, Blu-ray `BDMV`/`.mpls` playlists & chapters, DVD folders/ISOs, **Plex**, **Jellyfin**, **Emby** (with remote stream quality picker), **SMB** shares, **WebDAV**, and **M3U** playlists.
 - **Profiles & Sync:** Multi-viewer profiles with age maturity filters, Watch Stats, Touch ID-locked private folders, iCloud sync, and per-profile Trakt history & rating sync.
-- **Smart Subtitles:** Auto-download from OpenSubtitles, voice-envelope auto-sync (offset + FPS drift), SDH sound-cue cleaner, active speaker-tracking subtitles, dual subtitles, and offline on-device AI transcription & translation.
+- **Library Maintenance:** Favorites and Watchlist actions in the title menu, full-file integrity checks for local and downloaded media, and connection diagnostics in source settings.
+- **Smart Subtitles:** Save projector-friendly subtitle style presets and recall them for any movie.
+- **Subtitle Tools:** Auto-download from OpenSubtitles, voice-envelope auto-sync (offset + FPS drift), SDH sound-cue cleaner, active speaker-tracking subtitles, dual subtitles, and offline on-device AI transcription & translation.
 - **Casting & Extras:** Native macOS Picture-in-Picture, AirPlay 2, Chromecast, DLNA/UPnP, LAN Watch Party, iPhone Couch Remote (QR web remote), Skip Intro/Recap/Credits, Shazam song ID, and game controller support.
 
 ---
@@ -219,9 +223,10 @@ swiftc Letterbox.swift Tests/LetterboxTests.swift -o .build/LetterboxTests
 .build/LetterboxTests
 swiftc PlaybackDiagnostics.swift Tests/PlaybackDiagnosticsTests.swift -o .build/PlaybackDiagnosticsTests
 .build/PlaybackDiagnosticsTests
-swiftc MovieEditions.swift LibraryBackup.swift Tests/LibraryBackupTests.swift -o .build/LibraryBackupTests
+bash Tests/run-media-quality-checks.sh
+swiftc MovieEditions.swift SubtitlePresets.swift LibraryBackup.swift Tests/LibraryBackupTests.swift -o .build/LibraryBackupTests
 .build/LibraryBackupTests
-swiftc MovieEditions.swift LibraryBackup.swift Tests/MovieEditionsTests.swift -o .build/MovieEditionsTests
+swiftc MovieEditions.swift SubtitlePresets.swift LibraryBackup.swift Tests/MovieEditionsTests.swift -o .build/MovieEditionsTests
 .build/MovieEditionsTests
 bash Tests/run-offline-checks.sh
 swiftc CloudContinuity.swift Tests/CloudContinuityTests.swift -o .build/CloudContinuityTests
@@ -238,11 +243,11 @@ swiftc PlaybackShortcuts.swift Tests/PlaybackShortcutsTests.swift -o .build/Play
 .build/PlaybackShortcutsTests
 swiftc PlaybackGestures.swift Tests/PlaybackGesturesTests.swift -o .build/PlaybackGesturesTests
 .build/PlaybackGesturesTests
-swiftc MovieEditions.swift LibraryCollections.swift LibraryBackup.swift Tests/LibraryCollectionsTests.swift -o .build/LibraryCollectionsTests
+swiftc MovieEditions.swift LibraryCollections.swift SubtitlePresets.swift LibraryBackup.swift Tests/LibraryCollectionsTests.swift -o .build/LibraryCollectionsTests
 .build/LibraryCollectionsTests
-swiftc MovieEditions.swift SmartLibraryFilters.swift LibraryCollections.swift LibraryBackup.swift Tests/SmartLibraryFiltersTests.swift -o .build/SmartLibraryFiltersTests
+swiftc MovieEditions.swift SmartLibraryFilters.swift LibraryCollections.swift SubtitlePresets.swift LibraryBackup.swift Tests/SmartLibraryFiltersTests.swift -o .build/SmartLibraryFiltersTests
 .build/SmartLibraryFiltersTests
-swiftc MovieEditions.swift HomeLayout.swift LibraryBackup.swift Tests/HomeLayoutTests.swift -o .build/HomeLayoutTests
+swiftc MovieEditions.swift HomeLayout.swift SubtitlePresets.swift LibraryBackup.swift Tests/HomeLayoutTests.swift -o .build/HomeLayoutTests
 .build/HomeLayoutTests
 swiftc TheaterSetup.swift Tests/TheaterSetupTests.swift -o .build/TheaterSetupTests
 .build/TheaterSetupTests

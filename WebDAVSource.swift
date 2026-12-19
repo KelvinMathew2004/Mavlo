@@ -107,7 +107,7 @@ struct WebDAVSource {
         request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data(#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#.utf8)
         let (data, response) = try await ServerScopedHTTP.session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 207 else { throw URLError(.badServerResponse) }
+        try ServerSourceError.require(response, status: 207)
         let parser = DAVListingParser()
         let hrefs = try parser.parse(data)
         var seen = Set<String>()

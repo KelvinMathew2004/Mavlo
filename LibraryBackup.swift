@@ -82,7 +82,7 @@ struct LibraryBackup: Codable {
     ]
     private static let numbers: [String: ClosedRange<Double>] = [
         "size": 8...150, "ambientBrightness": 0...2, "ambientSpread": 0...2,
-        "subPosPercentPicture": 0...100, "subPosPercentScreen": 0...100, "lpcmLfeBoost": -24...24
+        "subPosPercentPicture": 0...100, "subPosPercentScreen": 0...100, "lpcmLfeBoost": -24...24, "dialogueBoost": 0...6
     ]
     private static let watchPattern = #"^(?:prof\.([0-9a-f]{8})\.)?(resume|watched|lastWatched|rating)\.([0-9a-f]{64}|tmdb\.mv\.\d+|tmdb\.tv\.\d+\.S\d+E\d+)$"#
 
@@ -116,6 +116,9 @@ struct LibraryBackup: Codable {
             return texts.contains(key) && value.count <= 120
         case .bytes(let value):
             if key == "playbackShortcutOverrides" { return value.count <= 16 * 1024 }
+            if key.range(of: #"^subtitlePresets\.(default|[0-9a-f]{8})$"#, options: .regularExpression) != nil {
+                return SubtitlePresets.decode(value) != nil
+            }
             return key.range(of: #"^library(Collections|SmartFilters|HomeLayout)\.(default|[0-9a-f]{8})$"#, options: .regularExpression) != nil
                 && value.count <= maximumBytes
         case .number(let value):
@@ -162,7 +165,7 @@ struct LibraryBackup: Codable {
     func valuesToRestore(existing: [String: Any], profileIDs: Set<String>) -> [String: Value] {
         values.filter { key, value in
             guard Self.accepts(value, for: key) else { return false }
-            if key.hasPrefix("libraryCollections.") || key.hasPrefix("librarySmartFilters.") || key.hasPrefix("libraryHomeLayout.") {
+            if key.hasPrefix("libraryCollections.") || key.hasPrefix("librarySmartFilters.") || key.hasPrefix("libraryHomeLayout.") || key.hasPrefix("subtitlePresets.") {
                 let profileID = key.split(separator: ".").last.map(String.init) ?? ""
                 return profileIDs.contains(profileID) && existing[key] == nil
             }

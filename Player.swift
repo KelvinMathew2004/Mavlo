@@ -224,6 +224,13 @@ final class Library: ObservableObject {
         collections = updated
     }
 
+    func toggleNamedCollection(_ name: String, films: [Film]) {
+        do {
+            let members = collectionKeys(for: films)
+            try editCollections { try $0.toggleMembership(members, inNamed: name) }
+        } catch { NSApp.presentError(error) }
+    }
+
     func collectionKeys(for films: [Film]) -> Set<String> {
         Set(films.lazy.filter { self.isAllowedForActiveProfile($0) &&
             (self.privateFoldersUnlocked || !self.isPrivate($0)) }.map(\.collectionKey))
@@ -728,6 +735,21 @@ final class Library: ObservableObject {
         activeProfile.effectiveMaturity.allows(certification: title.certification, isUnmatched: title.certification == nil)
     }
 
+    func integrityTarget(for film: Film) -> Film? {
+        guard isAllowedForActiveProfile(film), privateFoldersUnlocked || !isPrivate(film) else { return nil }
+        let target: Film
+        if film.isRemote {
+            guard let entry = OfflineDownloads.shared.entry(serverID: film.remoteServerID, itemID: film.remoteItemID),
+                  let local = offlineFilm(entry.title) else { return nil }
+            target = local
+        } else {
+            target = film
+        }
+        guard !target.isBluRayDisc, !target.isDVDDisc, target.url.isFileURL,
+              (try? target.url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        return target
+    }
+
     func offlineFilm(_ title: OfflineTitle) -> Film? {
         guard canViewOfflineTitle(title), let url = OfflineDownloads.shared.file(for: title) else { return nil }
         let film = Film(download: title, file: url)
@@ -1100,7 +1122,7 @@ final class Library: ObservableObject {
         trakt.flushCompletions()
         guard trakt.connected, !playing, !traktPullInProgress, !films.isEmpty else { return }
         let session = trakt.sessionID
-        guard automaticTraktSession != session || Date().timeIntervalSince(lastAutomaticTraktPull) >= 300 else { return }
+        guard automaticTraktSession != session || Date().timeIntervalSince(lastAutomaticTraktPull) >= 60 else { return }
         automaticTraktSession = session
         lastAutomaticTraktPull = Date()
         traktPullInProgress = true
@@ -1142,15 +1164,38 @@ final class Library: ObservableObject {
     }
 
     private func applyTraktSnapshot(_ snap: TraktHistorySync.Snapshot, to film: Film) {
-        guard let entry = lookupTraktEntry(for: film, in: snap) else { return }
+        guard !isPrivate(film), isAllowedForActiveProfile(film), playback?.film.id != film.id else { return }
+        let entry = lookupTraktEntry(for: film, in: snap)
         let localTS = defaults.double(forKey: pKey("lastWatched.", film.key))
+        let movie = film.episode == nil
+        let complete = movie ? snap.moviesComplete : snap.episodesComplete
+        let activity = movie ? snap.moviesActivity : snap.episodesActivity
+        if entry?.watched == true, let stamp = entry?.watchedAt, complete {
+            trakt.recordConfirmedWatch(for: film.key, at: stamp)
+        }
+        let pending = hasPendingWatchState(film) || trakt.hasPendingCompletion(for: film)
+        if TraktWatchReconciliation.shouldRemove(localWatched: isWatched(film),
+            localDate: localTS, remoteWatched: entry?.watched == true, completeHistory: complete,
+            confirmedAt: trakt.confirmedWatch(for: film.key), remoteActivity: activity,
+            matchedIdentity: mediaIdentityKey(for: film) != nil, pending: pending,
+            independent: hasIndependentProgress(film), snapshotStartedAt: snap.startedAt) {
+            let remaining = entry?.progress.map { min(94.9, max(0, $0)) } ?? 0
+            progress[film.id] = remaining
+            defaults.set(remaining, forKey: pKey("resume.", film.key))
+            defaults.set(false, forKey: pKey("watched.", film.key))
+            defaults.removeObject(forKey: pKey("lastWatched.", film.key))
+            mirrorStateByMediaID(film, progress: remaining, watched: false, lastWatched: 0)
+            trakt.forgetConfirmedWatch(for: film.key)
+            pushCloudState(for: film)
+        }
+        guard let entry else { return }
         let localProg = progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key))
         let shouldAdoptProgress = localTS <= 0 || entry.updatedAt > localTS + 5.0 || (localProg <= 0.5 && (entry.progress != nil || entry.watched))
 
         let continuityDate = activeProfileID == "default" ? cloudRecords[continuityKey(film)]?.updatedAt ?? 0 : 0
         if !hasIndependentProgress(film), !hasPendingWatchState(film), !trakt.hasPendingCompletion(for: film), shouldAdoptProgress,
            continuityDate <= 0 || entry.updatedAt > continuityDate {
-            if let p = entry.progress, p > 0.5 && p < 95.0 {
+            if let p = entry.progress, !entry.watched, p > 0.5 && p < 95.0 {
                 progress[film.id] = p
                 defaults.set(p, forKey: pKey("resume.", film.key))
                 if entry.updatedAt > 0 {

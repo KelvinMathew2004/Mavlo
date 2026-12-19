@@ -1,0 +1,37 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+ffmpeg=$(command -v ffmpeg)
+ffmpeg -v error -f lavfi -i 'testsrc2=size=160x90:rate=24:duration=2' -f lavfi -i 'sine=frequency=440:duration=2' -c:v mpeg4 -c:a pcm_s16le "$work/valid.mkv"
+printf 'corrupt media' > "$work/corrupt.mkv"
+swiftc MediaIntegrityCheck.swift Tests/MediaIntegrityTests.swift -o "$work/integrity"
+"$work/integrity" "$work/valid.mkv" "$work/corrupt.mkv" "$ffmpeg"
+swiftc DialogueEnhancement.swift Tests/DialogueEnhancementTests.swift -o "$work/dialogue"
+"$work/dialogue"
+for spec in 'stereo 2' '5.1 6' '5.1(side) 6' '7.1 8'; do
+    read -r layout channels <<< "$spec"
+    filter=$("$work/dialogue" "$layout" "$channels" | tail -n 1)
+    ffmpeg -v error -f lavfi -i "anullsrc=channel_layout=$layout:sample_rate=48000" -t 0.1 -af "$filter" -f null -
+done
+echo 'FFmpeg accepted dialogue filters for stereo, 5.1, 5.1(side), and 7.1'
+filter=$("$work/dialogue" '5.1' 6 | tail -n 1)
+ffmpeg -v error -f lavfi -i 'aevalsrc=0.1|0.1|0.1|0.1|0.1|0.1:c=5.1:d=0.1:s=48000' -af "$filter" -f f32le "$work/center-test"
+python3 - "$work/center-test" <<'CHECK'
+import struct
+import sys
+with open(sys.argv[1], "rb") as stream:
+    channels = struct.unpack("<6f", stream.read(24))
+assert abs(channels[2] - 0.1) < 0.001
+assert all(abs(gain - 0.05012) < 0.001 for index, gain in enumerate(channels) if index != 2)
+print("Center-channel boost preserves the center level and reduces the other channels by 6 dB")
+CHECK
+swiftc MovieEditions.swift SubtitlePresets.swift LibraryBackup.swift Tests/SubtitlePresetsTests.swift -o "$work/presets"
+"$work/presets"
+swiftc MovieEditions.swift SubtitlePresets.swift LibraryBackup.swift LibraryCollections.swift Tests/LibraryCollectionsTests.swift -o "$work/collections"
+"$work/collections"
+swiftc PreferredLanguage.swift Tests/PreferredLanguageTests.swift -o "$work/languages"
+"$work/languages"
+swiftc TraktWatchReconciliation.swift Tests/TraktWatchReconciliationTests.swift -o "$work/trakt-removal"
+"$work/trakt-removal"

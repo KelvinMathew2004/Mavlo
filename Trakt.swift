@@ -141,6 +141,26 @@ final class Trakt: ObservableObject {
         }
     }
 
+    private var confirmedWatchKey: String { "traktConfirmedWatch." + activeProfileID }
+
+    func confirmedWatch(for mediaKey: String) -> TimeInterval? {
+        (defaults.dictionary(forKey: confirmedWatchKey) as? [String: Double])?[mediaKey]
+    }
+
+    func recordConfirmedWatch(for mediaKey: String, at date: TimeInterval) {
+        guard date > 0 else { return }
+        var receipts = defaults.dictionary(forKey: confirmedWatchKey) as? [String: Double] ?? [:]
+        guard date > receipts[mediaKey, default: 0] else { return }
+        receipts[mediaKey] = date
+        defaults.set(receipts, forKey: confirmedWatchKey)
+    }
+
+    func forgetConfirmedWatch(for mediaKey: String) {
+        var receipts = defaults.dictionary(forKey: confirmedWatchKey) as? [String: Double] ?? [:]
+        receipts.removeValue(forKey: mediaKey)
+        defaults.set(receipts, forKey: confirmedWatchKey)
+    }
+
     func hasPendingCompletion(for film: Film) -> Bool {
         completions.pending(for: activeProfileID).contains { $0.mediaKey == film.key }
     }
@@ -200,6 +220,7 @@ final class Trakt: ObservableObject {
                     } else if !TraktPlaybackPolicy.confirmedCompletion(action: response["action"] as? String) {
                         throw APIError(message: "Trakt did not confirm the completed viewing.")
                     }
+                    self.recordConfirmedWatch(for: record.mediaKey, at: record.watchedAt.timeIntervalSinceReferenceDate)
                     self.completions.acknowledge(record.id)
                     self.persistCompletions()
                     let remaining = self.completions.pending(for: profile).count
@@ -258,6 +279,7 @@ final class Trakt: ObservableObject {
     func disconnect() throws {
         guard activeProfileID != "guest" else { return }
         try Vault.save(oauthAccountKey, "")
+        defaults.removeObject(forKey: confirmedWatchKey)
         invalidateSession()
         connected = false
         status = ""

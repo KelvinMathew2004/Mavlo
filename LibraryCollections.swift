@@ -59,6 +59,21 @@ struct LibraryCollections: Codable, Equatable {
         else { items[index].members.subtract(members) }
     }
 
+    func contains(members: Set<String>, inNamed name: String) -> Bool {
+        guard !members.isEmpty,
+              let collection = items.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else { return false }
+        return members.isSubset(of: collection.members)
+    }
+
+    mutating func toggleMembership(_ members: Set<String>, inNamed name: String) throws {
+        guard !members.isEmpty else { return }
+        if let collection = items.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+            setMembership(members, included: !members.isSubset(of: collection.members), in: collection.id)
+        } else {
+            try create(name: name, members: members)
+        }
+    }
+
     private func validatedName(_ input: String, excluding id: UUID?) throws -> String {
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw NameError.empty }

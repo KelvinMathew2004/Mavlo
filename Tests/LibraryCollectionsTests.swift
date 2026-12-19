@@ -35,6 +35,13 @@ struct LibraryCollectionsTests {
                                    profiles: [], values: ["libraryCollections.default": .bytes(data)])
         precondition(backup.valuesToRestore(existing: [:], profileIDs: ["default"]).count == 1)
         precondition(backup.valuesToRestore(existing: ["libraryCollections.default": data], profileIDs: ["default"]).isEmpty)
+        try collections.toggleMembership(["one", "two"], inNamed: "Favorites")
+        precondition(collections.contains(members: ["one"], inNamed: "favorites"))
+        try collections.toggleMembership(["two", "three"], inNamed: "FAVORITES")
+        precondition(collections.contains(members: ["one", "two", "three"], inNamed: "favorites"))
+        try collections.toggleMembership(["one", "two", "three"], inNamed: "Favorites")
+        precondition(!collections.contains(members: ["one"], inNamed: "Favorites"))
+        precondition(collections.items.filter { $0.name == "Favorites" }.count == 1)
         print("Library collection checks passed")
     }
 }

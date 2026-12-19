@@ -2552,6 +2552,7 @@ private struct MediaDetailPage: View {
     @State private var ratingOpen = false
     @State private var artworkPickerOpen = false
     @State private var collectionPickerOpen = false
+    @State private var integrityFilm: Film?
     @State private var metadataMatchOpen = false
     @State private var editionNameOpen = false
     @State private var durationSeconds: Double?
@@ -2969,6 +2970,11 @@ private struct MediaDetailPage: View {
                                             panel.allowedContentTypes = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"].compactMap { UTType(filenameExtension: $0) }
                                             if panel.runModal() == .OK { library.play(target, subtitle: panel.url) }
                                         })
+                                        if library.integrityTarget(for: target) != nil {
+                                            items.append(.item("Check File Integrity…", symbol: "checkmark.shield") {
+                                                integrityFilm = library.integrityTarget(for: target)
+                                            })
+                                        }
                                         if !target.isRemote {
                                             items.append(.item("Reveal in Finder", symbol: "folder") {
                                                 NSWorkspace.shared.activateFileViewerSelecting([target.bdmvRoot ?? target.dvdRoot ?? target.url])
@@ -2976,6 +2982,20 @@ private struct MediaDetailPage: View {
                                         }
                                         if library.canDownload(target), OfflineDownloads.shared.entry(serverID: target.remoteServerID, itemID: target.remoteItemID) == nil {
                                             items.append(.item("Download for Offline", symbol: "arrow.down.circle") { library.downloadForOffline(target) })
+                                        }
+                                        let collectionFilms = isShow ? [film] : versions + [film]
+                                        let members = library.collectionKeys(for: collectionFilms)
+                                        if !members.isEmpty {
+                                            let favorite = library.collections.contains(members: members, inNamed: "Favorites")
+                                            let queued = library.collections.contains(members: members, inNamed: "Watchlist")
+                                            items.append(.item(favorite ? "Remove from Favorites" : "Add to Favorites",
+                                                symbol: favorite ? "heart.slash" : "heart") {
+                                                library.toggleNamedCollection("Favorites", films: collectionFilms)
+                                            })
+                                            items.append(.item(queued ? "Remove from Watchlist" : "Add to Watchlist",
+                                                symbol: queued ? "bookmark.slash" : "bookmark") {
+                                                library.toggleNamedCollection("Watchlist", films: collectionFilms)
+                                            })
                                         }
                                         items.append(.item("Add to Collections…", symbol: "square.stack") { collectionPickerOpen = true })
                                         items.append(.item("Refresh Artwork & Info", symbol: "arrow.clockwise") { library.refreshMetadata(for: film) })
@@ -3368,6 +3388,9 @@ private struct MediaDetailPage: View {
         .ignoresSafeArea(.container, edges: .top)
         .onExitCommand(perform: onBack)
         .background(SwipeBackGestureMonitor(direction: libraryBackSwipe, onBack: onBack).allowsHitTesting(false))
+        .sheet(item: $integrityFilm) { target in
+            MediaIntegrityView(url: target.url, duration: target.id == film.id ? durationSeconds : target.remoteDuration)
+        }
         .sheet(isPresented: $collectionPickerOpen) {
             CollectionEditor(library: library, memberKeys: library.collectionKeys(for: isShow ? [film] : versions + [film]), onOpen: { _ in })
         }
@@ -5325,6 +5348,8 @@ struct Preferences: View {
     @State var newServerKey = ""
     @State private var newServerWatchUser = ""
     @State private var editingServerID: UUID?
+    @State private var testingServers = Set<UUID>()
+    @State private var serverChecks: [UUID: (MediaServer, ServerConnectionCheck)] = [:]
     @State private var pendingLibraryBackup: LibraryBackup?
     @State private var backupMessage: String?
     @StateObject private var lanDiscovery = LANDiscoveryBrowser()
@@ -5370,11 +5395,36 @@ struct Preferences: View {
         )
     }
 
-    private var audioLanguageBinding: Binding<String> {
-        Binding(
-            get: { PreferredLanguage.normalizedTag(for: audioLanguage) },
-            set: { audioLanguage = $0 }
-        )
+    private var preferredAudioLanguages: [PreferredLanguage] {
+        PreferredLanguage.orderedPreferences(for: audioLanguage)
+    }
+
+    private func toggleAudioLanguage(_ item: PreferredLanguage) {
+        if item.codes == "auto" { audioLanguage = "auto"; return }
+        var selected = preferredAudioLanguages
+        if let index = selected.firstIndex(of: item) { selected.remove(at: index) }
+        else { selected.append(item) }
+        audioLanguage = selected.isEmpty ? "auto" : selected.map(\.codes).joined(separator: ",")
+    }
+
+    private var audioLanguageMenu: some View {
+        LabeledContent("Preferred languages") {
+            Menu {
+                ForEach(PreferredLanguage.all) { item in
+                    Button {
+                        toggleAudioLanguage(item)
+                    } label: {
+                        if preferredAudioLanguages.contains(item) || (item.codes == "auto" && preferredAudioLanguages.isEmpty) {
+                            Label(item.name, systemImage: "checkmark")
+                        } else { Text(item.name) }
+                    }
+                }
+            } label: {
+                Text(preferredAudioLanguages.isEmpty ? "Original / Auto" : preferredAudioLanguages.map(\.name).joined(separator: ", "))
+                    .lineLimit(2)
+            }
+            .help("Original language takes priority when selected. Other preferred languages follow the listed order.")
+        }
     }
 
     private var subtitleLanguageBinding: Binding<String> {
@@ -5584,11 +5634,7 @@ struct Preferences: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Picker("Preferred language", selection: audioLanguageBinding) {
-                    ForEach(PreferredLanguage.all) { lang in
-                        Text(lang.name).tag(lang.codes)
-                    }
-                }
+                audioLanguageMenu
                 optionToggle(
                     "Spatial Audio for AirPods",
                     subtitle: "Delivers 3D surround sound and Dolby Atmos with head tracking on AirPods & Beats.",
@@ -6176,8 +6222,26 @@ struct Preferences: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
+                                if let (tested, result) = serverChecks[server.id], tested == server {
+                                    Text(result.message)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
+                            if testingServers.contains(server.id) {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Button("Test") {
+                                    testingServers.insert(server.id)
+                                    Task {
+                                        let result = await MediaServerClient.shared.checkConnection(to: server)
+                                        if library.servers.contains(server) { serverChecks[server.id] = (server, result) }
+                                        testingServers.remove(server.id)
+                                    }
+                                }
+                                .help("Test the source connection and catalogue")
+                            }
                             Button("Edit") {
                                 editingServerID = server.id
                                 newServerKind = server.kind

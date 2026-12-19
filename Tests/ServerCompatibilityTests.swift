@@ -209,6 +209,10 @@ struct ServerCompatibilityTests {
         let plex = server.kind == .plex
         let account = plex ? nil : slug + "-user"
         let initial = try await client.fetchFilms(from: server)
+        let check = await client.checkConnection(to: server)
+        if case .connected(count: 1, milliseconds: _) = check {} else {
+            throw CompatibilityFailure("Connection check did not validate the catalogue")
+        }
         try expect(initial.count == 1, "Authenticated catalogue should return one record")
         let film = try require(initial.first, "Catalogue entry missing")
         try expect(film.remoteItemID == item && film.remoteServerID == server.id, "Wrong catalogue identity")
@@ -222,6 +226,8 @@ struct ServerCompatibilityTests {
         var expired = server
         expired.apiKey = slug + "-expired"
         try await denied("Catalogue") { _ = try await client.fetchFilms(from: expired) }
+        let expiredCheck = await client.checkConnection(to: expired)
+        try expect(expiredCheck == .failed("Access denied. Check the source credentials."), "Connection check missed an expired token")
         try await denied("Subtitles") { _ = try await client.offlineSubtitleRequests(expired, itemID: item) }
 
         var renewed = server
