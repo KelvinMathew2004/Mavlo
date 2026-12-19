@@ -55,6 +55,8 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Save per-display cinema presets for SDR projection, OLED, and laptop playback.
 - [x] Add playback shortcut editing with conflict detection and a reset action.
 - [x] Add customizable playback gestures with a reset action.
+- [x] Add drag-and-drop playback controls with independent capture and viewing actions, centered transport, and capped rows.
+- [x] Test 48 kHz AC-3, E-AC-3, TrueHD, DTS, and FLAC decoding to multichannel PCM in the embedded libmpv build.
 - [x] Improve keyboard focus, accessible labels and adjustable playback controls, with reduced-motion and increased-contrast options.
 - [ ] Perform a full hands-on VoiceOver and projector viewing-distance audit.
 - [x] Add opt-in automatic GitHub checks, verified Developer ID disk image downloads, and a user-approved installation path.

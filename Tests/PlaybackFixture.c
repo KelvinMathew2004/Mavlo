@@ -78,12 +78,13 @@ static void load(mpv_handle *player, const char *path) {
 }
 
 int main(int argc, char **argv) {
-    check(argc == 6 || argc == 9, "Five generated paths and optionally DV profiles 5, 7, and 8 required");
+    check(argc == 7 || argc == 10, "Six generated paths and optionally DV profiles 5, 7, and 8 required");
     mpv_handle *player = mpv_create();
     check(player != NULL, "create player");
     ok(mpv_set_option_string(player, "config", "no"), "disable user config");
     ok(mpv_set_option_string(player, "vo", "null"), "headless video");
     ok(mpv_set_option_string(player, "ao", "null"), "headless audio");
+    ok(mpv_set_option_string(player, "audio-channels", "auto"), "preserve source channel count");
     ok(mpv_set_option_string(player, "pause", "yes"), "start paused");
     ok(mpv_set_option_string(player, "keep-open", "yes"), "keep final frame");
     ok(mpv_initialize(player), "initialize");
@@ -126,10 +127,28 @@ int main(int argc, char **argv) {
     wait_text(player, "video-params/primaries", "bt.2020");
     wait_text(player, "video-params/gamma", "hlg");
     puts("PASS: HLG transfer and primaries");
-    if (argc == 9) {
+    load(player, argv[6]);
+    const char *codecs[] = {"ac3", "eac3", "truehd", "dts", "flac"};
+    const int channels[] = {6, 6, 6, 6, 8};
+    for (int i = 0; i < 5; ++i) {
+        char id[8];
+        snprintf(id, sizeof(id), "%d", i + 1);
+        ok(mpv_set_property_string(player, "aid", id), "switch surround track");
+        wait_text(player, "current-tracks/audio/codec", codecs[i]);
+        wait_until(player, "audio-params/channel-count", channels[i], 0);
+        wait_until(player, "audio-out-params/channel-count", channels[i], 0);
+        wait_until(player, "audio-out-params/samplerate", 48000, 0);
+        double position = 0.15 + i * 0.3;
+        command(player, (const char *[]){ "seek", "0", "absolute+exact", NULL });
+        ok(mpv_set_property_string(player, "pause", "no"), "decode surround audio");
+        wait_until(player, "time-pos", position, 0.08);
+        ok(mpv_set_property_string(player, "pause", "yes"), "pause surround audio");
+        printf("PASS: %s decoded to %d-channel 48 kHz PCM\n", codecs[i], channels[i]);
+    }
+    if (argc == 10) {
         const int profiles[] = {5, 7, 8};
         for (int i = 0; i < 3; ++i) {
-            load(player, argv[i + 6]);
+            load(player, argv[i + 7]);
             wait_until(player, "current-tracks/video/dolby-vision-profile", profiles[i], 0);
             double deadline = now() + 5;
             while (now() < deadline && !(number(player, "video-params/w") > 0))

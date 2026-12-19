@@ -45,3 +45,5 @@ swiftc MediaExport.swift Tests/MediaExportTests.swift -o "$work/media-export"
 "$work/media-export" "$work/valid.mkv" "$ffmpeg"
 ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$work/export.mkv" | grep -qx mpeg4
 ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$work/export.m4a" | grep -qx aac
+swiftc PlaybackHUDLayout.swift Tests/PlaybackHUDLayoutTests.swift -o "$work/hud-layout"
+"$work/hud-layout"

@@ -9356,6 +9356,10 @@ private struct PlaybackDiagnosticsCard: View {
 
 struct Screening: View {
     @AppStorage(PlaybackShortcuts.storageKey) private var playbackShortcutData = Data()
+    @AppStorage(PlaybackHUDLayout.storageKey) private var playbackHUDData = Data()
+    @State private var customizeHUDOpen = false
+    @State private var volumeOpen = false
+    private var hudLayout: PlaybackHUDLayout { PlaybackHUDLayout(data: playbackHUDData) }
     @AppStorage(HorizontalTrackpadAction.storageKey) private var horizontalTrackpad = HorizontalTrackpadAction.scrub
     @AppStorage(VerticalTrackpadAction.storageKey) private var verticalTrackpad = VerticalTrackpadAction.volume
     @AppStorage(TrackpadPinchAction.storageKey) private var trackpadPinch = TrackpadPinchAction.pictureZoom
@@ -9473,7 +9477,7 @@ struct Screening: View {
     @FocusState private var dialogueFieldFocused: Bool
     @FocusState private var focused: Bool
 
-    private var anyPopoverOpen: Bool { audioOpen || subOpen || ambientOpen || chaptersOpen }
+    private var anyPopoverOpen: Bool { audioOpen || subOpen || ambientOpen || chaptersOpen || volumeOpen }
     private var resolvedSubFontDesign: Font.Design {
         switch subFontDesign {
         case "serif": return .serif
@@ -9484,7 +9488,7 @@ struct Screening: View {
     private var persistentControls: Bool {
         keepPlaybackControlsVisible || voiceOver || (NSApp.isFullKeyboardAccessEnabled && !focused)
     }
-    private var isHUDShown: Bool { hudVisible || player.paused || drag != nil || persistentControls }
+    private var isHUDShown: Bool { hudVisible || player.paused || drag != nil || persistentControls || customizeHUDOpen }
     private var activeSubPosition: Double { subPlacementMode == "picture" ? player.subPosPicture : player.subPosScreen }
 
     private var globalSubKey: String {
@@ -9500,6 +9504,7 @@ struct Screening: View {
     }
 
     private func dismissPopovers() {
+        volumeOpen = false
         audioOpen = false
         subOpen = false
         ambientOpen = false
@@ -9513,11 +9518,11 @@ struct Screening: View {
 
     private func scheduleAutoHide() {
         hideTask?.cancel()
-        guard !persistentControls, !player.paused, drag == nil, !controlsHovered, !popoverHovered else { return }
+        guard !persistentControls, !customizeHUDOpen, !player.paused, drag == nil, !controlsHovered, !popoverHovered else { return }
         hideTask = Task {
             try? await Task.sleep(for: .milliseconds(2500))
             guard !Task.isCancelled else { return }
-            if !persistentControls && !player.paused && drag == nil && !controlsHovered && !popoverHovered {
+            if !persistentControls && !customizeHUDOpen && !player.paused && drag == nil && !controlsHovered && !popoverHovered {
                 dismissPopovers()
                 withAnimation(.smooth(duration: 0.28)) { hudVisible = false }
                 setCursorHidden(true)
@@ -9569,6 +9574,7 @@ struct Screening: View {
         let audioTracks = player.tracks.filter { $0.kind == "audio" }
         let listHeight = min(CGFloat(max(1, audioTracks.count)) * 30, 190)
         return Button {
+            volumeOpen = false
             subOpen = false
             ambientOpen = false
             chaptersOpen = false
@@ -9792,6 +9798,7 @@ struct Screening: View {
         let subTracks = player.tracks.filter { $0.kind == "sub" }
         let listHeight = min(CGFloat(subTracks.count + 1) * 30, 176)
         return Button {
+            volumeOpen = false
             audioOpen = false
             ambientOpen = false
             chaptersOpen = false
@@ -10127,6 +10134,7 @@ struct Screening: View {
 
     private var ambientPopoverButton: some View {
         Button {
+            volumeOpen = false
             audioOpen = false
             subOpen = false
             chaptersOpen = false
@@ -10342,86 +10350,126 @@ struct Screening: View {
         return name.isEmpty ? nil : name
     }
 
+    private var transportControls: some View {
+        GeometryReader { geometry in
+            let sideWidth = PlaybackHUDLayout.sideWidth(for: geometry.size.width)
+            let inlineVolume = sideWidth >= PlaybackHUDLayout.inlineVolumeMinimumWidth
+            let left = hudLayout.fitted(.leading, width: sideWidth, inlineVolume: inlineVolume)
+            let right = hudLayout.fitted(.trailing, width: sideWidth, inlineVolume: inlineVolume)
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    ForEach(left) { item in transportItem(item, inlineVolume: inlineVolume) }
+                }
+                .frame(width: sideWidth, alignment: .trailing)
+                Button { player.togglePlayPause() } label: {
+                    Image(systemName: player.paused ? "play.fill" : "pause.fill")
+                        .font(.title)
+                        .frame(width: 34, height: 30)
+                }
+                .help("Play or pause").accessibilityLabel(player.paused ? "Play" : "Pause")
+                HStack(spacing: 8) {
+                    ForEach(right) { item in transportItem(item, inlineVolume: inlineVolume) }
+                }
+                .frame(width: sideWidth, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(height: 32)
+    }
+
+    private var hudVolumeSlider: some View {
+        LiquidSlider(value: $player.volume,
+                     range: 0...((player.inAirPlayVideo || player.spatialAudioMode != .none) ? 100 : 200),
+                     trackHeight: 5, disabled: player.bitstream,
+                     accessibilityTitle: "Volume", accessibilityUnit: "%") { value in
+            player.setVolume(value)
+        }
+    }
+
+    private var hudMuteButton: some View {
+        Button { player.toggleMute() } label: {
+            Image(systemName: player.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                .frame(width: 28, height: 28)
+        }
+        .help(player.muted ? "Unmute" : "Mute")
+        .accessibilityLabel(player.muted ? "Unmute" : "Mute")
+        .disabled(player.bitstream)
+    }
+
+    @ViewBuilder
+    private func transportItem(_ item: PlaybackHUDItem, inlineVolume: Bool) -> some View {
+        switch item {
+        case .volume:
+            if inlineVolume {
+                HStack(spacing: 4) {
+                    hudMuteButton
+                    hudVolumeSlider.frame(width: 84)
+                }
+                .frame(width: 116)
+            } else {
+                Button {
+                    let willOpen = !volumeOpen
+                    dismissPopovers()
+                    volumeOpen = willOpen
+                } label: {
+                    Image(systemName: player.muted ? "speaker.slash.fill" : item.symbol).frame(width: 28, height: 28)
+                }
+                .accessibilityLabel(item.label).help(item.label)
+                .popover(isPresented: $volumeOpen) {
+                    HStack(spacing: 8) {
+                        hudMuteButton
+                        hudVolumeSlider
+                    }
+                    .padding(12)
+                    .frame(width: 210)
+                    .onHover { hovering in
+                        popoverHovered = hovering
+                        if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
+                    }
+                }
+            }
+        case .audio: audioPopoverButton
+        case .subtitles: subtitlePopoverButton
+        case .picture: ambientPopoverButton
+        case .previousChapter: hudTransportButton(item) { player.stepChapter(-1) }.disabled(!player.chapters)
+        case .nextChapter: hudTransportButton(item) { player.stepChapter(1) }.disabled(!player.chapters)
+        case .backTen: hudTransportButton(item) { player.nudgeSeek(by: -10) }
+        case .forwardTen: hudTransportButton(item) { player.nudgeSeek(by: 10) }
+        case .fill:
+            hudTransportButton(item, symbol: player.fillFrame ? "arrow.down.right.and.arrow.up.left" : item.symbol) {
+                player.toggleFillFrame()
+            }
+        case .pictureInPicture:
+            hudTransportButton(item, symbol: player.inPiP ? "pip.exit" : item.symbol) { player.togglePiP() }
+        case .fullScreen: hudTransportButton(item) { player.surface.window?.toggleFullScreen(nil) }
+        default: EmptyView()
+        }
+    }
+
+    private func hudTransportButton(_ item: PlaybackHUDItem, symbol: String? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol ?? item.symbol).frame(width: 28, height: 28)
+        }
+        .help(item.label)
+        .accessibilityLabel(item.label)
+    }
+
     private var controls: some View {
         let displayTime = drag ?? player.time
         let remaining = max(0, player.duration - displayTime)
         let creditsEstimate = player.creditsEndEstimate(at: displayTime)
         let endEstimate = creditsEstimate.map { max(0, $0 - displayTime) } ?? remaining
         return VStack(spacing: 12) {
-            ZStack {
-                HStack(spacing: 10) {
-                    Button { player.toggleMute() } label: {
-                        Image(systemName: player.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .frame(width: 28, height: 28)
-                    }
-                    .help(player.muted ? "Unmute" : "Mute").accessibilityLabel(player.muted ? "Unmute" : "Mute").disabled(player.bitstream)
-                    LiquidSlider(
-                        value: $player.volume,
-                        range: 0...((player.inAirPlayVideo || player.spatialAudioMode != .none) ? 100 : 200),
-                        stops: [100],
-                        trackHeight: 5,
-                        disabled: player.bitstream, accessibilityTitle: "Volume", accessibilityUnit: "%"
-                    ) { value in
-                        player.setVolume(value)
-                    }
-                    .frame(width: 84)
-                    audioPopoverButton
-                    subtitlePopoverButton
-                    Spacer(minLength: 0)
-                }
-
-                HStack(spacing: 10) {
-                    if player.chapters {
-                        Button { player.stepChapter(-1) } label: {
-                            Image(systemName: "backward.end.fill").frame(width: 28, height: 28)
-                        }.help("Previous chapter")
-                    }
-                    Button { player.nudgeSeek(by: -10) } label: {
-                        Image(systemName: "gobackward.10").frame(width: 28, height: 28)
-                    }.help("Back 10 seconds")
-                    Button { player.togglePlayPause() } label: {
-                        Image(systemName: player.paused ? "play.fill" : "pause.fill")
-                            .font(.title)
-                            .frame(width: 34, height: 30)
-                    }.help("Play or pause").accessibilityLabel(player.paused ? "Play" : "Pause")
-                    Button { player.nudgeSeek(by: 10) } label: {
-                        Image(systemName: "goforward.10").frame(width: 28, height: 28)
-                    }.help("Forward 10 seconds")
-                    if player.chapters {
-                        Button { player.stepChapter(1) } label: {
-                            Image(systemName: "forward.end.fill").frame(width: 28, height: 28)
-                        }.help("Next chapter")
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    Spacer(minLength: 0)
-                    ambientPopoverButton
-                    Button { player.toggleFillFrame() } label: {
-                        Image(systemName: player.fillFrame ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                            .frame(width: 28, height: 28)
-                    }
-                    .help(player.fillFrame ? "Original Aspect Ratio (E)" : "Zoom to Fill (E)")
-                    Button { player.togglePiP() } label: {
-                        Image(systemName: player.inPiP ? "pip.exit" : "pip.enter")
-                            .frame(width: 28, height: 28)
-                    }
-                    .help(shortcutHelp("Picture in Picture", for: .pictureInPicture))
-                    .accessibilityLabel(player.inPiP ? "Return from Picture in Picture" : "Picture in Picture")
-                    Button { player.surface.window?.toggleFullScreen(nil) } label: {
-                        Image(systemName: "rectangle.inset.filled").frame(width: 28, height: 28)
-                    }
-                    .help(shortcutHelp("Full Screen", for: .fullScreen))
-                }
-            }
-            .buttonStyle(.plain)
-            .font(.system(size: 15, weight: .medium))
-            .foregroundStyle(.white.opacity(0.92))
+            transportControls
+                .buttonStyle(.plain)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.white.opacity(0.92))
 
             HStack(spacing: 10) {
                 Group {
                     if player.chapters || !player.bookmarks.isEmpty {
                         Button {
+                            volumeOpen = false
                             audioOpen = false
                             subOpen = false
                             ambientOpen = false
@@ -11331,6 +11379,193 @@ struct Screening: View {
         }
     }
 
+    private func trackHUDHover(_ hovering: Bool) {
+        controlsHovered = hovering
+        if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
+    }
+
+    private func toolbarItemAvailable(_ item: PlaybackHUDItem) -> Bool {
+        switch item {
+        case .clip, .copyText: return player.film.url.isFileURL
+        case .cast:
+            return player.inChromecast || player.inDLNA || !player.chromecast.devices.isEmpty || !player.dlna.devices.isEmpty
+        case .streamQuality: return player.supportsServerTranscode
+        case .discMenu: return player.hasDiscMenu
+        default: return true
+        }
+    }
+
+    @ViewBuilder
+    private func toolbarItem(_ item: PlaybackHUDItem) -> some View {
+        switch item {
+        case .airPlay:
+            AirPlayRouteButton(engine: player.airPlay) { player.prepareAirPlay() }
+                .frame(width: 22, height: 22)
+                .padding(7)
+                .glassEffect(.regular.interactive(), in: Circle())
+                .help("AirPlay Video & Audio")
+                .onHover(perform: trackHUDHover)
+        case .clip, .cast, .watchTogether, .streamQuality:
+            GlassIconMenuButton(systemImage: item.symbol, helpText: item.label, entries: { toolMenuEntries(item) },
+                                onHoverChange: trackHUDHover)
+        default:
+            Button { performToolbarItem(item) } label: {
+                Group {
+                    if item == .shazam && player.shazamBusy { MavloLoader(size: 18) }
+                    else { Image(systemName: toolbarSymbol(item)) }
+                }
+                .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
+            .disabled(item == .shazam && player.shazamBusy)
+            .help(item.label)
+            .accessibilityLabel(item.label)
+            .onHover(perform: trackHUDHover)
+        }
+    }
+
+    private func toolbarSymbol(_ item: PlaybackHUDItem) -> String {
+        switch item {
+        case .pin: return player.pinnedOnTop ? "pin.fill" : item.symbol
+        case .info: return player.showSpecs ? "info.circle.fill" : item.symbol
+        case .loop: return player.loopA == nil ? item.symbol : "repeat.1"
+        default: return item.symbol
+        }
+    }
+
+    private func performToolbarItem(_ item: PlaybackHUDItem) {
+        switch item {
+        case .pin: player.toggleAlwaysOnTop()
+        case .dialogue:
+            if dialogueSearchOpen { dialogueSearchOpen = false }
+            else { openDialogueSearch() }
+        case .info: player.toggleSpecs()
+        case .screenshot: player.takeScreenshot()
+        case .loop: player.cycleABLoop()
+        case .bookmark: player.addBookmark()
+        case .copyText: player.copyOnScreenText()
+        case .shazam: player.identifySong()
+        case .remote:
+            player.startCouchRemote()
+            couchRemoteSheetOpen = true
+        case .discMenu: player.toggleDiscMenu()
+        default: break
+        }
+    }
+
+    private func toolMenuEntries(_ item: PlaybackHUDItem) -> [NativeMenuEntry] {
+        switch item {
+        case .clip:
+            let hasRange = player.loopA != nil && player.loopB != nil
+            var items: [NativeMenuEntry] = [
+                .item(hasRange ? "Export A–B Clip" : "Export Last 15 Seconds", symbol: "scissors") {
+                    player.exportClip()
+                }
+            ]
+            if player.subsVisible && player.captions != "no" && !player.captions.isEmpty {
+                items.append(.item("Export Clip with Subtitles", symbol: "captions.bubble") {
+                    player.exportClipWithSubtitles()
+                })
+            }
+            return items
+        case .cast:
+            var items = [NativeMenuEntry]()
+            if player.inChromecast {
+                items.append(.item("Stop Casting (\(player.chromecastDeviceName))", symbol: "tv.slash", destructive: true) {
+                    player.exitChromecast()
+                })
+            } else if !player.chromecast.devices.isEmpty {
+                let castEntries = player.chromecast.devices.map { dev in
+                    NativeMenuEntry.item(dev.name, symbol: "tv.and.mediabox") { player.startChromecast(to: dev) }
+                }
+                items.append(.submenu("Cast to Chromecast", symbol: "tv.and.mediabox", entries: castEntries))
+            }
+            if player.inDLNA {
+                items.append(.item("Stop TV Cast (\(player.dlnaDeviceName))", symbol: "tv.slash", destructive: true) {
+                    player.exitDLNA()
+                })
+            } else if !player.dlna.devices.isEmpty {
+                let dlnaEntries = player.dlna.devices.map { dev in
+                    NativeMenuEntry.item(dev.name, symbol: "tv") { player.startDLNA(to: dev) }
+                }
+                items.append(.submenu("Cast to Smart TV (DLNA)", symbol: "tv", entries: dlnaEntries))
+            }
+            return items
+        case .streamQuality:
+            guard player.supportsServerTranscode else { return [] }
+            return RemoteStreamQuality.allCases.map { quality in
+                .item(quality.label, symbol: player.streamQuality == quality ? "checkmark" : nil) {
+                    player.setStreamQuality(quality)
+                }
+            }
+        case .watchTogether:
+            var partyEntries = [NativeMenuEntry]()
+            if player.watchParty.isActive {
+                if !player.watchParty.hostAddress.isEmpty {
+                    partyEntries.append(.item("Copy Address (\(player.watchParty.hostAddress))", symbol: "doc.on.doc") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(player.watchParty.hostAddress, forType: .string)
+                    })
+                }
+                partyEntries.append(.item("Leave Watch Party", symbol: "xmark.circle", destructive: true) {
+                    player.watchParty.leave()
+                })
+            } else {
+                partyEntries.append(.item("Host Watch Party", symbol: "antenna.radiowaves.left.and.right") {
+                    player.startWatchPartyHost()
+                })
+                if !player.watchParty.discoveredRooms.isEmpty {
+                    partyEntries.append(.separator)
+                    for room in player.watchParty.discoveredRooms {
+                        partyEntries.append(.item("Join \(room.name)", symbol: "person.2.wave.2") {
+                            player.watchParty.join(endpoint: room.endpoint, label: room.name)
+                        })
+                    }
+                }
+                partyEntries.append(.separator)
+                partyEntries.append(.item("Join by IP:Port…", symbol: "network") {
+                    joinPartyAddress = ""
+                    joinPartyOpen = true
+                })
+            }
+            return partyEntries
+        default:
+            return [.item(item.label, symbol: toolbarSymbol(item)) { performToolbarItem(item) }]
+        }
+    }
+
+    private func additionalPlaybackActions() -> [NativeMenuEntry] {
+        let capture = overflowGroup("Capture & Text", symbol: "camera", items: [.screenshot, .clip, .copyText])
+        let scenes = overflowGroup("Scenes", symbol: "bookmark", items: [.loop, .bookmark, .dialogue, .discMenu])
+        let devices = overflowGroup("Devices & Watch Together", symbol: "tv", items: [.remote, .cast, .watchTogether, .streamQuality])
+        let utility = overflowGroup("Playback Tools", symbol: "slider.horizontal.3", items: [.pin, .info, .shazam])
+        let groups = [capture, scenes, devices, utility].compactMap { $0 }
+        return groups + (groups.isEmpty ? [] : [.separator]) + [
+            .item("Customize Playback Controls…", symbol: "slider.horizontal.3") {
+                dismissPopovers()
+                customizeHUDOpen = true
+                showHUD()
+            }
+        ]
+    }
+
+    private func overflowGroup(_ title: String, symbol: String, items: [PlaybackHUDItem]) -> NativeMenuEntry? {
+        let hidden = items.filter { !hudLayout.tools.contains($0) && toolbarItemAvailable($0) }
+        let entries = hidden.flatMap { item -> [NativeMenuEntry] in
+            let actions = toolMenuEntries(item)
+            switch item {
+            case .watchTogether, .clip:
+                return [.submenu(item.label, symbol: item.symbol, entries: actions)]
+            case .streamQuality:
+                let current = player.serverDeliveryLabel ?? player.streamQuality.shortLabel
+                return [.submenu("\(item.label) · \(current)", symbol: item.symbol, entries: actions)]
+            default:
+                return actions
+            }
+        }
+        return entries.isEmpty ? nil : .submenu(title, symbol: symbol, entries: entries)
+    }
+
     /// Pure native Apple Liquid Glass HUD wrapped in `GlassEffectContainer` without custom
     /// `.transition(.opacity)` overrides so macOS 26/27's real glass materialize/dissolve plays natively.
     private var hudOverlay: some View {
@@ -11351,170 +11586,12 @@ struct Screening: View {
                             if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
                         }
                         Spacer()
-                        Button { player.toggleAlwaysOnTop() } label: {
-                            Image(systemName: player.pinnedOnTop ? "pin.fill" : "pin")
-                                .frame(width: 24, height: 24)
+                        ForEach(hudLayout.tools) { item in
+                            if toolbarItemAvailable(item) { toolbarItem(item) }
                         }
-                        .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
-                        .help(shortcutHelp("Float Window on Top", for: .floatOnTop))
-                        .onHover { hovering in
-                            controlsHovered = hovering
-                            if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-                        }
-                        Button {
-                            if dialogueSearchOpen { dialogueSearchOpen = false }
-                            else { openDialogueSearch() }
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                                .foregroundStyle(dialogueSearchOpen ? amber : .white)
-                                .frame(width: 24, height: 24)
-                        }
-                        .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
-                        .help(shortcutHelp("Find a Scene by Dialogue", for: .searchDialogue))
-                        .onHover { hovering in
-                            controlsHovered = hovering
-                            if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-                        }
-                        AirPlayRouteButton(engine: player.airPlay) {
-                            player.prepareAirPlay()
-                        }
-                        .frame(width: 22, height: 22)
-                        .padding(7)
-                        .glassEffect(.regular.interactive(), in: Circle())
-                        .help("AirPlay Video & Audio")
-                        .onHover { hovering in
-                            controlsHovered = hovering
-                            if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-                        }
-                        Button { player.toggleSpecs() } label: {
-                            Image(systemName: player.showSpecs ? "info.circle.fill" : "info.circle")
-                                .frame(width: 24, height: 24)
-                        }
-                        .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
-                        .help(shortcutHelp("Stream Info", for: .streamInfo))
-                        .onHover { hovering in
-                            controlsHovered = hovering
-                            if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-                        }
-                        Button { player.identifySong() } label: {
-                            Group {
-                                if player.shazamBusy {
-                                    MavloLoader(size: 18)
-                                } else {
-                                    Image(systemName: "shazam.logo")
-                                }
-                            }
-                            .frame(width: 24, height: 24)
-                        }
-                        .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(nil)
-                        .disabled(player.shazamBusy)
-                        .help(shortcutHelp("Identify Song with Shazam", for: .identifySong))
-                        .onHover { hovering in
-                            controlsHovered = hovering
-                            if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-                        }
-                        GlassIconMenuButton(
-                            systemImage: (player.loopA != nil) ? "camera.aperture" : "camera",
-                            tintColor: (player.loopA != nil) ? amber : .white,
-                            helpText: "Capture, Lossless Clip, Remote & Watch Party (C / ⇧S / L)"
-                        ) {
-                            var items = [NativeMenuEntry]()
-                            items.append(.item("Save Screenshot (C)", symbol: "camera") { player.takeScreenshot() })
-                            if player.film.url.isFileURL {
-                                let clipTitle = (player.loopA != nil && player.loopB != nil)
-                                    ? "Export A→B Loop Clip (⇧S)"
-                                    : "Export Last 15s Clip (⇧S)"
-                                items.append(.item(clipTitle, symbol: "scissors") { player.exportClip() })
-                                if player.subsVisible && player.captions != "no" && !player.captions.isEmpty {
-                                    items.append(.item("Export Clip with Subtitles (MP4)", symbol: "captions.bubble") { player.exportClipWithSubtitles() })
-                                }
-                            }
-                            items.append(.separator)
-                            let loopLabel = player.loopA == nil
-                                ? "Set A→B Loop Start (L)"
-                                : (player.loopB == nil ? "Set A→B Loop End (L)" : "Clear A→B Loop (L)")
-                            items.append(.item(loopLabel, symbol: "repeat") { player.cycleABLoop() })
-                            items.append(.item("Bookmark Scene (⌘B)", symbol: "bookmark") { player.addBookmark() })
-                            if player.film.url.isFileURL {
-                                items.append(.item("Copy On-Screen Text (⇧C)", symbol: "text.viewfinder") { player.copyOnScreenText() })
-                            }
-                            items.append(.separator)
-                            items.append(.item(player.couchRemote.isRunning ? "iPhone Remote (Active)…" : "iPhone Remote (QR)…",
-                                               symbol: "iphone.radiowaves.left.and.right") {
-                                player.startCouchRemote()
-                                couchRemoteSheetOpen = true
-                            })
-                            if player.inChromecast {
-                                items.append(.item("Stop Casting (\(player.chromecastDeviceName))", symbol: "tv.slash", destructive: true) {
-                                    player.exitChromecast()
-                                })
-                            } else if !player.chromecast.devices.isEmpty {
-                                let castEntries = player.chromecast.devices.map { dev in
-                                    NativeMenuEntry.item(dev.name, symbol: "tv.and.mediabox") { player.startChromecast(to: dev) }
-                                }
-                                items.append(.submenu("Cast to Chromecast", symbol: "tv.and.mediabox", entries: castEntries))
-                            }
-                            if player.inDLNA {
-                                items.append(.item("Stop TV Cast (\(player.dlnaDeviceName))", symbol: "tv.slash", destructive: true) {
-                                    player.exitDLNA()
-                                })
-                            } else if !player.dlna.devices.isEmpty {
-                                let dlnaEntries = player.dlna.devices.map { dev in
-                                    NativeMenuEntry.item(dev.name, symbol: "tv") { player.startDLNA(to: dev) }
-                                }
-                                items.append(.submenu("Cast to Smart TV (DLNA)", symbol: "tv", entries: dlnaEntries))
-                            }
-                            if player.supportsServerTranscode {
-                                let qEntries = RemoteStreamQuality.allCases.map { q in
-                                    NativeMenuEntry.item(q.label, symbol: player.streamQuality == q ? "checkmark" : nil) {
-                                        player.setStreamQuality(q)
-                                    }
-                                }
-                                items.append(.submenu("Stream Quality · \(player.serverDeliveryLabel ?? player.streamQuality.shortLabel)", symbol: "sparkles.tv", entries: qEntries))
-                            }
-                            var partyEntries = [NativeMenuEntry]()
-                            if player.watchParty.isActive {
-                                if !player.watchParty.hostAddress.isEmpty {
-                                    partyEntries.append(.item("Copy Address (\(player.watchParty.hostAddress))", symbol: "doc.on.doc") {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(player.watchParty.hostAddress, forType: .string)
-                                    })
-                                }
-                                partyEntries.append(.item("Leave Watch Party", symbol: "xmark.circle", destructive: true) {
-                                    player.watchParty.leave()
-                                })
-                            } else {
-                                partyEntries.append(.item("Host Watch Party", symbol: "antenna.radiowaves.left.and.right") {
-                                    player.startWatchPartyHost()
-                                })
-                                if !player.watchParty.discoveredRooms.isEmpty {
-                                    partyEntries.append(.separator)
-                                    for room in player.watchParty.discoveredRooms {
-                                        partyEntries.append(.item("Join \(room.name)", symbol: "person.2.wave.2") {
-                                            player.watchParty.join(endpoint: room.endpoint, label: room.name)
-                                        })
-                                    }
-                                }
-                                partyEntries.append(.separator)
-                                partyEntries.append(.item("Join by IP:Port…", symbol: "network") {
-                                    joinPartyAddress = ""
-                                    joinPartyOpen = true
-                                })
-                            }
-                            items.append(.submenu(player.watchParty.isActive ? player.watchParty.statusLabel : "Watch Party",
-                                                  symbol: "person.2",
-                                                  entries: partyEntries))
-                            if player.hasDiscMenu {
-                                items.append(.separator)
-                                items.append(.item(player.discMenuActive ? "Exit Disc Menu (⇧D)" : "Disc Menu (⇧D)", symbol: "opticaldisc") {
-                                    player.toggleDiscMenu()
-                                })
-                            }
-                            return items
-                        } onHoverChange: { hovering in
-                            controlsHovered = hovering
-                            if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
-                        }
+                        GlassIconMenuButton(systemImage: "ellipsis.circle", helpText: "More Playback Controls",
+                                            entries: additionalPlaybackActions,
+                                            onHoverChange: trackHUDHover)
                     }
                     Spacer()
                     controls
@@ -11691,6 +11768,9 @@ struct Screening: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Open the same video on both Macs and enter the host's local or Tailscale IP:Port.")
+        }
+        .sheet(isPresented: $customizeHUDOpen, onDismiss: showHUD) {
+            PlaybackHUDSettings().tint(.orange)
         }
         .sheet(isPresented: $eqSheetOpen) {
             VStack(alignment: .leading, spacing: 14) {
@@ -11882,6 +11962,7 @@ struct Screening: View {
         .onChange(of: player.showNextEpisodePill) { _, _ in updateNextCountdown() }
         .onChange(of: audioOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
         .onChange(of: subOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
+        .onChange(of: volumeOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
         .onChange(of: ambientOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
         .onChange(of: chaptersOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in

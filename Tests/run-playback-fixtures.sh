@@ -42,6 +42,11 @@ for mode in hdr10 hlg; do
         -c:v libx265 -pix_fmt yuv420p10le -color_primaries bt2020 -color_trc "$transfer" \
         -colorspace bt2020nc "${extra[@]}" "$work/$mode.mkv"
 done
+# Ordinary multichannel codec streams test decode-to-PCM, independently of HDMI bitstream support.
+ffmpeg -v error -f lavfi -i 'aevalsrc=0.02|0.03|0.04|0.05|0.06|0.07:c=5.1:d=2:s=48000' \
+    -f lavfi -i 'aevalsrc=0.02|0.03|0.04|0.05|0.06|0.07|0.08|0.09:c=7.1:d=2:s=48000' \
+    -map 0:a -map 0:a -map 0:a -map 0:a -map 1:a \
+    -c:a:0 ac3 -c:a:1 eac3 -c:a:2 truehd -c:a:3 dca -c:a:4 flac -strict experimental "$work/surround.mka"
 clang -Wall -Wextra -Werror -I"$mpv_dir/include" Tests/PlaybackFixture.c \
     -L"$mpv_dir/build" -lmpv -Wl,-rpath,"$mpv_dir/build" -o "$work/playback-fixture"
-"$work/playback-fixture" "$work/sdr.mkv" "$work/external.srt" "$work/anamorphic.mkv" "$work/hdr10.mkv" "$work/hlg.mkv" "$@"
+"$work/playback-fixture" "$work/sdr.mkv" "$work/external.srt" "$work/anamorphic.mkv" "$work/hdr10.mkv" "$work/hlg.mkv" "$work/surround.mka" "$@"

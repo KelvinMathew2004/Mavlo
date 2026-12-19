@@ -21,10 +21,11 @@ struct DolbyVisionFixtureTests {
             exit(1)
         }
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        let background = ProcessInfo.processInfo.environment["MAVLO_FIXTURE_BACKGROUND"] == "1"
+        app.setActivationPolicy(background ? .accessory : .regular)
         Task { @MainActor in
             do {
-                try await run(paths)
+                try await run(paths, background: background)
                 exit(0)
             } catch {
                 fputs("Dolby Vision fixture: \(error.localizedDescription)\n", stderr)
@@ -34,14 +35,19 @@ struct DolbyVisionFixtureTests {
         app.run()
     }
 
-    @MainActor private static func run(_ paths: [String]) async throws {
+    @MainActor private static func run(_ paths: [String], background: Bool) async throws {
         let window = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 640, height: 360),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = "Mavlo Dolby Vision Fixture"
         let host = SurfaceHostView(frame: window.contentRect(forFrameRect: window.frame))
         window.contentView = host
-        window.makeKeyAndOrderFront(nil)
+        if background {
+            window.ignoresMouseEvents = true
+            window.orderBack(nil)
+        } else {
+            window.makeKeyAndOrderFront(nil)
+        }
         defer { window.close() }
         for (path, expected) in zip(paths, [5, 7, 7, 8, 8]) {
             let name = URL(fileURLWithPath: path).lastPathComponent

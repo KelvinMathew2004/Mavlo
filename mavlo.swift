@@ -83,29 +83,9 @@ struct AppleSliderThumb: View {
         let width: CGFloat = dragging ? baseW + 4 : baseW
         let height: CGFloat = dragging ? baseH + 2 : baseH
 
-        Group {
-            if dragging && !disabled {
-                pill
-                    .fill(Color.white.opacity(0.14))
-                    .glassEffect(.clear, in: pill)
-                    .overlay(
-                        pill.strokeBorder(
-                            LinearGradient(
-                                colors: [.white.opacity(0.85), .white.opacity(0.28)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.9
-                        )
-                    )
-                    .shadow(color: .black.opacity(0.32), radius: 5, y: 2)
-            } else {
-                pill
-                    .fill(Color.white.opacity(disabled ? 0.45 : 0.98))
-                    .overlay(pill.strokeBorder(.black.opacity(0.16), lineWidth: 0.5))
-                    .shadow(color: .black.opacity(hovering ? 0.50 : 0.38), radius: hovering ? 4 : 3, y: 1.2)
-            }
-        }
+        pill
+            .fill(Color.white.opacity(disabled ? 0.45 : 0.98))
+            .shadow(color: .black.opacity(hovering || dragging ? 0.42 : 0.30), radius: hovering || dragging ? 4 : 3, y: 1.2)
         .frame(width: width, height: height)
         .animation(.smooth(duration: 0.16), value: dragging)
     }
@@ -183,7 +163,7 @@ struct LiquidSlider: View {
 
             ZStack(alignment: .leading) {
                 ZStack(alignment: .leading) {
-                    pill.fill(Color.white.opacity(disabled ? 0.10 : (active ? 0.22 : 0.16)))
+                    pill.fill(Color.white.opacity(disabled ? 0.10 : (contrast == .increased ? 0.30 : (active ? 0.22 : 0.16))))
                     if fillW > 0 {
                         LiquidFill(leadingGlow: !disabled)
                             .opacity(disabled ? 0.35 : 1.0)
@@ -193,7 +173,12 @@ struct LiquidSlider: View {
                 }
                 .frame(height: h)
                 .clipShape(pill)
-                .overlay(pill.strokeBorder(.white.opacity(active && !disabled ? 0.28 : 0.12), lineWidth: 0.75))
+                .overlay {
+                    if keyboardFocused {
+                        pill.strokeBorder(amber, lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                    }
+                }
 
                 AppleSliderThumb(dragging: dragging, hovering: hovering, compact: compact, disabled: disabled)
                     .position(x: thumbX, y: geo.size.height / 2)
@@ -216,12 +201,8 @@ struct LiquidSlider: View {
         }
         .frame(height: compact ? 18 : 22)
         .opacity(disabled ? 0.55 : 1.0)
-        .overlay {
-            if keyboardFocused || contrast == .increased {
-                RoundedRectangle(cornerRadius: 6).strokeBorder(.primary.opacity(keyboardFocused ? 0.9 : 0.65), lineWidth: 1)
-            }
-        }
         .focusable(!disabled)
+        .focusEffectDisabled()
         .focused($keyboardFocused)
         .onKeyPress(.leftArrow) { adjust(-1); return .handled }
         .onKeyPress(.rightArrow) { adjust(1); return .handled }

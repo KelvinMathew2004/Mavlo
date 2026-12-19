@@ -173,6 +173,8 @@ When a supported stream is interrupted, Mavlo retries the connection and can reo
 
 ## Accessibility
 
+During playback, open **More Playback Controls → Customize Playback Controls** or use **Settings → Controls**. Drag controls between rows and reorder them in place. Drag a control back to **Available Controls** to remove it, or use each control’s menu with the keyboard. Play/Pause stays centered, with room for four controls on either side and five in the top row. The camera saves a screenshot. Clip export, A–B loop, bookmarks, and the iPhone remote have their own controls.
+
 The library and playback controls expose labels, selection and watch progress to VoiceOver. Sliders and the playback timeline support accessible adjustment and keyboard focus. Enable **Settings → Controls → Keep Playback Controls Visible** if you prefer the HUD to stay onscreen. Mavlo respects macOS Reduce Motion, Increase Contrast and Reduce Transparency preferences in the library and main playback controls.
 
 ## Optional Services
@@ -275,7 +277,9 @@ The suite compiles the production clients and checks each server’s authenticat
 
 ### Playback fixtures
 
-Run `bash Tests/run-playback-fixtures.sh` after building libmpv. The suite generates short synthetic SDR, anamorphic, HDR10, and HLG clips and embedded/external subtitles with FFmpeg. It checks pause, seek, resume, track selection, aspect ratio changes, and color metadata using Mavlo’s patched libmpv, with headless audio and video output. To test your own Dolby Vision sources, pass three fixture files in profile 5, 7, and 8 order to the same script. The optional checks validate the track profile and decoder parameters. For the published FATE clips and the app’s graphical SDR-target test, see [Dolby Vision fixtures](Tests/DolbyVisionFixtures.md).
+Run `bash Tests/run-mac-playback-checks.sh` for the Mac playback, media quality, accessibility, audio sync, and theater preset checks. Pass a Dolby Vision fixture directory to include the embedded renderer.
+
+Run `bash Tests/run-playback-fixtures.sh` after building libmpv. The suite generates short synthetic SDR, anamorphic, HDR10, and HLG clips and embedded/external subtitles with FFmpeg. It checks pause, seek, resume, track selection, aspect ratio changes, color metadata, and decoded 5.1 and 7.1 PCM using Mavlo’s patched libmpv with headless audio and video output. Receiver-level Atmos passthrough requires a separate HDMI test. To test your own Dolby Vision sources, pass three fixture files in profile 5, 7, and 8 order to the same script. The optional checks validate the track profile and decoder parameters. For the published FATE clips and the app’s graphical SDR-target test, see [Dolby Vision fixtures](Tests/DolbyVisionFixtures.md).
 
 Run `bash Tests/run-pip-fixture.sh` in a logged-in macOS graphical session for the native PiP regression. It opens an independent synthetic-video window, checks entry and return three times with the production player and PiP controller, and checks that programmatic exit does not pause playback. The test prints the route and display backing scale.
 

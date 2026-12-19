@@ -6,10 +6,14 @@ struct PlaybackShortcutsSettings: View {
     @AppStorage(PlaybackShortcuts.storageKey) private var saved = Data()
     @State private var recording: PlaybackAction?
     @State private var issue: String?
+    @State private var customizeHUD = false
 
     var body: some View {
         let shortcuts = PlaybackShortcuts(data: saved)
         Form {
+            Section("Playback HUD") {
+                Button("Customize Playback Controls…") { customizeHUD = true }
+            }
             Section("Accessibility") {
                 Toggle("Keep Playback Controls Visible", isOn: $keepPlaybackControlsVisible)
                 Text("VoiceOver also keeps playback controls available. When system keyboard navigation is enabled, Tab moves through controls.")
@@ -80,6 +84,7 @@ struct PlaybackShortcutsSettings: View {
             }
             .allowsHitTesting(false)
         }
+        .sheet(isPresented: $customizeHUD) { PlaybackHUDSettings().tint(.orange) }
         .onDisappear { recording = nil }
     }
 }
