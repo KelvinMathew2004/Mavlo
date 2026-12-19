@@ -44,7 +44,8 @@ final class OfflineTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
         components?.password = nil
         components?.query = nil
         components?.fragment = nil
-        self.resource = SHA256.hash(data: Data((components?.string ?? "").utf8)).map { String(format: "%02x", $0) }.joined()
+        let resourceKey = (components?.string ?? "") + (request.value(forHTTPHeaderField: "Dropbox-API-Arg") ?? "")
+        self.resource = SHA256.hash(data: Data(resourceKey.utf8)).map { String(format: "%02x", $0) }.joined()
         self.progress = progress
         self.completion = completion
         super.init()
@@ -92,8 +93,7 @@ final class OfflineTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         guard let original = task.originalRequest,
-              let authorization = original.value(forHTTPHeaderField: "Authorization"),
-              authorization.lowercased().hasPrefix("basic ") else {
+              let authorization = original.value(forHTTPHeaderField: "Authorization") else {
             completionHandler(request)
             return
         }

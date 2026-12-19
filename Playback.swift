@@ -4339,8 +4339,15 @@ final class Playback: ObservableObject {
     }()
 
     private static let hasSoxr: Bool = {
-        FileManager.default.fileExists(atPath: "/opt/homebrew/opt/libsoxr/lib/libsoxr.dylib")
-            || FileManager.default.fileExists(atPath: "/opt/homebrew/lib/libsoxr.dylib")
+        let manager = FileManager.default
+        if let frameworks = Bundle.main.privateFrameworksURL,
+           let bundled = try? manager.contentsOfDirectory(atPath: frameworks.path) {
+            if bundled.contains(where: { $0.hasPrefix("libsoxr.") && $0.hasSuffix(".dylib") }) { return true }
+            // Standalone builds use their bundled FFmpeg, regardless of local Homebrew packages.
+            if bundled.contains(where: { $0.hasPrefix("libswresample.") && $0.hasSuffix(".dylib") }) { return false }
+        }
+        return manager.fileExists(atPath: "/opt/homebrew/opt/libsoxr/lib/libsoxr.dylib")
+            || manager.fileExists(atPath: "/opt/homebrew/lib/libsoxr.dylib")
     }()
 
     private func deviceVolumeKey(for device: CoreAudioDevice) -> String {

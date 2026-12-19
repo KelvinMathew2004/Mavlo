@@ -596,7 +596,11 @@ final class Library: ObservableObject {
     @Published var servers: [MediaServer] = {
         guard let data = defaults.data(forKey: "mediaServers"),
               let list = try? JSONDecoder().decode([MediaServer].self, from: data) else { return [] }
-        return list
+        return list.map { server in
+            var server = server
+            if server.kind.isCloudFolder { server.apiKey = Vault.read(server.cloudCredentialKey) }
+            return server
+        }
     }()
     @Published private(set) var unreachableServerIDs = Set<UUID>()
     @Published var offlinePlaybackNotice: String?
@@ -681,6 +685,21 @@ final class Library: ObservableObject {
                                  duration: film.remoteDuration, certification: info[film.id]?.certification,
                                  sourceName: film.sourceName ?? "Server", bytes: 0)
         entry.watchScope = watchServer(film)?.watchScope
+        if let server = servers.first(where: { $0.id == serverID }), server.kind.isCloudFolder {
+            let viewer = activeProfileID
+            let title = entry
+            Task {
+                do {
+                    let request = try await MediaServerClient.shared.originalDownloadRequest(itemID: itemID, server: server)
+                    guard viewer == activeProfileID, servers.contains(server), canDownload(film) else { return }
+                    OfflineDownloads.shared.enqueue(title, request: request)
+                } catch {
+                    guard viewer == activeProfileID, servers.contains(server) else { return }
+                    offlinePlaybackNotice = "Couldn’t authorize the download. Check the cloud source in Settings."
+                }
+            }
+            return
+        }
         var request = URLRequest(url: film.url)
         if let server = servers.first(where: { $0.id == serverID }), server.kind == .webdav {
             guard let original = try? WebDAVSource(server: server).downloadRequest(itemID: itemID) else { return }
@@ -771,6 +790,10 @@ final class Library: ObservableObject {
 
     func makeLibraryBackup() -> LibraryBackup {
         let sources = servers.compactMap { server -> LibraryBackup.Source? in
+            if server.kind.isCloudFolder, let account = server.cloudAccount {
+                return .init(id: server.id, kind: server.kind.rawValue, name: server.name,
+                             endpoint: server.baseURL, cloudAccount: account)
+            }
             guard let endpoint = LibraryBackup.cleanEndpoint(server.baseURL, kind: server.kind.rawValue) else { return nil }
             return .init(id: server.id, kind: server.kind.rawValue, name: server.name, endpoint: endpoint)
         }
@@ -812,8 +835,20 @@ final class Library: ObservableObject {
         defaults.set(Array(privateFolders).sorted(), forKey: "privateFolders")
         defaults.set(roots, forKey: "roots")
         for source in backup.sources {
-            guard let kind = MediaServer.Kind(rawValue: source.kind),
-                  let endpoint = LibraryBackup.cleanEndpoint(source.endpoint, kind: source.kind),
+            guard let kind = MediaServer.Kind(rawValue: source.kind) else { continue }
+            if kind.isCloudFolder {
+                guard let account = source.cloudAccount,
+                      account.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+                      CloudFolderSource.validFolder(source.endpoint, kind: kind),
+                      !servers.contains(where: {
+                          $0.id == source.id ||
+                              ($0.kind == kind && $0.cloudAccount == account && $0.baseURL == source.endpoint)
+                      }) else { continue }
+                servers.append(MediaServer(id: source.id, kind: kind, name: String(source.name.prefix(100)),
+                                           baseURL: source.endpoint, apiKey: "", cloudAccount: account))
+                continue
+            }
+            guard let endpoint = LibraryBackup.cleanEndpoint(source.endpoint, kind: source.kind),
                   !servers.contains(where: {
                       $0.id == source.id || ($0.kind == kind && LibraryBackup.cleanEndpoint($0.baseURL, kind: kind.rawValue) == endpoint)
                   }) else { continue }
@@ -853,7 +888,26 @@ final class Library: ObservableObject {
         scan()
     }
 
+    func saveCloudSource(_ requested: MediaServer, editing: Bool) async throws {
+        var server = requested
+        let previous = servers.first(where: { $0.id == server.id })
+        let source = try CloudFolderSource(server: server)
+        server.cloudAccount = try await source.account()
+        guard !Task.isCancelled, servers.first(where: { $0.id == server.id }) == previous else { throw CancellationError() }
+        if editing, let previous {
+            guard previous.kind == server.kind, previous.cloudAccount == server.cloudAccount else {
+                throw APIError(message: "This token belongs to a different cloud account. Add it as a new source.")
+            }
+        }
+        try Vault.save(server.cloudCredentialKey, server.apiKey)
+        if editing { updateServer(server) } else { addServer(server) }
+    }
+
     func removeServer(_ id: UUID) {
+        if let source = servers.first(where: { $0.id == id }), source.kind.isCloudFolder {
+            do { try Vault.save(source.cloudCredentialKey, "") }
+            catch { NSApp.presentError(error); return }
+        }
         servers.removeAll { $0.id == id }
         retainedServerCatalog.removeValue(forKey: id)
         serverCatalogue.remove(serverID: id)
@@ -863,7 +917,12 @@ final class Library: ObservableObject {
     }
 
     private func saveServers() {
-        if let data = try? JSONEncoder().encode(servers) {
+        let sources = servers.map { server in
+            var server = server
+            if server.kind.isCloudFolder { server.apiKey = "" }
+            return server
+        }
+        if let data = try? JSONEncoder().encode(sources) {
             defaults.set(data, forKey: "mediaServers")
         }
     }
@@ -1798,6 +1857,10 @@ final class Library: ObservableObject {
         }
         let downloaded = OfflineDownloads.shared.entry(serverID: film.remoteServerID, itemID: film.remoteItemID)
         let localCopy = film.isRemote ? downloaded.flatMap { offlineFilm($0.title) } : nil
+        if film.url.scheme == "mavlo-cloud", localCopy == nil {
+            offlinePlaybackNotice = "Download this cloud title from its menu before playing."
+            return
+        }
         if isServerOffline(film), localCopy == nil {
             offlinePlaybackNotice = "Reconnect to the server or download this title before going offline."
             return

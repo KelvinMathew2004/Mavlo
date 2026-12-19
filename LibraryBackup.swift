@@ -10,6 +10,7 @@ struct LibraryBackup: Codable {
         let kind: String
         let name: String
         let endpoint: String
+        var cloudAccount: String? = nil
     }
 
     struct Profile: Codable {
@@ -133,6 +134,7 @@ struct LibraryBackup: Codable {
     }
 
     static func cleanEndpoint(_ input: String, kind: String) -> String? {
+        guard !["Google Drive", "Dropbox", "OneDrive"].contains(kind) else { return nil }
         let hasScheme = input.contains("://")
         guard let url = URLComponents(string: hasScheme ? input : "http://" + input),
               let host = url.host, !host.isEmpty else { return nil }

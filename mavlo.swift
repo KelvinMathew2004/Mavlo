@@ -5348,6 +5348,8 @@ struct Preferences: View {
     @State var newServerKey = ""
     @State private var newServerWatchUser = ""
     @State private var editingServerID: UUID?
+    @State private var savingCloudSource = false
+    @State private var sourceSaveError: String?
     @State private var testingServers = Set<UUID>()
     @State private var serverChecks: [UUID: (MediaServer, ServerConnectionCheck)] = [:]
     @State private var pendingLibraryBackup: LibraryBackup?
@@ -6138,8 +6140,24 @@ struct Preferences: View {
         }
     }
 
+    private var sourceKindsForForm: [MediaServer.Kind] {
+        guard let id = editingServerID, let current = library.servers.first(where: { $0.id == id }) else {
+            return MediaServer.Kind.allCases
+        }
+        return current.kind.isCloudFolder ? [current.kind] : MediaServer.Kind.allCases.filter { !$0.isCloudFolder }
+    }
+
+    private func clearServerForm() {
+        editingServerID = nil
+        newServerName = ""
+        newServerURL = ""
+        newServerKey = ""
+        newServerWatchUser = ""
+        sourceSaveError = nil
+    }
+
     private var libraryTab: some View {
-        let needsKey = newServerKind == .jellyfin || newServerKind == .emby || newServerKind == .plex
+        let needsKey = newServerKind == .jellyfin || newServerKind == .emby || newServerKind == .plex || newServerKind.isCloudFolder
         return Form {
             HomeLayoutSettings(library: library)
             if library.canChangeMetadataMatch {
@@ -6247,8 +6265,9 @@ struct Preferences: View {
                                 newServerKind = server.kind
                                 newServerName = server.name
                                 newServerURL = server.baseURL
-                                newServerKey = server.apiKey
+                                newServerKey = server.kind.isCloudFolder ? "" : server.apiKey
                                 newServerWatchUser = server.watchUserID ?? ""
+                                sourceSaveError = nil
                             }
                             Button(role: .destructive) { library.removeServer(server.id) } label: {
                                 Image(systemName: "trash")
@@ -6281,25 +6300,21 @@ struct Preferences: View {
                     .padding(.vertical, 2)
                 }
                 Picker("Source type", selection: $newServerKind) {
-                    ForEach(MediaServer.Kind.allCases, id: \.self) { kind in
+                    ForEach(sourceKindsForForm, id: \.self) { kind in
                         Text(kind.rawValue).tag(kind)
                     }
                 }
-                TextField(
-                    newServerKind == .smb
-                        ? "SMB Share (e.g. smb://nas.local/Movies)"
-                        : (newServerKind == .m3u
-                            ? "Playlist URL (e.g. https://example.com/movies.m3u8)"
-                            : (newServerKind == .webdav ? "WebDAV URL (e.g. https://nas.local/movies)" : "Server URL (e.g. http://192.168.1.10:8096)")),
-                    text: $newServerURL
-                )
-                SecureField(
-                    newServerKind == .plex ? "Plex Token" :
-                    (newServerKind == .smb ? "Username:Password (optional for Guest)" :
-                    (newServerKind == .webdav ? "Username:Password (optional)" :
-                    (newServerKind == .m3u ? "Bearer Token (optional)" : "API Key"))),
-                    text: $newServerKey
-                )
+                .disabled(savingCloudSource || (editingServerID != nil && newServerKind.isCloudFolder))
+                TextField(newServerKind.sourceAddressLabel, text: $newServerURL)
+                SecureField(newServerKind.sourceCredentialLabel, text: $newServerKey)
+                if newServerKind.isCloudFolder {
+                    Text("Browse this folder and download titles for playback. Replace the access token when it expires.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let sourceSaveError {
+                    Text(sourceSaveError).font(.caption).foregroundStyle(.red)
+                }
                 if newServerKind == .jellyfin || newServerKind == .emby {
                     TextField("Watch Sync User ID (optional)", text: $newServerWatchUser)
                         .help("Enter the server user ID when the API key is not tied to a user sign-in.")
@@ -6315,28 +6330,38 @@ struct Preferences: View {
                         apiKey: newServerKey.trimmingCharacters(in: .whitespacesAndNewlines),
                         watchUserID: userID.isEmpty || (newServerKind != .emby && newServerKind != .jellyfin) ? nil : userID
                     )
-                    if editingServerID == nil { library.addServer(server) }
-                    else { library.updateServer(server) }
-                    editingServerID = nil
-                    newServerName = ""
-                    newServerURL = ""
-                    newServerKey = ""
-                    newServerWatchUser = ""
+                    sourceSaveError = nil
+                    let editing = editingServerID != nil
+                    if server.kind.isCloudFolder {
+                        savingCloudSource = true
+                        Task {
+                            defer { savingCloudSource = false }
+                            do {
+                                try await library.saveCloudSource(server, editing: editing)
+                                clearServerForm()
+                            } catch let error as APIError {
+                                sourceSaveError = error.localizedDescription
+                            } catch {
+                                sourceSaveError = "Couldn’t verify the cloud account. Check the access token and try again."
+                            }
+                        }
+                    } else {
+                        if editing { library.updateServer(server) }
+                        else { library.addServer(server) }
+                        clearServerForm()
+                    }
                 }
-                .disabled(newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                .disabled(savingCloudSource || newServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          (newServerKind.isCloudFolder && !CloudFolderSource.validFolder(
+                            newServerURL.trimmingCharacters(in: .whitespacesAndNewlines), kind: newServerKind)) ||
                           (needsKey && newServerKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ||
                           ((newServerKind == .jellyfin || newServerKind == .emby) &&
                            !newServerWatchUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                            newServerWatchUser.trimmingCharacters(in: .whitespacesAndNewlines)
                             .range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) == nil))
                 if editingServerID != nil {
-                    Button("Cancel Editing") {
-                        editingServerID = nil
-                        newServerName = ""
-                        newServerURL = ""
-                        newServerKey = ""
-                        newServerWatchUser = ""
-                    }
+                    Button("Cancel Editing", action: clearServerForm)
+                        .disabled(savingCloudSource)
                 }
                 if library.servers.contains(where: { $0.kind == .plex || $0.kind == .jellyfin || $0.kind == .emby }) {
                     Picker("Default remote stream quality", selection: $remoteStreamQuality) {
@@ -6346,7 +6371,7 @@ struct Preferences: View {
                     }
                 }
             } header: {
-                Text("Media Servers, SMB Shares & Playlists")
+                Text("Media Sources")
             }
 
         }

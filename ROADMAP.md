@@ -22,6 +22,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Add an automated libmpv fixture suite for seek, pause, resume, subtitles, and changing aspect ratio.
 - [x] Automate repeated PiP entry and return with a graphical playback session. Verified three native AVKit cycles on the Mac’s 2× display, including immediate closure and re-entry.
 - [x] Verify the local Developer ID candidate through notarization, stapling, Gatekeeper, and SharePlay entitlement inspection.
+- [x] Verify bundled linkage and a relocated FFmpeg/FFprobe smoke test with a system-only PATH.
 - [ ] Test a clean install on a Mac without Homebrew and publish the final DMG after the audit is complete.
 - [ ] Verify SharePlay start, late join, resync, and missing titles on two Apple Accounts.
 - [x] Verify live Shazam catalog matching through Mavlo’s production song-identification code in a Developer ID test bundle.
@@ -84,6 +85,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 The original audit also requires follow-through beyond the current Mac milestone.
 
 - [ ] Confirm the project’s distribution license and the corresponding source and build information for bundled dependencies and shaders.
-- [ ] Implement and validate direct Google Drive, Dropbox, and OneDrive adapters. The current Mac release candidate uses Finder-backed folders and WebDAV.
+- [x] Integrate direct Google Drive, Dropbox, and OneDrive folder catalogues and offline transfers using provider-issued access tokens.
+- [ ] Register provider applications, add browser sign-in and token renewal, and validate direct cloud adapters against real accounts.
 - Defer mobile library UI and distribution. Keep playback rules reusable by the existing companion prototype.
 - [ ] Verify the release build with two Apple Accounts, an Epson HDMI display and Atmos receiver, a non-Retina display, and a clean Mac. The local signed candidate and synthetic fixture results do not exercise those environments.

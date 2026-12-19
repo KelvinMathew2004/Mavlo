@@ -518,6 +518,32 @@ struct MediaServer: Identifiable, Codable, Hashable, Sendable {
         case smb = "SMB Share"
         case webdav = "WebDAV"
         case m3u = "M3U Playlist"
+        case googleDrive = "Google Drive"
+        case dropbox = "Dropbox"
+        case oneDrive = "OneDrive"
+
+        var isCloudFolder: Bool { [.googleDrive, .dropbox, .oneDrive].contains(self) }
+
+        var sourceAddressLabel: String {
+            switch self {
+            case .smb: return "SMB share URL"
+            case .m3u: return "Playlist URL"
+            case .webdav: return "WebDAV folder URL"
+            case .googleDrive, .oneDrive: return "Folder ID or root"
+            case .dropbox: return "Folder path, such as /Movies"
+            default: return "Server URL"
+            }
+        }
+
+        var sourceCredentialLabel: String {
+            switch self {
+            case .plex: return "Plex token"
+            case .smb, .webdav: return "Username:Password (optional)"
+            case .m3u: return "Bearer token (optional)"
+            case .googleDrive, .dropbox, .oneDrive: return "Read-only access token"
+            default: return "API key"
+            }
+        }
     }
     var id: UUID = UUID()
     var kind: Kind
@@ -525,11 +551,14 @@ struct MediaServer: Identifiable, Codable, Hashable, Sendable {
     var baseURL: String
     var apiKey: String
     var watchUserID: String? = nil
+    var cloudAccount: String? = nil
 
+    var cloudCredentialKey: String { "cloudFolder." + id.uuidString }
     var supportsWatchSync: Bool { [.plex, .jellyfin, .emby].contains(kind) }
-    var supportsOfflineCatalogue: Bool { supportsWatchSync || kind == .webdav }
+    var supportsOfflineCatalogue: Bool { supportsWatchSync || kind == .webdav || kind.isCloudFolder }
     var catalogueEndpointKey: String {
-        kind == .webdav ? WebDAVSource.endpointKey(self) : ServerCatalogue.endpointKey(kind: kind.rawValue, address: baseURL)
+        if kind.isCloudFolder { return ServerCatalogueTitle.hash(kind.rawValue + "|" + (cloudAccount ?? "") + "|" + baseURL) }
+        return kind == .webdav ? WebDAVSource.endpointKey(self) : ServerCatalogue.endpointKey(kind: kind.rawValue, address: baseURL)
     }
 }
 
@@ -586,6 +615,7 @@ actor MediaServerClient {
     }
 
     func originalDownloadRequest(itemID: String, server: MediaServer) async throws -> URLRequest {
+        if server.kind.isCloudFolder { return try await CloudFolderSource(server: server).downloadRequest(itemID: itemID) }
         if server.kind == .webdav { return try WebDAVSource(server: server).downloadRequest(itemID: itemID) }
         guard server.supportsWatchSync, !server.apiKey.isEmpty,
               itemID.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else { throw URLError(.userAuthenticationRequired) }
@@ -666,6 +696,8 @@ actor MediaServerClient {
             return try await fetchWebDAV(server)
         case .m3u:
             return try await fetchM3U(server)
+        case .googleDrive, .dropbox, .oneDrive:
+            return try await CloudFolderSource(server: server).films()
         }
     }
 
@@ -826,6 +858,7 @@ actor MediaServerClient {
     }
 
     func offlineSubtitleRequests(_ server: MediaServer, itemID: String) async throws -> [(OfflineSidecar, URLRequest)] {
+        if server.kind.isCloudFolder { return try await CloudFolderSource(server: server).subtitles(itemID: itemID) }
         if server.kind == .webdav { return try await WebDAVSource(server: server).subtitles(itemID: itemID) }
         return try await mediaServerSubtitleRequests(server, itemID: itemID)
     }

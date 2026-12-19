@@ -283,7 +283,13 @@ Mavlo sends a completed viewing at a named credits chapter, a detected credits s
 
 Choose **Help → Export Playback Diagnostics…** to save a JSON report of the current playback session and the most recent playback failure. The report includes selected technical measurements and categorized log signals. The export omits movie titles, paths, server addresses, device identities, credentials, and raw log messages. **Help → Export Redacted Crash Summary…** creates a separate local JSON summary from a Mavlo macOS .ips report you select. Review the saved file before sharing it.
 
-The standalone DMG build generates `Contents/Resources/DependencyNotices/manifest.json` inside Mavlo.app. It records the bundled libraries and helpers, installed version or commit, original binary SHA-256, upstream source links, available installed license notices, and the mpv HDMI patch. Packages marked `review_required` need additional notice review before distribution.
+Validate a signed, mounted app before publishing. The verifier checks the dependency closure and runs the bundled helpers after relocating the app.
+
+```sh
+python3 tools/verify_release_bundle.py "/Volumes/Mavlo/Mavlo.app"
+```
+
+The standalone DMG build generates `Contents/Resources/DependencyNotices/manifest.json` inside Mavlo.app. It records the bundled libraries and helpers, installed version or commit, original binary SHA-256, upstream source links, available installed license notices, and the mpv HDMI patch. Packages marked `review_required` need additional notice review before distribution. The current local helper build enables GPL components and version 3 licensing. The release review tracks the project license, corresponding sources and build inputs, and permissions for bundled assets. [FFmpeg licensing guidance](https://ffmpeg.org/legal.html)
 
 ### Companion prototype
 

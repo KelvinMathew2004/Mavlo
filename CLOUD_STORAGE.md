@@ -1,6 +1,6 @@
 # Cloud storage evaluation
 
-Use downloaded Finder folders for cloud media, or add a WebDAV media folder for Mavlo-managed downloads. The WebDAV integration supports a persistent catalogue, original media downloads, resumed transfers, and matching text sidecars.
+Use Finder folders, WebDAV, or the direct folder adapters in **Settings → Library**.
 
 ## What works with the current library
 
@@ -16,14 +16,22 @@ The direct WebDAV path expects Basic authentication or an unauthenticated share.
 
 In Finder-backed folders, pin the video and any sidecar subtitles together. Verify the provider has finished downloading them before disconnecting. Provider-managed copies use the provider’s storage settings and are outside Mavlo’s download limit.
 
-## Fit for Mavlo-managed downloads
+## Direct folder adapters
 
-1. **WebDAV is integrated.** Open **Settings → Library**, choose **WebDAV**, enter the HTTPS URL of the folder containing the movies, and provide the username and app password if required. In the library, choose **Download for Offline** from a title’s menu. The download picker supports pause, resume, original media, and storage limits. The captions button in Downloads saves text sidecars such as `Movie.en.srt` from the same folder. The persistent catalogue identifies files by their relative path and source; changing the password preserves identity, while changing the account or root requires a fresh catalogue. Check range responses, validators, and changed files on each live service.
-2. **Google Drive and OneDrive fit the transfer layer through separate adapters.** Google Drive can return binary media by file ID, but folder-wide enumeration and content access require suitable OAuth permissions. Microsoft Graph supplies a short-lived download URL and applies range requests to that URL. Both would need a durable provider item ID, account-scoped authorization and catalogue data, and fresh download URLs or requests at resume time. [Google Drive downloads](https://developers.google.com/workspace/drive/api/guides/manage-downloads) [Google Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth) [Microsoft Graph downloads](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0)
-3. **Object storage is viable if requested.** S3 can deliver original bytes via a fresh presigned GetObject URL. It would also need a bucket and prefix catalogue adapter. The app should retain a stable object reference so it can request a replacement URL after expiry. [Amazon S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html)
+In **Settings → Library**, add Google Drive, Dropbox, or OneDrive with a folder reference and a provider-issued access token. These are download-first sources. Use **Download for Offline** in the title menu, then play the downloaded file. Only direct children of the chosen folder are shown.
 
-Defer direct Dropbox and iCloud Drive connectors while Finder already serves the basic library workflow. A new adapter needs a concrete advantage, such as selective Mavlo-managed downloads or browsing without a desktop sync client.
+| Provider | Folder reference | Read permissions |
+| --- | --- | --- |
+| Google Drive | Drive folder ID or `root` | `https://www.googleapis.com/auth/drive.readonly`. [Google Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth) |
+| Dropbox | Folder path such as `/Movies` or `/` | `account_info.read`, `files.metadata.read`, and `files.content.read`. [Dropbox OAuth guide](https://developers.dropbox.com/oauth-guide) |
+| OneDrive | Drive item ID or `root` in the signed-in account’s drive | Delegated `Files.Read`. [Microsoft Graph folder listing](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children) |
+
+Mavlo stores access tokens in Keychain. Replace expired tokens by editing the source. The original account must match before listing or downloading. To use a different account, create a separate source. Library backups carry folder references and the account fingerprint, so restored sources need credentials again. OneDrive obtains a fresh, preauthenticated HTTPS download URL at transfer time. Downloads resume when the provider returns a compatible byte range and validator. A changed download URL or absent validator can require restarting the file. [Google Drive downloads](https://developers.google.com/workspace/drive/api/guides/manage-downloads) [Microsoft Graph downloads](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content)
+
+The caption download action looks for matching SRT, ASS, SSA and VTT files alongside the video. Provider-managed Finder downloads continue to work with local playback.
 
 ## Verification
 
 Run `bash Tests/run-server-compatibility.sh` after building libmpv. The cloud cases scan a locally materialized directory through the production library scanner, then use the production WebDAV client against a loopback server to test authenticated listing, rejected credentials, account isolation, persistent catalogue entries, matching sidecar subtitles, a byte range, and pause/relaunch/resume with a rotated app password. The production download engine verifies the resulting original bytes. The media bytes are synthetic fixtures. No commercial provider accounts, Finder placeholder hydration, or video decoding were exercised.
+
+The direct adapter fixtures check pagination, stable media IDs, account mismatch rejection, matching sidecars, and the provider-specific original download request. Browser sign-in, automatic token renewal, and live accounts remain release checks.

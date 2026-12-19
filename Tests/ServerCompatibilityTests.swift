@@ -51,6 +51,86 @@ struct ServerCompatibilityTests {
         print("Protected folder, disc, and central playback checks passed")
         try await verifyCloudPaths(endpoint: args[1], root: root.appendingPathComponent("Cloud"))
         print("Synced folder and WebDAV offline checks passed")
+        try await verifyDirectCloudFolders()
+    }
+
+    @MainActor
+    private static func verifyDirectCloudFolders() async throws {
+        for kind in [MediaServer.Kind.googleDrive, .dropbox, .oneDrive] {
+            let folder = kind == .dropbox ? "/Movies" : "root"
+            let id = kind == .dropbox ? "id:movie" : "movie"
+            let sid = kind == .dropbox ? "id:subtitle" : "subtitle"
+            var server = MediaServer(kind: kind, name: "", baseURL: folder, apiKey: "fixture-token")
+            let stub: (URLRequest) async throws -> (Data, URLResponse) = { request in
+                let url = try require(request.url, "No provider URL")
+                try expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-token", "Provider request omitted its token")
+                let payload: [String: Any]
+                switch (kind, url.path) {
+                case (.googleDrive, "/drive/v3/about"): payload = ["user": ["permissionId": "user"]]
+                case (.googleDrive, "/drive/v3/files"):
+                    let page = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "pageToken" }
+                    if page != nil { payload = ["files": [["id": sid, "name": "Movie.en.srt"]]] }
+                    else { payload = ["files": [["id": id, "name": "Movie.mkv"]], "nextPageToken": "second"] }
+                case (.dropbox, "/2/users/get_current_account"):
+                    try expect(request.httpMethod == "POST", "Dropbox account route must be POST")
+                    payload = ["account_id": "user"]
+                case (.dropbox, "/2/files/list_folder"):
+                    payload = ["entries": [[".tag": "file", "id": id, "name": "Movie.mkv"]], "has_more": true, "cursor": "second"]
+                case (.dropbox, "/2/files/list_folder/continue"):
+                    payload = ["entries": [[".tag": "file", "id": sid, "name": "Movie.en.srt"]], "has_more": false]
+                case (.oneDrive, "/v1.0/me/drive"): payload = ["id": "user"]
+                case (.oneDrive, "/v1.0/me/drive/root/children"):
+                    if url.query?.contains("cursor") == true {
+                        payload = ["value": [["file": [:], "id": sid, "name": "Movie.en.srt"]]]
+                    } else {
+                        payload = ["value": [["file": [:], "id": id, "name": "Movie.mkv"]],
+                            "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/drive/root/children?cursor=second"]
+                    }
+                case (.oneDrive, "/v1.0/me/drive/items/" + id), (.oneDrive, "/v1.0/me/drive/items/" + sid):
+                    payload = ["id": url.lastPathComponent, "@microsoft.graph.downloadUrl": "https://download.example.test/file"]
+                default: throw CompatibilityFailure("Unexpected provider path " + url.path)
+                }
+                return (try JSONSerialization.data(withJSONObject: payload),
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+            }
+            server.cloudAccount = try await CloudFolderSource(server: server, load: stub).account()
+            let client = try CloudFolderSource(server: server, load: stub)
+            let films = try await client.films()
+            try expect(films.count == 1 && films.first?.remoteItemID == id && films.first?.url.scheme == "mavlo-cloud", "Cloud catalogue has invalid identity")
+            let tracks = try await client.subtitles(itemID: id)
+            try expect(tracks.count == 1 && tracks[0].0.language == "en", "Paginated subtitle was not matched")
+            let original = try await client.downloadRequest(itemID: id)
+            switch kind {
+            case .googleDrive:
+                try expect(original.url?.query == "alt=media" && original.value(forHTTPHeaderField: "Authorization") != nil, "Drive did not request original bytes")
+            case .dropbox:
+                try expect(original.httpMethod == "POST" && original.value(forHTTPHeaderField: "Dropbox-API-Arg")?.contains(id) == true, "Dropbox content request lost its ID")
+            case .oneDrive:
+                try expect(original.url?.host == "download.example.test" && original.value(forHTTPHeaderField: "Authorization") == nil,
+                           "OneDrive token must never accompany its download URL")
+            default: break
+            }
+            server.cloudAccount = "other-account"
+            let foreign = try CloudFolderSource(server: server, load: stub)
+            try await denied("Cloud account change") { _ = try await foreign.list() }
+            try await denied("Cloud download for another account") { _ = try await foreign.downloadRequest(itemID: id) }
+            let expired = try CloudFolderSource(server: server) { request in
+                (Data(), HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!)
+            }
+            try await denied("Expired cloud token") { _ = try await expired.account() }
+            if kind == .oneDrive {
+                server.cloudAccount = ServerCatalogueTitle.hash("OneDrive|user")
+                let invalidPagination = try CloudFolderSource(server: server) { request in
+                    if request.url?.path == "/v1.0/me/drive" { return try await stub(request) }
+                    try expect(request.url?.host == "graph.microsoft.com", "Pagination requested an untrusted host")
+                    let payload: [String: Any] = ["value": [], "@odata.nextLink": "https://example.test/next"]
+                    return (try JSONSerialization.data(withJSONObject: payload),
+                            HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+                try await denied("Off-provider continuation") { _ = try await invalidPagination.list() }
+            }
+        }
+        print("Google Drive, Dropbox, and OneDrive catalogue and transfer fixtures passed")
     }
 
     @MainActor
