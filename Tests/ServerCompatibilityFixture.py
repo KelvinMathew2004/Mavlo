@@ -4,6 +4,7 @@ Each dialect has its own token, account, item, alternate media IDs and write rou
 The fixture rejects the wrong token/header, account, ID, operation or progress units.
 """
 
+import base64
 import json
 import sys
 import time
@@ -21,6 +22,9 @@ CASES = {
 }
 WRITES = {name: [] for name in CASES}
 LOCK = Lock()
+DAV_ROOT = "/dav/Movies/"
+DAV_FILE = DAV_ROOT + "Cloud%20Film%202026.mkv"
+DAV_AUTH = "Basic " + base64.b64encode(b"fixture:app-password").decode()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -43,8 +47,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.route()
 
+    def do_PROPFIND(self):
+        self.route()
+
     def route(self):
         parts = urlsplit(self.path)
+        if parts.path.startswith(DAV_ROOT):
+            self.webdav(parts.path)
+            return
         _, dialect, path = parts.path.split("/", 2)
         path = "/" + path
         item, primary, alternate = CASES[dialect]
@@ -123,6 +133,37 @@ class Handler(BaseHTTPRequestHandler):
             self.record(dialect, "reset" if path.endswith("/Delete") else "watched")
         else:
             self.reply({"error": "Unrecognized fixture route"}, 404)
+
+    def webdav(self, path):
+        if self.headers.get("Authorization") != DAV_AUTH:
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="Cloud fixture"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.command == "PROPFIND" and path == DAV_ROOT and self.headers.get("Depth") == "1":
+            listing = f'''<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>{DAV_ROOT}</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>
+  <d:response><d:href>{DAV_ROOT}Season%201/</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>
+  <d:response><d:href>{DAV_FILE}</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>
+  <d:response><d:href>{DAV_ROOT}readme.txt</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>
+</d:multistatus>'''
+            self.send_data(listing.encode(), "application/xml", 207)
+            return
+        if self.command == "GET" and path == DAV_FILE:
+            if self.headers.get("Range") == "bytes=16-31":
+                self.send_response(206)
+                self.send_header("Content-Type", "video/x-matroska")
+                self.send_header("Content-Length", "16")
+                self.send_header("Content-Range", f"bytes 16-31/{len(PAYLOAD)}")
+                self.send_header("ETag", '"fixture-media"')
+                self.end_headers()
+                self.wfile.write(PAYLOAD[16:32])
+            else:
+                self.media("webdav")
+            return
+        self.reply({"error": "Unrecognized WebDAV fixture route"}, 404)
 
     def record(self, dialect, action):
         with LOCK:

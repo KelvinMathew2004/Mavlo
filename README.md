@@ -143,6 +143,10 @@ The original featured title and continuous poster strip remain the default. Turn
 
 In **Settings → Library**, export a backup or merge an existing backup into this library. It includes local folder paths, server addresses without credentials, viewer names and limits, playback settings, pinned TMDB matches, movie edition names and preferences, and local watch history. Restore imports newer history and keeps existing server sign-ins and pinned matches. Use **Edit** beside a restored server to sign in again, and reselect folders that require permission.
 
+## Cloud Storage
+
+Add your cloud provider’s Finder folder as a regular library folder. Use the provider’s offline setting to keep the files on this Mac. WebDAV can browse a supported remote folder, while Mavlo-managed offline downloads currently cover Plex, Jellyfin, and Emby. See the [cloud storage evaluation](CLOUD_STORAGE.md) for provider setup and test coverage.
+
 ## Offline Downloads
 
 Choose **Download for Offline** in a Plex, Jellyfin, or Emby title’s menu. Open **Library → Downloads** to pause, retry, remove, or play a completed copy. Downloads use the original direct-play file and include its embedded tracks. Completed copies and partial transfers survive a relaunch. Resume reauthorizes against the configured server and continues the saved byte range when the server supplies a valid media validator. If the server cannot safely resume the range, the download restarts. Request URLs, tokens, and headers are kept out of the download index and transfer checkpoints.

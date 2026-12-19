@@ -22,7 +22,7 @@ struct ServerCompatibilityTests {
         } catch {
             return
         }
-        throw CompatibilityFailure("\(label) accepted expired credentials")
+        throw CompatibilityFailure("\(label) unexpectedly succeeded")
     }
 
     @MainActor
@@ -47,6 +47,55 @@ struct ServerCompatibilityTests {
             }
             print("\(kind.rawValue) compatibility checks passed")
         }
+        try await verifyCloudPaths(endpoint: args[1], root: root.appendingPathComponent("Cloud"))
+        print("Synced folder and WebDAV evaluation checks passed")
+    }
+
+    @MainActor
+    private static func verifyCloudPaths(endpoint: String, root: URL) async throws {
+        let folder = root.appendingPathComponent("Synced/Movies")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let localURL = folder.appendingPathComponent("Cloud Film 2026.mkv")
+        let contents = Data("locally materialized file fixture".utf8)
+        try contents.write(to: localURL)
+        try Data().write(to: folder.appendingPathComponent("readme.txt"))
+        let materialized = Film.scan([folder.deletingLastPathComponent().path])
+        let local = try require(materialized.first, "The local folder scanner missed materialized cloud media")
+        let localData = try Data(contentsOf: local.url)
+        try expect(materialized.count == 1 && !local.isRemote && local.title == "Cloud Film" && localData == contents,
+                   "Materialized cloud media did not behave like a regular library file")
+
+        let source = MediaServer(kind: .webdav, name: "Cloud fixture", baseURL: endpoint + "/dav/Movies",
+                                 apiKey: "fixture:app-password")
+        let client = MediaServerClient.shared
+        let films = try await client.fetchFilms(from: source)
+        let film = try require(films.first, "The authenticated WebDAV listing found no movie")
+        try expect(films.count == 1 && film.isRemote && film.title == "Cloud Film" && film.year == "2026",
+                   "The WebDAV folder listing did not return its direct movie file")
+        var invalid = source
+        invalid.apiKey = "fixture:wrong-password"
+        try await denied("WebDAV listing") { _ = try await client.fetchFilms(from: invalid) }
+        try expect(!source.supportsOfflineCatalogue && film.catalogueTitle == nil,
+                   "The WebDAV offline catalogue capability changed")
+        try await denied("WebDAV app download route") {
+            _ = try await client.originalDownloadRequest(itemID: "fixture-item", server: source)
+        }
+
+        // Supply the authorization explicitly to probe transport without changing library capabilities.
+        var components = try require(URLComponents(url: film.url, resolvingAgainstBaseURL: false), "Invalid DAV movie URL")
+        components.user = nil
+        components.password = nil
+        let resource = try require(components.url, "Invalid DAV resource URL")
+        var request = URLRequest(url: resource)
+        request.setValue("Basic " + Data(source.apiKey.utf8).base64EncodedString(), forHTTPHeaderField: "Authorization")
+        var range = request
+        range.setValue("bytes=16-31", forHTTPHeaderField: "Range")
+        let (sample, response) = try await ServerScopedHTTP.session.data(for: range)
+        let http = response as? HTTPURLResponse
+        try expect(http?.statusCode == 206 && http?.value(forHTTPHeaderField: "Content-Range") == "bytes 16-31/524288"
+                   && sample == Data("0123456789abcdef".utf8), "WebDAV byte-range probe did not return the selected bytes")
+        try await verifyDownload(request, film: film, item: "fixture-item", root: root,
+                                 unknownLength: false, serverID: source.id)
     }
 
     @MainActor
@@ -93,11 +142,12 @@ struct ServerCompatibilityTests {
     }
 
     @MainActor
-    private static func verifyDownload(_ request: URLRequest, film: Film, item: String, root: URL, unknownLength: Bool) async throws {
+    private static func verifyDownload(_ request: URLRequest, film: Film, item: String, root: URL,
+                                       unknownLength: Bool, serverID: UUID? = nil) async throws {
         let suiteName = "Mavlo.ServerCompatibility." + UUID().uuidString
         let prefs = try require(UserDefaults(suiteName: suiteName), "Could not isolate download preferences")
         defer { prefs.removePersistentDomain(forName: suiteName) }
-        let serverID = try require(film.remoteServerID, "Download missing source identity")
+        let serverID = try require(serverID ?? film.remoteServerID, "Download missing source identity")
         let store = OfflineDownloads(directory: root.appendingPathComponent("Downloads"), preferences: prefs)
         let title = OfflineTitle(id: UUID(), serverID: serverID, itemID: item, mediaKey: film.key,
                                  title: film.title, year: film.year, season: film.season, episode: film.episode,
