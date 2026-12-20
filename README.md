@@ -2,13 +2,13 @@
 
 A native Apple Silicon media player built for cinema on the Mac, with Dolby Atmos passthrough, HDR playback and a beautiful Liquid Glass library.
 
-[Download Mavlo](../../releases) · [User guide](GUIDE.md) · [Feature list](FEATURES.md)
+[Download Mavlo](../../releases) · [User guide](GUIDE.md) · [Feature list](FEATURES.md) · [Build from source](DEVELOPMENT.md)
 
 ![Mavlo features — movie library, cinema playback, Atmos, SharePlay, subtitles, Dolby Vision, projector tone mapping, Ambient Glow, AirPlay, iPhone remote, Picture in Picture and Trakt](assets/bento.jpeg)
 
 ## Get started
 
-1. Download the latest Apple Silicon `.dmg` from [Releases](../../releases).
+1. Download the latest Apple Silicon `.dmg` from [Releases](../../releases). Mavlo 1.1.0 requires macOS 27.3 or later.
 2. Drag Mavlo into Applications and open it.
 3. Add your movie folders or connect Plex, Jellyfin, Emby, SMB or WebDAV.
 
@@ -22,13 +22,6 @@ Optional TMDB, OMDb and Trakt integrations are available in Settings → Account
 - Original-file SharePlay over a direct connection, AirPlay, Chromecast and DLNA.
 - Customizable playback controls, native Picture in Picture and iPhone couch remote.
 - Offline downloads, smart collections, Trakt tracking and iCloud continuity.
-
-## Learn more
-
-- [Setup, playback controls, troubleshooting and build instructions](GUIDE.md)
-- [Complete feature guide](FEATURES.md)
-- [Roadmap and compatibility checks](ROADMAP.md)
-- [Playback and release audit](AUDIT.md)
 
 Features in development may be ahead of the available release. Dolby and casting capabilities depend on the source and connected hardware.
 

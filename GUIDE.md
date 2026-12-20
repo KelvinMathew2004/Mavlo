@@ -1,4 +1,4 @@
-# Mavlo guide
+# Mavlo user guide
 
 [Return to the project overview](README.md).
 
@@ -10,7 +10,7 @@
 2. Open the `.dmg` and drag **Mavlo** into **Applications**.
 3. Launch **Mavlo** from Applications or Spotlight.
 
-Features on the development branch can be ahead of the published release. The current local SharePlay test build targets macOS 27.3.
+Features on the development branch can be ahead of the published release. Mavlo 1.1.0 requires macOS 27.3 or later.
 
 ---
 
@@ -26,30 +26,7 @@ Choose **Mavlo → Check for Updates** and optionally enable daily automatic che
 
 ---
 
-## Highlights
-
-### HDR and Projector Playback
-- **HDR playback.** Native extended dynamic range on supported displays, VideoToolbox hardware decoding, HDR10 and HLG playback, and Dolby Vision handling through libmpv and libplacebo. See the [Dolby Vision fixtures](Tests/DolbyVisionFixtures.md) for profiles and output modes tested.
-- **Projector & SDR Tone-Mapping:** Automatically detects external SDR projectors (even through HDMI soundbars/AVRs) and applies `spline` HDR→SDR tone-mapping with Auto / Dark Room / Bright Room modes and 24p refresh-rate matching.
-- **Cinema Polish:** Scene-aware letterbox cropping that expands when a movie switches to a taller aspect ratio, GPU-accelerated Ambient Glow, MetalFX upscaling, per-display `.cube` 3D LUT calibration, and a built-in SMPTE PLUGE calibration pattern.
-
-### Dolby Atmos, Spatial Audio & Audiophile Sound
-- **HDMI bitstream passthrough.** Output paths for Dolby Digital Plus and TrueHD Atmos, AC-3, and DTS on compatible HDMI routes, with multichannel PCM fallback. Use the receiver’s display to confirm the format it decodes.
-- **AirPods & Beats Spatial Audio:** Streams multichannel DD+ Atmos and discrete 5.1/7.1 tracks through Apple's Spatial Audio pipeline with head tracking.
-- **Preferred Audio Languages:** Choose several in Settings. An available original-language track takes priority when its language is selected, followed by your preferred list.
-- **Dialogue Enhancement:** Adjustable speech emphasis up to 6 dB, with center-channel balancing on supported multichannel PCM layouts. Receiver-controlled Atmos passthrough is available through the existing audio mode.
-- **Headphones & DACs:** Exclusive bit-perfect USB/Thunderbolt DAC mode, 10-band per-device Graphic EQ, AutoEQ `.txt` import, wired headphone crossfeed / SOFA HRTF room virtualization, and EBU R128 loudness normalization.
-
-### Library, Streaming & Ecosystem
-- **4-Tab Liquid Glass UI:** `Home`, `Movies`, `TV`, and `Library` (with multi-category filtering by Type, Watch Status, Genre, Quality/Audio format, Decade, Rating, and Runtime), plus dedicated Movie & TV Detail pages.
-- **Sources:** Local folders, Blu-ray `BDMV`/`.mpls` playlists & chapters, DVD folders/ISOs, **Plex**, **Jellyfin**, **Emby** (with remote stream quality picker), **SMB** shares, **WebDAV**, and **M3U** playlists.
-- **Profiles & Sync:** Multi-viewer profiles with age maturity filters, Watch Stats, Touch ID-locked private folders, iCloud sync, and per-profile Trakt history & rating sync.
-- **Library Maintenance:** Favorites and Watchlist actions in the title menu, full-file integrity checks for local and downloaded media, and connection diagnostics in source settings.
-- **Smart Subtitles:** Save projector-friendly subtitle style presets and recall them for any movie.
-- **Subtitle Tools:** Auto-download from OpenSubtitles, automatic offline translation when a preferred subtitle language is unavailable (requires installed Apple translation languages), voice-envelope auto-sync (offset + FPS drift), SDH sound-cue cleaner, active speaker-tracking subtitles, dual subtitles, and offline on-device AI transcription & translation.
-- **Casting & Extras:** Native macOS Picture-in-Picture, AirPlay 2, Chromecast, DLNA/UPnP, LAN Watch Party, iPhone Couch Remote (QR web remote), Skip Intro/Recap/Credits, Shazam song ID, and game controller support.
-
----
+See the [feature guide](FEATURES.md) for the full list of playback and library features.
 
 ## Quick playback and playlists
 
@@ -151,7 +128,7 @@ In **Settings → Library**, export a backup or merge an existing backup into th
 
 ## Cloud Storage
 
-Add your cloud provider’s Finder folder as a regular library folder. Use the provider’s offline setting to keep the files on this Mac. WebDAV can browse a supported remote folder and download media for offline playback, including matching text sidecars. Discovery is one level deep. See the [cloud storage evaluation](CLOUD_STORAGE.md) for provider setup and test coverage.
+Add your cloud provider’s Finder folder as a regular library folder. Use the provider’s offline setting to keep the files on this Mac. WebDAV can browse a supported remote folder and download media for offline playback, including matching text sidecars. Discovery is one level deep. See the [cloud storage setup guide](CLOUD_STORAGE.md) for provider setup and test coverage.
 
 ## Offline Downloads
 
@@ -179,8 +156,6 @@ On the host Mac, open a local movie and choose **Playback → Share Original via
 
 This mode uses [free STUN discovery](https://developers.cloudflare.com/realtime/turn/faq/) and has no relay fallback. Some NAT and firewall combinations prevent a direct connection. The host's upload speed must sustain the original bitrate. Closing the host movie or choosing **Stop Sharing Original Movie** ends the session.
 
-Run `bash Tests/run-direct-movie-share-fixture.sh` for a two-process WebRTC playback check through libmpv. Add `--loopback-test` to test without the internet discovery service. A FaceTime join with two Apple Accounts is a separate device check.
-
 ### Local address sharing
 
 1. Open a local movie and choose **Playback → Share on Local Network**. Select the network, start sharing, and copy the invite.
@@ -188,8 +163,6 @@ Run `bash Tests/run-direct-movie-share-fixture.sh` for a two-process WebRTC play
 3. Stop sharing in the same panel or close the movie to revoke the invite.
 
 Both Macs need Mavlo. The movie streams straight from the host as its original file, with its embedded audio and subtitles. Playback quality depends on the host’s upload speed and the guest’s connection. Share Movie uses plain HTTP on the local network. For another home, connect the Macs through a private VPN such as Tailscale, give the guest access to the host Mac, and choose the VPN address in the share panel. [Tailscale device sharing](https://tailscale.com/docs/features/sharing)
-
-Run `bash Tests/run-movie-stream-fixture.sh` on a Mac with a private IPv4 address. The fixture verifies original bytes, playback-state updates, range seeks, invitation scope and revocation, plus decoding and seeking through Mavlo’s libmpv build. A second Mac is needed to verify live Wi-Fi and VPN sessions.
 
 ## Optional Services
 
@@ -203,123 +176,23 @@ API keys and OAuth tokens are stored in your **macOS Keychain**. Local caches, t
 
 ---
 
-## Build From Source (Developers)
-
-Tested on Apple Silicon with Xcode and [Homebrew](https://brew.sh/).
-
-```sh
-git clone https://github.com/KelvinMathew2004/Mavlo.git
-cd Mavlo
-brew install mpv ffmpeg meson ninja pkgconf luajit go
-bash build.sh
-open Mavlo.app
-```
-
-`build.sh` clones a [pinned mpv revision](https://github.com/mpv-player/mpv/tree/412645e6e2cec228d6f3360e0e88f1f6bcdeddb1), applies [`hdmi.patch`](hdmi.patch), and compiles `libmpv.2.dylib`.
-
-- **Local unsigned build:** `MAVLO_SIGNING_IDENTITY="-" bash build.sh`
-- **Build standalone `.dmg` (Developer ID + optional Notarization):**
-
-```sh
-# One-time Apple Notary Service keychain setup:
-xcrun notarytool store-credentials "mavlo-notary" \
-  --apple-id "YOUR_APPLE_ID" --team-id "YOUR_TEAM_ID" --password "APP_SPECIFIC_PASSWORD"
-
-# Build, bundle all dylibs + ffmpeg/ffprobe, sign, notarize, and staple:
-MAVLO_NOTARY_PROFILE=mavlo-notary ./release_dmg.sh 1.0.0
-```
-
----
-
 ## Mac Continuity
 
 For the primary viewer, iCloud Sync shares watch state, ratings, and playback delays using stable matched-title identities across Macs. Independent editions with distinct names retain their own progress; unnamed independent versions and unmatched files fall back to file identity. Concurrent edits appear in **Settings → Accounts → iCloud Sync**, where you can choose the state to keep. The local journal preserves offline edits for the next sync.
 
 The couch remote displays its connection status on the Mac and phone. Scan the pairing QR code or copy the link from playback settings. Remote controls disable while the phone is disconnected.
 
-## Regression checks
-
-Install FFmpeg, then run the letterbox checks from the repository root.
-
-```sh
-mkdir -p .build
-swiftc Letterbox.swift Tests/LetterboxTests.swift -o .build/LetterboxTests
-.build/LetterboxTests
-swiftc PlaybackDiagnostics.swift Tests/PlaybackDiagnosticsTests.swift -o .build/PlaybackDiagnosticsTests
-.build/PlaybackDiagnosticsTests
-bash Tests/run-media-quality-checks.sh
-swiftc MovieEditions.swift SubtitlePresets.swift LibraryBackup.swift Tests/LibraryBackupTests.swift -o .build/LibraryBackupTests
-.build/LibraryBackupTests
-swiftc MovieEditions.swift SubtitlePresets.swift LibraryBackup.swift Tests/MovieEditionsTests.swift -o .build/MovieEditionsTests
-.build/MovieEditionsTests
-bash Tests/run-offline-checks.sh
-swiftc CloudContinuity.swift Tests/CloudContinuityTests.swift -o .build/CloudContinuityTests
-.build/CloudContinuityTests
-swiftc CouchRemoteProtocol.swift Tests/CouchRemoteProtocolTests.swift -o .build/CouchRemoteProtocolTests
-.build/CouchRemoteProtocolTests
-swiftc ServerWatchQueue.swift Tests/ServerWatchQueueTests.swift -o .build/ServerWatchQueueTests
-.build/ServerWatchQueueTests
-swiftc ServerCatalogue.swift Tests/ServerCatalogueTests.swift -o .build/ServerCatalogueTests
-.build/ServerCatalogueTests
-swiftc ServerPlaybackDecision.swift Tests/ServerPlaybackDecisionTests.swift -o .build/ServerPlaybackDecisionTests
-.build/ServerPlaybackDecisionTests
-swiftc PlaybackShortcuts.swift Tests/PlaybackShortcutsTests.swift -o .build/PlaybackShortcutsTests
-.build/PlaybackShortcutsTests
-swiftc PlaybackGestures.swift Tests/PlaybackGesturesTests.swift -o .build/PlaybackGesturesTests
-.build/PlaybackGesturesTests
-swiftc MovieEditions.swift LibraryCollections.swift SubtitlePresets.swift LibraryBackup.swift Tests/LibraryCollectionsTests.swift -o .build/LibraryCollectionsTests
-.build/LibraryCollectionsTests
-swiftc MovieEditions.swift SmartLibraryFilters.swift LibraryCollections.swift SubtitlePresets.swift LibraryBackup.swift Tests/SmartLibraryFiltersTests.swift -o .build/SmartLibraryFiltersTests
-.build/SmartLibraryFiltersTests
-swiftc MovieEditions.swift HomeLayout.swift SubtitlePresets.swift LibraryBackup.swift Tests/HomeLayoutTests.swift -o .build/HomeLayoutTests
-.build/HomeLayoutTests
-swiftc TheaterSetup.swift Tests/TheaterSetupTests.swift -o .build/TheaterSetupTests
-.build/TheaterSetupTests
-swiftc TheaterSetup.swift CinemaPresets.swift Tests/CinemaPresetsTests.swift -o .build/CinemaPresetsTests
-.build/CinemaPresetsTests
-swiftc AccessibilityValues.swift Tests/AccessibilityValuesTests.swift -o .build/AccessibilityValuesTests
-.build/AccessibilityValuesTests
-swiftc ReleaseUpdateManifest.swift SignedReleaseVerifier.swift Tests/ReleaseUpdateTests.swift -o .build/ReleaseUpdateTests
-.build/ReleaseUpdateTests
-```
-
-### Server compatibility
-
-After building Mavlo with `build.sh`, run `bash Tests/run-server-compatibility.sh`. The runner uses the existing libmpv build and starts a local fixture, so it needs no server credentials. Set `MAVLO_MPV_DIR` if libmpv was built outside `.build/mpv`.
-
-The suite compiles the production clients and checks each server’s authenticated catalogue, expired and refreshed credentials, watch-state timestamps and writes, external subtitles, original media bytes, and download progress. It covers distinct library, media-source, part, and subtitle IDs, including multiple renditions. The fixtures validate request and response handling. They do not replace testing against live server versions.
-
-### Playback fixtures
-
-Run `bash Tests/run-mac-playback-checks.sh` for the Mac playback, media quality, accessibility, audio sync, and theater preset checks. Pass a Dolby Vision fixture directory to include the embedded renderer.
-
-Run `bash Tests/run-playback-fixtures.sh` after building libmpv. The suite generates short synthetic SDR, anamorphic, HDR10, and HLG clips and embedded/external subtitles with FFmpeg. It checks pause, seek, resume, track selection, aspect ratio changes, color metadata, and decoded 5.1 and 7.1 PCM using Mavlo’s patched libmpv with headless audio and video output. Receiver-level Atmos passthrough requires a separate HDMI test. To test your own Dolby Vision sources, pass three fixture files in profile 5, 7, and 8 order to the same script. The optional checks validate the track profile and decoder parameters. For the published FATE clips and the app’s graphical SDR-target test, see [Dolby Vision fixtures](Tests/DolbyVisionFixtures.md).
-
-Run `bash Tests/run-pip-fixture.sh` in a logged-in macOS graphical session for the native PiP regression. It opens an independent synthetic-video window, checks entry and return three times with the production player and PiP controller, and checks that programmatic exit does not pause playback. The test prints the route and display backing scale.
-
-### Audio sync calibration
+## Audio sync calibration
 
 Choose **Help → Play Audio Sync Test**. Open the player’s audio controls and adjust **Audio Sync** until the quiet tone aligns with the square flashing. Save the delay for the current output when it lines up. The clip loops through Mavlo’s regular playback pipeline and uses stereo PCM. Confirm the result with a real Atmos track if the receiver reports a different delay for encoded audio.
 
-### Trakt watch tracking
+## Trakt watch tracking
 
 Mavlo sends a completed viewing at a named credits chapter, a detected credits segment, or natural playback end. Pausing or leaving a title early saves progress. **Settings → Accounts → Trakt** shows when Trakt confirms a viewing. Completed viewings are queued on disk and sync automatically when connected, including after relaunch or reconnecting. History refreshes in the background.
 
-### Playback diagnostics and dependencies
+## Playback diagnostics
 
 Choose **Help → Export Playback Diagnostics…** to save a JSON report of the current playback session and the most recent playback failure. The report includes selected technical measurements and categorized log signals. The export omits movie titles, paths, server addresses, device identities, credentials, and raw log messages. **Help → Export Redacted Crash Summary…** creates a separate local JSON summary from a Mavlo macOS .ips report you select. Review the saved file before sharing it.
-
-Validate a signed, mounted app before publishing. The verifier checks the dependency closure and runs the bundled helpers after relocating the app.
-
-```sh
-python3 tools/verify_release_bundle.py "/Volumes/Mavlo/Mavlo.app"
-```
-
-The standalone DMG build generates `Contents/Resources/DependencyNotices/manifest.json` inside Mavlo.app. It records the bundled libraries and helpers, installed version or commit, original binary SHA-256, upstream source links, available installed license notices, and the mpv HDMI patch. Packages marked `review_required` need additional notice review before distribution. The current local helper build enables GPL components and version 3 licensing. The release review tracks the project license, corresponding sources and build inputs, and permissions for bundled assets. [FFmpeg licensing guidance](https://ffmpeg.org/legal.html)
-
-### Companion prototype
-
-[The Mavlo Companion prototype](Companion/README.md) builds for Apple TV, iPad, and iPhone using SwiftUI and AVKit. The prototype opens direct HTTPS media and HLS streams and resumes finite videos on the device. The Mac library and HDMI features continue to use their existing native implementation. The [provider extension evaluation](Companion/PROVIDER_EXTENSIONS.md) records contracts for future subtitle and metadata integrations.
 
 ## Credits
 

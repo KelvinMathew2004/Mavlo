@@ -1,8 +1,8 @@
-# Cloud storage evaluation
+# Cloud storage setup
 
 Use Finder folders, WebDAV, or the direct folder adapters in **Settings → Library**.
 
-## What works with the current library
+## Supported connections
 
 | Source | Library path | Offline availability |
 | --- | --- | --- |
@@ -29,9 +29,3 @@ In **Settings → Library**, add Google Drive, Dropbox, or OneDrive with a folde
 Mavlo stores access tokens in Keychain. Replace expired tokens by editing the source. The original account must match before listing or downloading. To use a different account, create a separate source. Library backups carry folder references and the account fingerprint, so restored sources need credentials again. OneDrive obtains a fresh, preauthenticated HTTPS download URL at transfer time. Downloads resume when the provider returns a compatible byte range and validator. A changed download URL or absent validator can require restarting the file. [Google Drive downloads](https://developers.google.com/workspace/drive/api/guides/manage-downloads) [Microsoft Graph downloads](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content)
 
 The caption download action looks for matching SRT, ASS, SSA and VTT files alongside the video. Provider-managed Finder downloads continue to work with local playback.
-
-## Verification
-
-Run `bash Tests/run-server-compatibility.sh` after building libmpv. The cloud cases scan a locally materialized directory through the production library scanner, then use the production WebDAV client against a loopback server to test authenticated listing, rejected credentials, account isolation, persistent catalogue entries, matching sidecar subtitles, a byte range, and pause/relaunch/resume with a rotated app password. The production download engine verifies the resulting original bytes. The media bytes are synthetic fixtures. No commercial provider accounts, Finder placeholder hydration, or video decoding were exercised.
-
-The direct adapter fixtures check pagination, stable media IDs, account mismatch rejection, matching sidecars, and the provider-specific original download request. Browser sign-in, automatic token renewal, and live accounts remain release checks.

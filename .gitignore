@@ -12,3 +12,7 @@ dist/
 *.dmg
 *.provisionprofile
 /release.entitlements
+# Local planning and internal development notes
+/AUDIT.md
+/ROADMAP.md
+/Companion/PROVIDER_EXTENSIONS.md
