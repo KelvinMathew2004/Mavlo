@@ -16,6 +16,9 @@ def verify_linkage(app):
     contents = app / "Contents"
     framework_dir = contents / "Frameworks"
     roots = [contents / "MacOS/Mavlo", contents / "Helpers/ffmpeg", contents / "Helpers/ffprobe"]
+    direct_stream = contents / "Helpers/mavlo-direct-stream"
+    if direct_stream.is_file():
+        roots.append(direct_stream)
     pending = [(binary, binary) for binary in roots]
     checked = set()
     while pending:
@@ -65,6 +68,9 @@ def verify_relocation(app):
         ], env=environment, timeout=30, text=True)
         if result.strip() != "h264,128,72":
             raise ValueError(f"Unexpected output from relocated fixture: {result.strip()}")
+        direct_stream = helpers / "mavlo-direct-stream"
+        if direct_stream.is_file():
+            subprocess.run([str(direct_stream)], stdin=subprocess.DEVNULL, env=environment, check=True, timeout=10)
         subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(relocated)], check=True)
 
 

@@ -27,6 +27,12 @@ cp "$source_dir/build/libmpv.2.dylib" "$app/Frameworks/"
 if [ -d assets/avatars ]; then mkdir -p "$app/Resources/Avatars" && cp -f assets/avatars/*.png "$app/Resources/Avatars/" 2>/dev/null || true; fi
 
 codesign --force --sign "$identity" "$app/Frameworks/libmpv.2.dylib"
+bash DirectStream/build.sh "$app/Helpers/mavlo-direct-stream" "$app/Resources/DirectStreamNotices"
+if [ "$identity" = "-" ]; then
+    codesign --force --sign - "$app/Helpers/mavlo-direct-stream"
+else
+    codesign --force --options runtime --timestamp --sign "$identity" "$app/Helpers/mavlo-direct-stream"
+fi
 xcrun actool Mavlo.icon Ratings.xcassets --compile "$app/Resources" --app-icon Mavlo --platform macosx --minimum-deployment-target 27.0 --target-device mac --output-partial-info-plist "$stage/icon.plist"
 clang -fobjc-arc -DGL_SILENCE_DEPRECATION -I"$source_dir/include" -c MovieView.m -o "$stage/MovieView.o"
 swiftc -swift-version 5 -enable-bare-slash-regex -module-cache-path "$CLANG_MODULE_CACHE_PATH" -parse-as-library *.swift \

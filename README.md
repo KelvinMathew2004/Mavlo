@@ -179,7 +179,17 @@ The library and playback controls expose labels, selection and watch progress to
 
 ## Share a Movie From Your Mac
 
-1. Open a local movie and choose **Playback → Share Movie**. Select the network, start sharing, and copy the invite.
+### Direct SharePlay over the internet
+
+On the host Mac, open a local movie and choose **Playback → Share Original via SharePlay**. Guests who have Mavlo installed join from the normal SharePlay invitation. The app attempts a direct encrypted peer connection and opens the same original movie on the guest Mac. The guest follows the host's playback and can select the original embedded audio and subtitle tracks.
+
+This mode uses [free STUN discovery](https://developers.cloudflare.com/realtime/turn/faq/) and has no relay fallback. Some NAT and firewall combinations prevent a direct connection. The host's upload speed must sustain the original bitrate. Closing the host movie or choosing **Stop Sharing Original Movie** ends the session.
+
+Run `bash Tests/run-direct-movie-share-fixture.sh` for a two-process WebRTC playback check through libmpv. Add `--loopback-test` to test without the internet discovery service. A FaceTime join with two Apple Accounts is a separate device check.
+
+### Local address sharing
+
+1. Open a local movie and choose **Playback → Share on Local Network**. Select the network, start sharing, and copy the invite.
 2. On the other Mac, open the invite in Mavlo or paste it into **File → Join Shared Movie**. The guest follows the host’s play, pause, seek, and speed changes.
 3. Stop sharing in the same panel or close the movie to revoke the invite.
 
@@ -206,7 +216,7 @@ Tested on Apple Silicon with Xcode and [Homebrew](https://brew.sh/).
 ```sh
 git clone https://github.com/KelvinMathew2004/Mavlo.git
 cd Mavlo
-brew install mpv ffmpeg meson ninja pkgconf luajit
+brew install mpv ffmpeg meson ninja pkgconf luajit go
 bash build.sh
 open Mavlo.app
 ```

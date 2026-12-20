@@ -3658,6 +3658,9 @@ final class Playback: ObservableObject {
     let movieStreamHost = MovieStreamHost()
     @Published var movieStreamHostSheetOpen = false
     var allowsMovieStreamHosting = false
+    var isDirectMovieShareGuest = false
+    var startOriginalMovieShare: (() -> Void)?
+    var stopOriginalMovieShare: (() -> Void)?
     private var movieStreamGuestTask: Task<Void, Never>?
     private var movieStreamInitialPosition: Double?
 
@@ -6224,6 +6227,10 @@ final class Playback: ObservableObject {
         }
     }
 
+    var directMovieSample: MovieStreamState? {
+        canHostMovieStream && !finished ? movieStreamState : nil
+    }
+
     private var movieStreamState: MovieStreamState {
         MovieStreamState(title: String((match?.title ?? match?.name ?? film.title).prefix(200)),
                          time: max(0, time), paused: paused, speed: speed)
@@ -8308,7 +8315,7 @@ final class Playback: ObservableObject {
         surface.send(["set", "sub-speed", "1"])
     }
 
-    private func showSyncStatus(_ text: String) {
+    func showSyncStatus(_ text: String) {
         statusTask?.cancel()
         syncStatus = text
         statusTask = Task { [weak self] in
@@ -8784,6 +8791,7 @@ final class Playback: ObservableObject {
         movieStreamGuestTask?.cancel()
         movieStreamGuestTask = nil
         movieStreamHost.stop()
+        stopOriginalMovieShare?()
         watchParty.stopDiscovery()
         watchParty.leave()
         couchRemote.stop()
@@ -11604,10 +11612,13 @@ struct Screening: View {
                 })
             }
             if player.canHostMovieStream {
-                partyEntries.insert(.item("Share Movie…", symbol: "play.rectangle.on.rectangle") {
-                    player.movieStreamHostSheetOpen = true
+                partyEntries.insert(.item("Share Original via SharePlay…", symbol: "shareplay") {
+                    player.startOriginalMovieShare?()
                 }, at: 0)
-                partyEntries.insert(.separator, at: 1)
+                partyEntries.insert(.item("Share on Local Network…", symbol: "play.rectangle.on.rectangle") {
+                    player.movieStreamHostSheetOpen = true
+                }, at: 1)
+                partyEntries.insert(.separator, at: 2)
             }
             return partyEntries
         default:

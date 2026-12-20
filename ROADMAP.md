@@ -84,7 +84,8 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Refine the existing couch remote with clearer session status and accessible controls.
 - [ ] Verify couch remote controls and accessibility on a physical iPhone.
 - [x] Stream a selected movie directly from one Mac to another with a revocable invite and host-led playback.
-- [ ] Verify two-Mac movie sharing over Wi-Fi and a private VPN. Evaluate a bandwidth-limited stream and remote setup that needs no existing VPN.
+- [x] Use SharePlay invitations to negotiate a direct internet stream with free STUN discovery and no relay fallback.
+- [ ] Verify a native FaceTime join and playback with two Apple Accounts on separate networks. Evaluate an optional bandwidth-limited stream.
 - [x] [Prototype a native Apple TV companion and evaluate the shared iPad and iPhone app](Companion/README.md).
 - [ ] Verify the Apple TV companion on tvOS hardware and expand the shared catalogue and media capabilities.
 - [x] [Evaluate extension boundaries for subtitle and metadata providers](Companion/PROVIDER_EXTENSIONS.md).

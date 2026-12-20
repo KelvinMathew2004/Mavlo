@@ -6420,6 +6420,7 @@ final class MavloAppDelegate: NSObject, NSApplicationDelegate {
                 win.endSheet(sheet)
             }
         }
+        Self.sharedLibrary?.directMovieSharePlay.stop()
         Self.sharedLibrary?.playback?.close()
         DockLiquidIcon.clear()
         return .terminateNow
@@ -6538,6 +6539,7 @@ struct Mavlo: App {
             .background(WindowTitleHider().allowsHitTesting(false))
             .task {
                 MavloAppDelegate.sharedLibrary = library
+                library.listenForDirectMovieShares()
                 try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
                 if !library.initialScanDone { library.scan() }
             }

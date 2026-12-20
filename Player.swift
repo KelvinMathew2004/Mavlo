@@ -195,6 +195,8 @@ enum AutomaticDeviceEnvironment {
 
 @MainActor
 final class Library: ObservableObject {
+    let directMovieSharePlay = DirectMovieSharePlay()
+
     @Published var films = [Film]() { didSet { cachedMovieVersionGroups = nil } }
     @Published var initialScanDone = false
     @Published var selected: Film?
@@ -1048,22 +1050,61 @@ final class Library: ObservableObject {
         }
     }
 
-    func joinMovieStream(_ invite: MovieStreamInvite) async throws {
-        guard !playing else { throw MovieStreamGuest.ConnectionError.unavailable }
+    func listenForDirectMovieShares() {
+        directMovieSharePlay.onPlay = { [weak self] invite in
+            guard let self else { return }
+            try await self.joinMovieStream(invite, viaSharePlay: true)
+        }
+        directMovieSharePlay.onGuestEnd = { [weak self] in
+            if let player = self?.playback, player.isDirectMovieShareGuest { player.close() }
+        }
+        directMovieSharePlay.onStatus = { [weak self] message in
+            self?.playback?.showSyncStatus(message)
+            self?.objectWillChange.send()
+        }
+        directMovieSharePlay.listen()
+    }
+
+    func startDirectMovieShare() {
+        guard let player = playback, player.directMovieSample != nil else { return }
+        listenForDirectMovieShares()
+        Task { [weak self, weak player] in
+            guard let self, let player, self.playback === player else { return }
+            do {
+                try await self.directMovieSharePlay.start(file: player.film.url) { [weak player] in player?.directMovieSample }
+            } catch {
+                NSApp.presentError(error)
+            }
+            self.objectWillChange.send()
+        }
+    }
+
+    func stopDirectMovieShare() {
+        directMovieSharePlay.stop()
+        objectWillChange.send()
+    }
+
+    func joinMovieStream(_ invite: MovieStreamInvite, viaSharePlay: Bool = false) async throws {
+        guard viaSharePlay || !playing else { throw MovieStreamGuest.ConnectionError.unavailable }
         let viewer = activeProfileID
         let guest = MovieStreamGuest(invite: invite)
         let initial = try await guest.connect()
-        guard !Task.isCancelled, !playing, activeProfileID == viewer else { return }
-        let film = Film(remoteURL: invite.mediaURL, title: initial.state.title, sourceName: "Movie Share")
+        guard !Task.isCancelled, (viaSharePlay || !playing), activeProfileID == viewer else {
+            throw MovieStreamGuest.ConnectionError.unavailable
+        }
+        let film = Film(remoteURL: invite.mediaURL, title: initial.state.title, sourceName: viaSharePlay ? "Original Movie SharePlay" : "Movie Share")
         guard isAllowedForActiveProfile(film) else { throw MovieStreamGuest.ConnectionError.unavailable }
+        if viaSharePlay { playback?.close() }
         barPreloader?.cancel()
-        let session = Playback(film: film, offset: 0, subtitle: nil) { [weak self] event, _ in
+        let player = Playback(film: film, offset: 0, subtitle: nil) { [weak self] event, _ in
             guard let self, ["end", "stop", "error", "cancel"].contains(event) else { return }
             self.playback = nil
+            if viaSharePlay { self.directMovieSharePlay.guestPlaybackClosed() }
             if event == "error" { NSApp.presentError(MovieStreamGuest.ConnectionError.unavailable) }
         }
-        session.followMovieStream(guest, initialPosition: initial.state.position(estimatedLatency: initial.latency))
-        playback = session
+        player.isDirectMovieShareGuest = viaSharePlay
+        player.followMovieStream(guest, initialPosition: initial.state.position(estimatedLatency: initial.latency))
+        playback = player
     }
 
     func playStream(url: URL, title: String = "") {
@@ -2160,5 +2201,9 @@ final class Library: ObservableObject {
             }
         }
         playback?.allowsMovieStreamHosting = activeProfileID == "default" && !isPrivate(film)
+        playback?.startOriginalMovieShare = { [weak self] in self?.startDirectMovieShare() }
+        playback?.stopOriginalMovieShare = { [weak self] in
+            if self?.directMovieSharePlay.hosting == true { self?.stopDirectMovieShare() }
+        }
     }
 }

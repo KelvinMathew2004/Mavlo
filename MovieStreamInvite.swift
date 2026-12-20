@@ -10,8 +10,16 @@ struct MovieStreamInvite: Equatable, Sendable {
                                        "m2ts", "mpg", "mpeg", "wmv", "asf", "flv", "ogv", "mxf"]
 
     init?(host: String, port: UInt16, token: String, format: String) {
+        self.init(host: host, port: port, token: token, format: format, loopback: false)
+    }
+
+    static func directPlayer(port: UInt16, token: String, format: String) -> Self? {
+        Self(host: "127.0.0.1", port: port, token: token, format: format, loopback: true)
+    }
+
+    private init?(host: String, port: UInt16, token: String, format: String, loopback: Bool) {
         let digits = CharacterSet(charactersIn: "0123456789abcdef")
-        guard Self.supportsAddress(host), port > 0,
+        guard (loopback ? host == "127.0.0.1" : Self.supportsAddress(host)), port > 0,
               token.utf8.count == 64, token.unicodeScalars.allSatisfy(digits.contains),
               Self.formats.contains(format) else { return nil }
         self.host = host
