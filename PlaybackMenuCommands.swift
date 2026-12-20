@@ -29,6 +29,8 @@ struct PlaybackMenuCommands: Commands {
             Button("Take Screenshot") { library.playback?.takeScreenshot() }.disabled(!library.playing)
             Button("Export Current Media…", action: showExport)
                 .disabled(library.playback?.film.url.isFileURL != true)
+            Button("Share Movie…") { library.playback?.movieStreamHostSheetOpen = true }
+                .disabled(library.playback?.canHostMovieStream != true)
             Button("Playback Info") { library.playback?.toggleSpecs() }.disabled(!library.playing)
             Divider()
             Button("Play Next in Queue", action: library.playNextInQueue)

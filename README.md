@@ -177,6 +177,16 @@ During playback, open **More Playback Controls → Customize Playback Controls**
 
 The library and playback controls expose labels, selection and watch progress to VoiceOver. Sliders and the playback timeline support accessible adjustment and keyboard focus. Enable **Settings → Controls → Keep Playback Controls Visible** if you prefer the HUD to stay onscreen. Mavlo respects macOS Reduce Motion, Increase Contrast and Reduce Transparency preferences in the library and main playback controls.
 
+## Share a Movie From Your Mac
+
+1. Open a local movie and choose **Playback → Share Movie**. Select the network, start sharing, and copy the invite.
+2. On the other Mac, open the invite in Mavlo or paste it into **File → Join Shared Movie**. The guest follows the host’s play, pause, seek, and speed changes.
+3. Stop sharing in the same panel or close the movie to revoke the invite.
+
+Both Macs need Mavlo. The movie streams straight from the host as its original file, with its embedded audio and subtitles. Playback quality depends on the host’s upload speed and the guest’s connection. Share Movie uses plain HTTP on the local network. For another home, connect the Macs through a private VPN such as Tailscale, give the guest access to the host Mac, and choose the VPN address in the share panel. [Tailscale device sharing](https://tailscale.com/docs/features/sharing)
+
+Run `bash Tests/run-movie-stream-fixture.sh` on a Mac with a private IPv4 address. The fixture verifies original bytes, playback-state updates, range seeks, invitation scope and revocation, plus decoding and seeking through Mavlo’s libmpv build. A second Mac is needed to verify live Wi-Fi and VPN sessions.
+
 ## Optional Services
 
 Configure any of these in **Mavlo → Settings (⌘,) → Accounts**:

@@ -3655,6 +3655,19 @@ final class Playback: ObservableObject {
     let airPlay = AirPlayVideoEngine()
     let nativeHDR = NativeAppleHDREngine()
     let watchParty = WatchPartySession()
+    let movieStreamHost = MovieStreamHost()
+    @Published var movieStreamHostSheetOpen = false
+    var allowsMovieStreamHosting = false
+    private var movieStreamGuestTask: Task<Void, Never>?
+    private var movieStreamInitialPosition: Double?
+
+    var canHostMovieStream: Bool {
+        allowsMovieStreamHosting && film.url.isFileURL && film.offlineDownloadID == nil &&
+            MovieStreamInvite.formats.contains(film.url.pathExtension.lowercased()) &&
+            !film.isBluRayDisc && !film.isDVDDisc && !isBluRayISOFile && !isDVDISOFile &&
+            !film.isProtected(from: Set(defaults.stringArray(forKey: "privateFolders") ?? []))
+    }
+
     let couchRemote = CouchRemoteServer()
     let chromecast = ChromecastEngine()
     let dlna = DLNACastEngine()
@@ -5017,6 +5030,14 @@ final class Playback: ObservableObject {
                 options["start"] = "\(offset)%"
             }
         }
+        if let movieStreamInitialPosition {
+            options["pause"] = "yes"
+            options["start"] = String(format: "%.3f", movieStreamInitialPosition)
+            options["ytdl"] = "no"
+            options["access-references"] = "no"
+            options["autoload-files"] = "no"
+            options["log-file"] = nil
+        }
         if hideSubs { options["sid"] = "no" }
         if isAudioSyncTest {
             options["loop-file"] = "inf"
@@ -5196,6 +5217,10 @@ final class Playback: ObservableObject {
 
         while !Task.isCancelled && !finished {
             tick()
+            if movieStreamHost.invite != nil || movieStreamHost.starting {
+                if canHostMovieStream { movieStreamHost.publish(movieStreamState) }
+                else { movieStreamHost.stop() }
+            }
             try? await Task.sleep(for: .milliseconds(120))
         }
     }
@@ -5558,7 +5583,7 @@ final class Playback: ObservableObject {
         }
     }
 
-    func setSpeed(_ value: Double) {
+    func setSpeed(_ value: Double, announce: Bool = true) {
         let wasNormal = abs(speed - 1.0) < 0.01
         let clamped = max(0.5, min(2.5, (value * 20).rounded() / 20))
         speed = clamped
@@ -5575,8 +5600,10 @@ final class Playback: ObservableObject {
             updateSpatialAudioState()
             updateNativeAppleHDREngine()
         }
-        watchParty.broadcastLocalAction(time: time, paused: paused, speed: clamped)
-        showSyncStatus(String(format: "Speed %.2g×", clamped))
+        if announce {
+            watchParty.broadcastLocalAction(time: time, paused: paused, speed: clamped)
+            showSyncStatus(String(format: "Speed %.2g×", clamped))
+        }
     }
 
     func setVolume(_ value: Double) {
@@ -6193,6 +6220,51 @@ final class Playback: ObservableObject {
                         self.showSyncStatus("Could not save synced .srt")
                     }
                 }
+            }
+        }
+    }
+
+    private var movieStreamState: MovieStreamState {
+        MovieStreamState(title: String((match?.title ?? match?.name ?? film.title).prefix(200)),
+                         time: max(0, time), paused: paused, speed: speed)
+    }
+
+    func startMovieStream(address: String) async {
+        guard canHostMovieStream, !finished else { return }
+        await movieStreamHost.start(file: film.url, address: address, state: movieStreamState)
+    }
+
+    func followMovieStream(_ guest: MovieStreamGuest, initialPosition: Double) {
+        movieStreamInitialPosition = initialPosition
+        movieStreamGuestTask?.cancel()
+        movieStreamGuestTask = Task { [weak self] in
+            var hadConnection = true
+            var lastSeek = -Double.infinity
+            while !Task.isCancelled {
+                do {
+                    let sample = try await guest.connect()
+                    guard let self, !self.finished, !Task.isCancelled else { return }
+                    if self.ready {
+                        if !hadConnection { self.showSyncStatus("Reconnected to movie share") }
+                        let target = min(max(0, self.duration - 0.1), sample.state.position(estimatedLatency: sample.latency))
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let drift = abs(self.time - target)
+                        if self.duration > 0, drift > (sample.state.paused ? 0.35 : 1.5),
+                           now - lastSeek > 2 {
+                            self.seek(to: target)
+                            lastSeek = now
+                        }
+                        if abs(self.speed - sample.state.speed) > 0.025 { self.setSpeed(sample.state.speed, announce: false) }
+                        if self.paused != sample.state.paused { self.setPausedState(sample.state.paused) }
+                    }
+                    hadConnection = true
+                } catch {
+                    guard let self, !self.finished, !Task.isCancelled else { return }
+                    if hadConnection { self.showSyncStatus("Movie share disconnected · retrying") }
+                    if self.ready && !self.paused { self.setPausedState(true) }
+                    hadConnection = false
+                }
+                try? await Task.sleep(for: .milliseconds(hadConnection ? 800 : 2200))
             }
         }
     }
@@ -8709,6 +8781,9 @@ final class Playback: ObservableObject {
         stingerDismissTask?.cancel()
         monoRepairTask?.cancel()
         gameController.detach()
+        movieStreamGuestTask?.cancel()
+        movieStreamGuestTask = nil
+        movieStreamHost.stop()
         watchParty.stopDiscovery()
         watchParty.leave()
         couchRemote.stop()
@@ -11528,6 +11603,12 @@ struct Screening: View {
                     joinPartyOpen = true
                 })
             }
+            if player.canHostMovieStream {
+                partyEntries.insert(.item("Share Movie…", symbol: "play.rectangle.on.rectangle") {
+                    player.movieStreamHostSheetOpen = true
+                }, at: 0)
+                partyEntries.insert(.separator, at: 1)
+            }
             return partyEntries
         default:
             return [.item(item.label, symbol: toolbarSymbol(item)) { performToolbarItem(item) }]
@@ -11768,6 +11849,12 @@ struct Screening: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Open the same video on both Macs and enter the host's local or Tailscale IP:Port.")
+        }
+        .sheet(isPresented: $player.movieStreamHostSheetOpen) {
+            MovieStreamHostView(host: player.movieStreamHost) { address in
+                await player.startMovieStream(address: address)
+            }
+            .tint(.orange)
         }
         .sheet(isPresented: $customizeHUDOpen, onDismiss: showHUD) {
             PlaybackHUDSettings().tint(.orange)

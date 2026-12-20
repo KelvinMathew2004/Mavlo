@@ -6487,6 +6487,9 @@ struct Mavlo: App {
     @State private var theaterOfferOpen = false
     @State private var theaterSetupOpen = false
     @State private var openURLSheetOpen = false
+    @State private var joinMovieStreamInput = ""
+    @State private var joinMovieStreamOpen = false
+
     @State private var streamURLInput = ""
     @State private var playbackQueueOpen = false
     @State private var playbackJumpOpen = false
@@ -6591,10 +6594,21 @@ struct Mavlo: App {
             }
             .onOpenURL { url in
                 if url.isFileURL { library.openDropped(urls: [url]) }
-                else if url.scheme?.lowercased() == "mavlo" { library.openDeepLink(url: url) }
+                else if url.scheme?.lowercased() == "mavlo" {
+                    if url.host == "movie-stream" { prepareMovieStreamInvite(url.absoluteString) }
+                    else { library.openDeepLink(url: url) }
+                }
                 else { library.playStream(url: url) }
             }
             .dropDestination(for: URL.self) { urls, _ in library.openDropped(urls: urls); return !urls.isEmpty }
+            .alert("Paste Movie Invite", isPresented: $joinMovieStreamOpen) {
+                TextField("Mavlo invite link", text: $joinMovieStreamInput)
+                Button("Continue") {
+                    prepareMovieStreamInvite(joinMovieStreamInput)
+                    joinMovieStreamInput = ""
+                }
+                Button("Cancel", role: .cancel) { joinMovieStreamInput = "" }
+            }
             .alert("Open Stream or Video URL", isPresented: $openURLSheetOpen) {
                 TextField("https://… (Direct stream, HLS, or YouTube)", text: $streamURLInput)
                 Button("Play") {
@@ -6648,6 +6662,7 @@ struct Mavlo: App {
                 Button("Open Files…") { openPlaybackFiles() }.keyboardShortcut("o", modifiers: .command)
                 Button("Add Movies or Folders…") { library.browse() }.keyboardShortcut("o", modifiers: [.command, .shift])
                 Button("Open Stream or URL…") { openURLSheetOpen = true }.keyboardShortcut("u", modifiers: .command)
+                Button("Join Shared Movie…") { joinMovieStreamOpen = true }.disabled(library.playing)
                 Button("Rescan Library") { library.scan() }.keyboardShortcut("r", modifiers: .command)
                 if !library.privateFolders.isEmpty {
                     Button("Lock Private Folders") { library.panicLockPrivateFolders() }
@@ -6656,5 +6671,31 @@ struct Mavlo: App {
             }
         }
         Settings { Preferences(library: library, trakt: library.trakt) }
+    }
+
+    private func prepareMovieStreamInvite(_ text: String) {
+        guard !library.playing else {
+            NSApp.presentError(MovieStreamGuest.ConnectionError.unavailable)
+            return
+        }
+        guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let invite = MovieStreamInvite(url: url) else {
+            let alert = NSAlert()
+            alert.messageText = "Invalid Movie Invite"
+            alert.informativeText = "Ask the host to copy a fresh invite from Share Movie."
+            alert.runModal()
+            return
+        }
+        Task { @MainActor in
+            await Task.yield()
+            let alert = NSAlert()
+            alert.messageText = "Join Shared Movie?"
+            alert.informativeText = "Connect to the Mac at \(invite.host) and follow the host’s playback."
+            alert.addButton(withTitle: "Join")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            do { try await library.joinMovieStream(invite) }
+            catch { NSApp.presentError(MovieStreamGuest.ConnectionError.unavailable) }
+        }
     }
 }

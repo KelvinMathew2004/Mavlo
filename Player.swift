@@ -1048,6 +1048,24 @@ final class Library: ObservableObject {
         }
     }
 
+    func joinMovieStream(_ invite: MovieStreamInvite) async throws {
+        guard !playing else { throw MovieStreamGuest.ConnectionError.unavailable }
+        let viewer = activeProfileID
+        let guest = MovieStreamGuest(invite: invite)
+        let initial = try await guest.connect()
+        guard !Task.isCancelled, !playing, activeProfileID == viewer else { return }
+        let film = Film(remoteURL: invite.mediaURL, title: initial.state.title, sourceName: "Movie Share")
+        guard isAllowedForActiveProfile(film) else { throw MovieStreamGuest.ConnectionError.unavailable }
+        barPreloader?.cancel()
+        let session = Playback(film: film, offset: 0, subtitle: nil) { [weak self] event, _ in
+            guard let self, ["end", "stop", "error", "cancel"].contains(event) else { return }
+            self.playback = nil
+            if event == "error" { NSApp.presentError(MovieStreamGuest.ConnectionError.unavailable) }
+        }
+        session.followMovieStream(guest, initialPosition: initial.state.position(estimatedLatency: initial.latency))
+        playback = session
+    }
+
     func playStream(url: URL, title: String = "") {
         let film = Film(remoteURL: url, title: title.isEmpty ? url.lastPathComponent : title, sourceName: "Stream")
         if !films.contains(film) {
@@ -2141,5 +2159,6 @@ final class Library: ObservableObject {
                 }
             }
         }
+        playback?.allowsMovieStreamHosting = activeProfileID == "default" && !isPrivate(film)
     }
 }

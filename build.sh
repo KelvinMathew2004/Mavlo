@@ -43,6 +43,7 @@ cat > "$app/Info.plist" <<'PLIST'
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>NSDownloadsFolderUsageDescription</key><string>Mavlo reads your movie library and subtitle files in Downloads.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Mavlo transcribes movie audio offline on your Mac to generate subtitles.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Mavlo uses your local network to share a movie, connect to media servers, and find playback devices.</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleURLTypes</key>
 <array>
