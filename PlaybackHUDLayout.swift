@@ -11,7 +11,7 @@ enum PlaybackHUDZone: String, CaseIterable, Identifiable, Codable {
         case .tools: return "Top Row"
         }
     }
-    var limit: Int { self == .tools ? 5 : 4 }
+    var limit: Int { self == .tools ? 10 : 4 }
 }
 
 enum PlaybackHUDItem: String, CaseIterable, Identifiable, Codable {
@@ -84,7 +84,8 @@ enum PlaybackHUDItem: String, CaseIterable, Identifiable, Codable {
 
     var zones: [PlaybackHUDZone] {
         switch self {
-        case .volume, .audio, .subtitles, .previousChapter, .backTen, .forwardTen, .nextChapter,
+        case .backTen, .forwardTen: return []
+        case .volume, .audio, .subtitles, .previousChapter, .nextChapter,
              .picture, .fill, .pictureInPicture, .fullScreen: return [.leading, .trailing]
         default: return [.tools]
         }
@@ -94,15 +95,15 @@ enum PlaybackHUDItem: String, CaseIterable, Identifiable, Codable {
 struct PlaybackHUDLayout: Codable, Equatable {
     static let storageKey = "playbackHUDLayout"
     static let standard = Self(
-        leading: [.volume, .audio, .subtitles, .backTen],
-        trailing: [.forwardTen, .picture, .pictureInPicture, .fullScreen],
+        leading: [.volume, .audio, .subtitles],
+        trailing: [.picture, .pictureInPicture, .fullScreen],
         tools: [.pin, .dialogue, .airPlay, .info, .screenshot]
     )
 
     static let inlineVolumeMinimumWidth = 224.0
 
     static func sideWidth(for totalWidth: Double) -> Double {
-        max(0, (totalWidth - 54) / 2)
+        max(0, (totalWidth - 130) / 2)
     }
 
     private(set) var leading: [PlaybackHUDItem]
@@ -116,15 +117,17 @@ struct PlaybackHUDLayout: Codable, Equatable {
     }
 
     init(data: Data) {
-        guard data.count <= 4096, let decoded = try? JSONDecoder().decode(Self.self, from: data),
-              decoded.isValid else { self = .standard; return }
+        guard data.count <= 4096, var decoded = try? JSONDecoder().decode(Self.self, from: data) else { self = .standard; return }
+        decoded.leading.removeAll { $0 == .backTen || $0 == .forwardTen }
+        decoded.trailing.removeAll { $0 == .backTen || $0 == .forwardTen }
+        guard decoded.isValid else { self = .standard; return }
         self = decoded
     }
 
     var data: Data { (try? JSONEncoder().encode(self)) ?? Data() }
     var hidden: [PlaybackHUDItem] {
         let shown = Set(leading + trailing + tools)
-        return PlaybackHUDItem.allCases.filter { !shown.contains($0) }
+        return PlaybackHUDItem.allCases.filter { !$0.zones.isEmpty && !shown.contains($0) }
     }
 
     private var isValid: Bool {

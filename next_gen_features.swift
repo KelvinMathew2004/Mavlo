@@ -1356,11 +1356,48 @@ enum GraphicEQStore {
 // MARK: - 11. On-the-Fly SDH Caption Cleaner (Edge-Case Safe)
 
 enum SDHSubtitleCleaner {
+    private static let musicSymbols = CharacterSet(charactersIn: "♪♫♬♩♭♯🎵🎶")
+
+    private static func stripMarkup(_ s: String) -> String {
+        s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+         .replacingOccurrences(of: #"\{[^}]+\}"#, with: "", options: .regularExpression)
+         .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isPureMusicCue(_ plain: String) -> Bool {
+        let t = plain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return false }
+        if t.rangeOfCharacter(from: musicSymbols) != nil { return true }
+        // European / Netflix SDH lyrics wrapped in # ... # or * ... *
+        if (t.hasPrefix("#") && t.hasSuffix("#") && t.count >= 2)
+            || (t.hasPrefix("# ") || t.hasSuffix(" #")) {
+            return true
+        }
+        // Standalone descriptive music cues (e.g. "Upbeat music playing", "Instrumental", "Theme song")
+        let lower = t.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " -–—•·.,:;!\"'"))
+        let exactMusicCue = #"^((soft|slow|upbeat|dramatic|ominous|tense|gentle|lively|rock|pop|classical|piano|guitar|orchestral|instrumental|background|theme|opening|closing|ending|sad|happy|suspenseful|eerie|mysterious|romantic|cheery|jazzy|electronic|folk|country|hip[- ]hop|rap|metal|choral|vocal|synth|ambient|somber|melancholy|emotional|energetic|faint|distant|muffled|loud|triumphant|heroic|dark|light|playful|whimsical|haunting|soothing|rhythmic|funky|groovy|acoustic|blues|jazz|opera|chimes?|bells?|singing|humming|whistling)\s+){0,3}(music|song|melody|tune|singing|lyrics|score|instrumental|theme|choir|chorus|vocals?|humming|whistling|ballad|lullaby|jingle|beat|rhythm)(\s+(plays?|playing|continues?|fades?|swells?|builds?|stops?|ends?|resumes?|in\s+background|over\s+\w+|on\s+\w+)){0,3}$"#
+        return lower.range(of: exactMusicCue, options: .regularExpression) != nil
+    }
+
     static func clean(_ raw: String, isAss: Bool = false) -> String {
         guard !raw.isEmpty else { return "" }
-        let lines = raw
+
+        var normalized = raw
             .replacingOccurrences(of: "\\N", with: "\n")
             .replacingOccurrences(of: "\\n", with: "\n")
+
+        // If the entire multi-line cue opens and closes with musical notes (e.g. ♪ line1\nline2 ♪), drop it completely.
+        let wholePlain = stripMarkup(normalized)
+        if let first = wholePlain.unicodeScalars.first, let last = wholePlain.unicodeScalars.last,
+           musicSymbols.contains(first) && musicSymbols.contains(last) {
+            return ""
+        }
+
+        // Strip multi-line and single-line [sound cues] and (sound cues) before splitting lines (sparing years like (2024))
+        normalized = normalized.replacingOccurrences(of: #"(?s)\[[^\]]{1,160}\]"#, with: "", options: .regularExpression)
+        normalized = normalized.replacingOccurrences(of: #"(?si)\((?!\s*\d{4}\s*\))(?:[^\)]{1,140})\)"#, with: "", options: .regularExpression)
+
+        let lines = normalized
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map(String.init)
 
@@ -1374,23 +1411,35 @@ enum SDHSubtitleCleaner {
                 line = String(line[line.index(after: close)...])
             }
 
-            // Strip [bracketed sound effects] and standalone (parenthesized cues) while sparing years like (2024)
-            line = line.replacingOccurrences(of: #"(?i)\[[^\]\n]{1,70}\]"#, with: "", options: .regularExpression)
-            line = line.replacingOccurrences(of: #"(?i)\((?!\d{4}\))[a-z][^\)\n]{1,55}\)"#, with: "", options: .regularExpression)
+            let plainLine = stripMarkup(line)
+            if isPureMusicCue(plainLine) {
+                continue
+            }
+
+            // Strip any inline music-note fragments (e.g. "♪ ... ♪" sharing a line with speech)
+            line = line.replacingOccurrences(of: #"[♪♫♬♩🎵🎶][^\n♪♫♬♩🎵🎶]*[♪♫♬♩🎵🎶]?"#, with: "", options: .regularExpression)
             // Strip leading ALL-CAPS speaker prefixes like "JOHN:" or "- SARAH:"
             line = line.replacingOccurrences(of: #"^(\s*[-–—]\s*)?[A-Z][A-Z0-9 .'\-]{1,20}:\s+"#, with: "$1", options: .regularExpression)
+            // Remove empty HTML/ASS formatting pairs left behind after stripping cues
+            line = line.replacingOccurrences(of: #"(?i)<(i|b|u)>\s*</\1>"#, with: "", options: .regularExpression)
             line = line.replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
             line = line.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            // Drop residual music notes or lone punctuation if all text in the line was an SDH sound cue
-            let strippedCheck = line
-                .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
-                .replacingOccurrences(of: #"\{[^}]+\}"#, with: "", options: .regularExpression)
-                .trimmingCharacters(in: CharacterSet(charactersIn: " -–—♪♫•·.,:;!"))
-            if !strippedCheck.isEmpty {
+            let strippedCheck = stripMarkup(line)
+                .trimmingCharacters(in: CharacterSet(charactersIn: " -–—♪♫♬♩🎵🎶#*•·.,:;!()[]"))
+            if !strippedCheck.isEmpty && !isPureMusicCue(strippedCheck) {
                 cleanedLines.append(leadingTags + line)
             }
         }
+
+        // If only a single line remains and it has a dangling leading dialogue dash from a stripped second speaker cue, tidy it.
+        if cleanedLines.count == 1 {
+            let only = cleanedLines[0]
+            if stripMarkup(only).hasPrefix("- ") && raw.contains("\n") {
+                cleanedLines[0] = only.replacingOccurrences(of: #"^((?:\{[^}]+\}|<[^>]+>)*)\s*[-–—]\s+"#, with: "$1", options: .regularExpression)
+            }
+        }
+
         return cleanedLines.joined(separator: isAss ? "\\N" : "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
@@ -1748,6 +1797,7 @@ final class WatchPartySession: ObservableObject {
 final class CouchRemoteServer: ObservableObject {
     struct StateSnapshot: Encodable {
         let title: String
+        var subtitle: String = ""
         let time: Double
         let duration: Double
         let paused: Bool
@@ -1757,6 +1807,80 @@ final class CouchRemoteServer: ObservableObject {
         let subsVisible: Bool
         let bitstream: Bool
         let skipLabel: String
+        var audioTrackID: String = ""
+        var canListen: Bool = false
+        var hasArtwork: Bool = false
+        var artworkVersion: Int = 0
+        var bgColor: String = "#0c0e13"
+        var accentColor: String = "#f2f3f5"
+    }
+
+    struct AudioStreamInfo: Sendable {
+        let mediaPath: String
+        let audioFFIndex: Int?
+        let duration: Double
+        let trackID: String
+    }
+
+    private final class ActiveProcessRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var processes = [ObjectIdentifier: Process]()
+
+        func add(_ proc: Process) {
+            lock.lock()
+            processes[ObjectIdentifier(proc)] = proc
+            lock.unlock()
+        }
+
+        func remove(_ proc: Process) {
+            lock.lock()
+            processes.removeValue(forKey: ObjectIdentifier(proc))
+            lock.unlock()
+        }
+
+        var hasActiveProcesses: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return processes.values.contains { $0.isRunning }
+        }
+
+        func terminateAll() {
+            lock.lock()
+            let active = Array(processes.values)
+            processes.removeAll()
+            lock.unlock()
+            for proc in active where proc.isRunning {
+                proc.terminate()
+            }
+        }
+    }
+
+    private final class StreamCancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var proc: Process?
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func attach(_ process: Process) {
+            lock.lock()
+            proc = process
+            let already = cancelled
+            lock.unlock()
+            if already && process.isRunning { process.terminate() }
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let p = proc
+            lock.unlock()
+            if let p, p.isRunning { p.terminate() }
+        }
     }
 
     @Published private(set) var isRunning = false
@@ -1769,11 +1893,173 @@ final class CouchRemoteServer: ObservableObject {
     private var presenceTask: Task<Void, Never>?
 
     var stateProvider: (() -> StateSnapshot)?
+    var audioStreamProvider: (() -> AudioStreamInfo?)?
     var onCommand: ((String, String?) -> Void)?
+    var onPrivateListeningChanged: ((Bool) -> Void)?
 
     private let queue = DispatchQueue(label: "com.mavlo.couchremote", qos: .userInitiated)
+    private let streamRegistry = ActiveProcessRegistry()
     private var listener: NWListener?
     private var token = ""
+    private var appIconPNG: Data?
+    private var artworkData: Data?
+    private var artworkContentType = "image/jpeg"
+    private(set) var artworkVersion = 0
+    private(set) var paletteBgHex = "#0c0e13"
+    private(set) var paletteAccentHex = "#f2f3f5"
+
+    nonisolated static let ffmpegExecutable: String? = {
+        var candidates = [String]()
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            candidates.append(execDir.deletingLastPathComponent().appendingPathComponent("Helpers/ffmpeg").path)
+            candidates.append(execDir.appendingPathComponent("ffmpeg").path)
+        }
+        candidates.append(contentsOf: [
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/usr/bin/ffmpeg"
+        ])
+        let fm = FileManager.default
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }()
+
+    func setArtwork(data: Data, contentType: String = "image/jpeg") {
+        let palette = Self.extractArtworkPalette(from: data)
+        artworkData = data
+        artworkContentType = contentType
+        paletteBgHex = palette.bg
+        paletteAccentHex = palette.accent
+        artworkVersion &+= 1
+    }
+
+    func clearArtwork() {
+        artworkData = nil
+        paletteBgHex = "#0c0e13"
+        paletteAccentHex = "#f2f3f5"
+    }
+
+    private static func renderLogoPNG(maxEdge: Int = 160) -> Data? {
+        let sourceImage: NSImage? = {
+            if let res = Bundle.main.url(forResource: "Logo", withExtension: "png"),
+               let img = NSImage(contentsOf: res) {
+                return img
+            }
+            if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+                let direct = execDir.deletingLastPathComponent().appendingPathComponent("Resources/Logo.png")
+                if let img = NSImage(contentsOf: direct) { return img }
+            }
+            let cwdLogo = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Logo.png")
+            if let img = NSImage(contentsOf: cwdLogo) { return img }
+            return NSApp.applicationIconImage
+        }()
+        guard let img = sourceImage else { return nil }
+        let srcSize = img.size.width > 0 && img.size.height > 0 ? img.size : NSSize(width: maxEdge, height: maxEdge)
+        let scale = min(CGFloat(maxEdge) / srcSize.width, CGFloat(maxEdge) / srcSize.height)
+        let w = max(1, Int((srcSize.width * scale).rounded()))
+        let h = max(1, Int((srcSize.height * scale).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: w,
+            pixelsHigh: h,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = NSSize(width: w, height: h)
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            ctx.imageInterpolation = .high
+            img.draw(in: NSRect(x: 0, y: 0, width: w, height: h),
+                     from: .zero,
+                     operation: .copy,
+                     fraction: 1.0)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    private static func extractArtworkPalette(from data: Data) -> (bg: String, accent: String) {
+        guard let nsImg = NSImage(data: data),
+              let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return ("#0c0e13", "#f2f3f5")
+        }
+        let w = 24, h = 14
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let ok = pixels.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let cs = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(
+                      data: base, width: w, height: h,
+                      bitsPerComponent: 8, bytesPerRow: w * 4, space: cs,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard ok else { return ("#0c0e13", "#f2f3f5") }
+
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0, sumW = 0.0
+        var bestScore = -1.0
+        var accR = 0.94, accG = 0.95, accB = 0.97
+
+        for i in 0..<(w * h) {
+            let r = Double(pixels[i * 4]) / 255.0
+            let g = Double(pixels[i * 4 + 1]) / 255.0
+            let b = Double(pixels[i * 4 + 2]) / 255.0
+            let mx = max(r, max(g, b))
+            let mn = min(r, min(g, b))
+            let sat = mx > 0.001 ? (mx - mn) / mx : 0.0
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+            let weight = 0.25 + sat * 2.1 * (luma > 0.08 && luma < 0.88 ? 1.0 : 0.25)
+            sumR += r * weight
+            sumG += g * weight
+            sumB += b * weight
+            sumW += weight
+
+            if luma > 0.14 && luma < 0.86 {
+                let score = sat * 1.6 + (0.5 - abs(luma - 0.52)) * 0.45
+                if score > bestScore {
+                    bestScore = score
+                    accR = r; accG = g; accB = b
+                }
+            }
+        }
+
+        let avgR = sumW > 0 ? sumR / sumW : 0.07
+        let avgG = sumW > 0 ? sumG / sumW : 0.08
+        let avgB = sumW > 0 ? sumB / sumW : 0.11
+
+        let avgMax = max(0.001, max(avgR, max(avgG, avgB)))
+        let bgScale = min(0.55, 0.145 / avgMax)
+        let bgR = min(0.19, max(0.04, avgR * bgScale))
+        let bgG = min(0.19, max(0.042, avgG * bgScale))
+        let bgB = min(0.22, max(0.05, avgB * bgScale))
+
+        let accMax = max(0.001, max(accR, max(accG, accB)))
+        let accMin = min(accR, min(accG, accB))
+        let accSat = (accMax - accMin) / accMax
+        let fR: Double, fG: Double, fB: Double
+        if accSat < 0.15 {
+            fR = 0.94; fG = 0.95; fB = 0.97
+        } else {
+            let lift = 0.95 / accMax
+            fR = min(1.0, accR * lift * 0.78 + 0.22)
+            fG = min(1.0, accG * lift * 0.78 + 0.22)
+            fB = min(1.0, accB * lift * 0.78 + 0.22)
+        }
+
+        func hex(_ r: Double, _ g: Double, _ b: Double) -> String {
+            String(format: "#%02x%02x%02x", Int((r * 255).rounded()), Int((g * 255).rounded()), Int((b * 255).rounded()))
+        }
+        return (hex(bgR, bgG, bgB), hex(fR, fG, fB))
+    }
 
     private static func lanIPv4() -> String? {
         var addrList: UnsafeMutablePointer<ifaddrs>?
@@ -1813,6 +2099,9 @@ final class CouchRemoteServer: ObservableObject {
     }
 
     func start() {
+        if appIconPNG == nil {
+            appIconPNG = Self.renderLogoPNG(maxEdge: 160)
+        }
         guard listener == nil else { return }
         guard let ip = Self.lanIPv4() else {
             sessionStatus = "No local network connection"
@@ -1857,6 +2146,8 @@ final class CouchRemoteServer: ObservableObject {
         pairingLimit.reset()
         connectedClients = 0
         sessionStatus = "Remote stopped"
+        streamRegistry.terminateAll()
+        onPrivateListeningChanged?(false)
         token = ""
         listener?.stateUpdateHandler = nil
         listener?.newConnectionHandler = nil
@@ -1865,6 +2156,205 @@ final class CouchRemoteServer: ObservableObject {
         isRunning = false
         urlString = ""
         qrImage = nil
+        clearArtwork()
+    }
+
+    nonisolated private static func buildWAVHeader(pcmBytes: UInt32) -> Data {
+        var h = Data(capacity: 44)
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { h.append(contentsOf: $0) }
+        }
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { h.append(contentsOf: $0) }
+        }
+        h.append(contentsOf: "RIFF".utf8)
+        appendU32(36 &+ pcmBytes)
+        h.append(contentsOf: "WAVE".utf8)
+        h.append(contentsOf: "fmt ".utf8)
+        appendU32(16)       // PCM fmt chunk size
+        appendU16(1)        // PCM format
+        appendU16(2)        // 2 channels (stereo)
+        appendU32(48_000)   // 48 kHz
+        appendU32(192_000)  // 48000 * 2 * 2 bytes/sec
+        appendU16(4)        // block align
+        appendU16(16)       // 16-bit
+        h.append(contentsOf: "data".utf8)
+        appendU32(pcmBytes)
+        return h
+    }
+
+    nonisolated private static func parseRange(_ raw: String?, totalSize: Int64) -> (start: Int64, end: Int64, isPartial: Bool) {
+        guard let raw else { return (0, totalSize - 1, false) }
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard cleaned.hasPrefix("bytes=") else { return (0, totalSize - 1, false) }
+        let spec = String(cleaned.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""
+        let pieces = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard pieces.count == 2 else { return (0, totalSize - 1, false) }
+
+        let sStr = pieces[0].trimmingCharacters(in: .whitespaces)
+        let eStr = pieces[1].trimmingCharacters(in: .whitespaces)
+        var start: Int64 = 0
+        var end: Int64 = totalSize - 1
+        if sStr.isEmpty, let suffixLen = Int64(eStr), suffixLen > 0 {
+            start = max(0, totalSize - suffixLen)
+        } else {
+            start = Int64(sStr) ?? 0
+            if !eStr.isEmpty, let parsedEnd = Int64(eStr) {
+                end = min(totalSize - 1, parsedEnd)
+            }
+        }
+        start = max(0, min(totalSize - 1, start))
+        end = max(start, min(totalSize - 1, end))
+        return (start, end, true)
+    }
+
+    nonisolated private static func streamLosslessWAV(
+        conn: NWConnection,
+        method: String,
+        rangeHeader: String?,
+        fromSec: Double,
+        info: AudioStreamInfo,
+        registry: ActiveProcessRegistry
+    ) {
+        guard let ffmpeg = ffmpegExecutable else {
+            let msg = Data("ffmpeg unavailable".utf8)
+            let hdr = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: \(msg.count)\r\nConnection: close\r\n\r\n"
+            var payload = Data(hdr.utf8)
+            payload.append(msg)
+            conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
+
+        let safeFrom = max(0.0, min(max(0.0, info.duration - 0.5), fromSec))
+        let remainingSec = max(1.0, info.duration - safeFrom)
+        let bytesPerSec = 192_000.0
+        let rawPCMBytes = min(Int64(UInt32.max) - 64, (Int64((remainingSec * bytesPerSec).rounded()) / 4) * 4)
+        let totalSize = 44 + rawPCMBytes
+        let wavHeader = buildWAVHeader(pcmBytes: UInt32(rawPCMBytes))
+        let range = parseRange(rangeHeader, totalSize: totalSize)
+        let contentLen = range.end - range.start + 1
+
+        var hdr = range.isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+        hdr += "Content-Type: audio/wav\r\n"
+        hdr += "Accept-Ranges: bytes\r\n"
+        if range.isPartial {
+            hdr += "Content-Range: bytes \(range.start)-\(range.end)/\(totalSize)\r\n"
+        }
+        hdr += "Content-Length: \(contentLen)\r\n"
+        hdr += "Cache-Control: no-store\r\n"
+        hdr += "Connection: close\r\n\r\n"
+
+        if method == "HEAD" {
+            conn.send(content: Data(hdr.utf8), completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
+
+        // Pure header probe (e.g. iOS Safari's `Range: bytes=0-1`): reply in <1 ms without spawning ffmpeg.
+        if range.end < 44 {
+            var payload = Data(hdr.utf8)
+            payload.append(wavHeader.subdata(in: Int(range.start)..<(Int(range.end) + 1)))
+            conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
+
+        let cancelFlag = StreamCancelFlag()
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .failed, .cancelled:
+                cancelFlag.cancel()
+            default:
+                break
+            }
+        }
+
+        Task.detached(priority: .userInitiated) {
+            var prefix = Data(hdr.utf8)
+            if range.start < 44 {
+                prefix.append(wavHeader.subdata(in: Int(range.start)..<44))
+            }
+
+            func sendSync(_ chunk: Data) -> Bool {
+                guard !cancelFlag.isCancelled else { return false }
+                let sem = DispatchSemaphore(value: 0)
+                var ok = true
+                conn.send(content: chunk, completion: .contentProcessed { err in
+                    if err != nil { ok = false }
+                    sem.signal()
+                })
+                sem.wait()
+                return ok && !cancelFlag.isCancelled
+            }
+
+            guard sendSync(prefix) else {
+                conn.cancel()
+                return
+            }
+
+            let pcmStart = max(Int64(0), range.start - 44)
+            var pcmRemaining = (range.end + 1) - max(Int64(44), range.start)
+            let seekSec = safeFrom + Double(pcmStart) / bytesPerSec
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: ffmpeg)
+            var args = [
+                "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-ss", String(format: "%.3f", seekSec),
+                "-i", info.mediaPath,
+                "-vn", "-sn", "-dn"
+            ]
+            if let aIdx = info.audioFFIndex {
+                args += ["-map", "0:\(aIdx)"]
+            } else {
+                args += ["-map", "0:a:0"]
+            }
+            if pcmRemaining <= 512 * 1024 {
+                let span = max(0.5, Double(pcmRemaining) / bytesPerSec + 0.35)
+                args += ["-t", String(format: "%.3f", span)]
+            }
+            args += [
+                "-ac", "2",
+                "-ar", "48000",
+                "-c:a", "pcm_s16le",
+                "-f", "s16le",
+                "pipe:1"
+            ]
+            proc.arguments = args
+            let outPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = FileHandle.nullDevice
+
+            registry.add(proc)
+            cancelFlag.attach(proc)
+            defer {
+                registry.remove(proc)
+                if proc.isRunning { proc.terminate() }
+                try? outPipe.fileHandleForReading.close()
+            }
+
+            do {
+                try proc.run()
+            } catch {
+                conn.cancel()
+                return
+            }
+
+            let reader = outPipe.fileHandleForReading
+            while pcmRemaining > 0 && !cancelFlag.isCancelled {
+                let want = Int(min(Int64(32_768), pcmRemaining))
+                let chunk = (try? reader.read(upToCount: want)) ?? Data()
+                if chunk.isEmpty {
+                    if pcmRemaining <= 96_000 {
+                        _ = sendSync(Data(count: Int(pcmRemaining)))
+                    }
+                    break
+                }
+                if !sendSync(chunk) { break }
+                pcmRemaining -= Int64(chunk.count)
+            }
+            conn.cancel()
+        }
     }
 
     private func monitorPresence() {
@@ -1873,7 +2363,12 @@ final class CouchRemoteServer: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard let self, !Task.isCancelled, isRunning else { return }
-                presence.prune()
+                let wasListening = presence.isListening
+                presence.prune(retainListening: streamRegistry.hasActiveProcesses)
+                if wasListening && !presence.isListening {
+                    streamRegistry.terminateAll()
+                    onPrivateListeningChanged?(false)
+                }
                 updatePresenceStatus()
             }
         }
@@ -1910,8 +2405,10 @@ final class CouchRemoteServer: ObservableObject {
             }
             deadline.cancel()
             guard let request = CouchRemoteRequest(buffer) else { conn.cancel(); return }
+            let method = request.method
             let path = request.path
             let query = request.query
+            let rangeHeader = request.range
             Task { @MainActor [weak self] in
                 guard let self else { conn.cancel(); return }
                 guard !self.token.isEmpty, query["t"] == self.token else {
@@ -1934,16 +2431,56 @@ final class CouchRemoteServer: ObservableObject {
                 }
                 if path == "/" {
                     self.sendResponse(status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(Self.remoteHTML(token: self.token).utf8), on: conn)
+                } else if path == "/api/icon" {
+                    if let png = self.appIconPNG {
+                        self.sendResponse(status: "200 OK", contentType: "image/png", body: png, cacheControl: "private, max-age=600", on: conn)
+                    } else {
+                        self.sendResponse(status: "404 Not Found", contentType: "text/plain", body: Data(), on: conn)
+                    }
+                } else if path == "/api/artwork" {
+                    if let art = self.artworkData {
+                        self.sendResponse(status: "200 OK", contentType: self.artworkContentType, body: art, cacheControl: "private, max-age=120", on: conn)
+                    } else {
+                        self.sendResponse(status: "404 Not Found", contentType: "text/plain", body: Data(), on: conn)
+                    }
+                } else if path == "/api/listen.wav" {
+                    guard let info = self.audioStreamProvider?(), info.duration > 1 else {
+                        self.sendResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Private listening requires a local file.".utf8), on: conn)
+                        return
+                    }
+                    let fromSec = Double(query["from"] ?? "0") ?? 0.0
+                    let reg = self.streamRegistry
+                    Self.streamLosslessWAV(
+                        conn: conn,
+                        method: method,
+                        rangeHeader: rangeHeader,
+                        fromSec: fromSec,
+                        info: info,
+                        registry: reg
+                    )
                 } else if path == "/api/state" {
-                    let snap = self.stateProvider?() ?? StateSnapshot(title: "Mavlo", time: 0, duration: 0, paused: true, volume: 100, muted: false, speed: 1, subsVisible: false, bitstream: false, skipLabel: "")
+                    var snap = self.stateProvider?() ?? StateSnapshot(title: "Mavlo", time: 0, duration: 0, paused: true, volume: 100, muted: false, speed: 1, subsVisible: false, bitstream: false, skipLabel: "")
+                    snap.hasArtwork = self.artworkData != nil
+                    snap.artworkVersion = self.artworkVersion
+                    snap.bgColor = self.paletteBgHex
+                    snap.accentColor = self.paletteAccentHex
                     let body = (try? JSONEncoder().encode(snap)) ?? Data("{}".utf8)
                     self.sendResponse(status: "200 OK", contentType: "application/json", body: body, on: conn)
                 } else if path == "/api/cmd" {
-                    guard request.commandIsValid, let action = query["a"], action != "listen" else {
+                    guard request.commandIsValid, let action = query["a"] else {
                         self.sendResponse(status: "400 Bad Request", contentType: "text/plain", body: Data(), on: conn)
                         return
                     }
-                    self.onCommand?(action, query["v"])
+                    if action == "listen" {
+                        let wasListening = self.presence.isListening
+                        self.presence.listen(request.clientID, active: query["v"] == "1" || query["v"] == "true")
+                        if wasListening != self.presence.isListening {
+                            if !self.presence.isListening { self.streamRegistry.terminateAll() }
+                            self.onPrivateListeningChanged?(self.presence.isListening)
+                        }
+                    } else {
+                        self.onCommand?(action, query["v"])
+                    }
                     self.sendResponse(status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8), on: conn)
                 } else {
                     self.sendResponse(status: "404 Not Found", contentType: "text/plain", body: Data("Not Found".utf8), on: conn)
@@ -1952,11 +2489,11 @@ final class CouchRemoteServer: ObservableObject {
         }
     }
 
-    private func sendResponse(status: String, contentType: String, body: Data, on conn: NWConnection) {
+    private func sendResponse(status: String, contentType: String, body: Data, cacheControl: String = "no-store", on conn: NWConnection) {
         var hdr = "HTTP/1.1 \(status)\r\n"
         hdr += "Content-Type: \(contentType)\r\n"
         hdr += "Content-Length: \(body.count)\r\n"
-        hdr += "Cache-Control: no-store\r\n"
+        hdr += "Cache-Control: \(cacheControl)\r\n"
         hdr += "Connection: close\r\n\r\n"
         var payload = Data(hdr.utf8)
         payload.append(body)
@@ -1965,63 +2502,148 @@ final class CouchRemoteServer: ObservableObject {
 
     private static func remoteHTML(token: String) -> String {
         """
-        <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-        <meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><title>Mavlo Remote</title>
+        <!doctype html><html lang="en"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+        <meta name="apple-mobile-web-app-capable" content="yes">
+        <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+        <meta name="theme-color" id="themeColor" content="#0c0e13">
+        <link rel="apple-touch-icon" href="/api/icon?t=\(token)">
+        <title>Mavlo</title>
         <style>
-        *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",sans-serif}
-        body{margin:0;min-height:100svh;background:radial-gradient(ellipse at 50% -10%,rgba(255,112,16,.24),transparent 58%),radial-gradient(circle at 85% 95%,rgba(255,140,26,.12),transparent 45%),#090b10;color:#fff;display:flex;flex-direction:column;justify-content:space-between;gap:18px;padding:max(22px,env(safe-area-inset-top)) 20px max(24px,env(safe-area-inset-bottom))}
-        .brand{display:flex;align-items:center;justify-content:space-between;padding:0 4px}
-        .brand-left{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:-.3px;font-size:16px;color:rgba(255,255,255,.92)}
-        .dot{width:8px;height:8px;border-radius:50%;background:#ff8410;box-shadow:0 0 12px rgba(255,132,16,.85)}
-        .pill-live{font-size:11px;font-weight:600;color:rgba(255,255,255,.68);background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);padding:5px 10px;border-radius:999px;backdrop-filter:blur(16px)}
-        .glass{background:linear-gradient(180deg,rgba(255,255,255,.10),rgba(255,255,255,.045));border:1px solid rgba(255,255,255,.16);box-shadow:inset 0 1px 0 rgba(255,255,255,.18),0 18px 44px rgba(0,0,0,.45);backdrop-filter:blur(28px);-webkit-backdrop-filter:blur(28px);border-radius:26px;padding:18px}
-        h1{margin:0 0 4px;font-size:21px;font-weight:700;letter-spacing:-.4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-        .meta{font-size:12.5px;color:rgba(255,255,255,.62);display:flex;justify-content:space-between;font-variant-numeric:tabular-nums;margin-top:4px}
-        input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:7px;border-radius:999px;background:rgba(255,255,255,.15);outline:none;margin:14px 0 6px}
-        input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:28px;height:18px;border-radius:999px;background:#fff;box-shadow:0 3px 10px rgba(0,0,0,.45);border:1px solid rgba(0,0,0,.15)}
-        .transport{display:flex;align-items:center;justify-content:center;gap:18px;padding:6px 0}
-        button{border:1px solid rgba(255,255,255,.18);background:linear-gradient(180deg,rgba(255,255,255,.13),rgba(255,255,255,.06));color:#fff;border-radius:999px;font-weight:600;font-size:14px;cursor:pointer;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 8px 20px rgba(0,0,0,.32);transition:transform .12s ease,background .15s ease}
-        button:active{transform:scale(.93);background:rgba(255,255,255,.22)}
-        .circle{width:54px;height:54px;display:flex;align-items:center;justify-content:center;font-size:14px}
-        .play{width:82px;height:82px;font-size:30px;background:linear-gradient(135deg,#ec4d00,#ff8614 55%,#ffb038);border:1px solid rgba(255,255,255,.35);box-shadow:inset 0 1px 1px rgba(255,255,255,.45),0 12px 32px rgba(255,120,16,.42)}
-        .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:10px}
-        .chip{padding:12px 6px;font-size:12.5px;border-radius:16px}
-        .chip.on{border-color:rgba(255,140,26,.78);background:rgba(255,132,16,.20)}
-        #skip{display:none;width:100%;margin-top:12px;padding:12px;background:linear-gradient(135deg,#ec4d00,#ff9320);border:none;font-size:14px}
+        :root{--bg:#0c0e13;--accent:#f2f3f5}
+        *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text",sans-serif}
+        html,body{margin:0;padding:0;min-height:100svh;background:var(--bg);color:#fff;overflow-x:hidden;transition:background-color .7s ease}
+        body{position:relative;display:flex;flex-direction:column}
+        .ambient{position:fixed;inset:-48px;z-index:0;pointer-events:none;overflow:hidden;background:var(--bg);transition:background-color .7s ease}
+        .ambient img{width:100%;height:100%;object-fit:cover;transform:scale(1.22);filter:blur(56px) saturate(1.7) brightness(.44);opacity:0;transition:opacity .8s ease}
+        .ambient img.ready{opacity:1}
+        .ambient::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(8,10,14,.14) 0%,rgba(8,10,14,.42) 48%,rgba(8,10,14,.76) 100%)}
+        .hero{position:relative;z-index:1;width:100%;height:clamp(210px,33svh,290px);flex-shrink:0;overflow:hidden}
+        .hero-art{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 20%;opacity:0;transition:opacity .65s ease;-webkit-mask-image:linear-gradient(to bottom,#000 46%,rgba(0,0,0,.76) 74%,transparent 100%);mask-image:linear-gradient(to bottom,#000 46%,rgba(0,0,0,.76) 74%,transparent 100%)}
+        .hero-art.ready{opacity:1}
+        .hero-shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.46) 0%,rgba(0,0,0,.04) 38%,transparent 72%);pointer-events:none}
+        .topbar{position:relative;z-index:2;display:flex;align-items:center;justify-content:space-between;padding:max(14px,env(safe-area-inset-top)) 20px 0}
+        .brand{display:flex;align-items:center;gap:9px}
+        .brand img{height:28px;width:auto;max-width:120px;object-fit:contain;filter:drop-shadow(0 2px 10px rgba(0,0,0,.45))}
+        .brand span{font-size:16px;font-weight:600;letter-spacing:-.25px;color:rgba(255,255,255,.94);text-shadow:0 1px 8px rgba(0,0,0,.45)}
+        .speed-tag{display:none;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;color:rgba(255,255,255,.86);background:rgba(255,255,255,.14);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);padding:4px 10px;border-radius:999px}
+        .main{position:relative;z-index:2;flex:1;display:flex;flex-direction:column;justify-content:space-between;padding:12px 24px max(26px,env(safe-area-inset-bottom));gap:20px}
+        .now-playing{display:flex;flex-direction:column;gap:4px}
+        h1{margin:0;font-size:25px;font-weight:700;letter-spacing:-.5px;line-height:1.18;color:rgba(255,255,255,.97);text-shadow:0 2px 14px rgba(0,0,0,.3);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+        .subline{font-size:13.5px;font-weight:500;color:rgba(255,255,255,.64);min-height:18px}
+        .scrubber{margin-top:16px}
+        input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:6px;border-radius:999px;background:rgba(255,255,255,.18);outline:none;margin:0;cursor:pointer}
+        input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 2px 8px rgba(0,0,0,.38);border:none;transition:transform .12s ease}
+        input[type=range]:active::-webkit-slider-thumb{transform:scale(1.22)}
+        .times{display:flex;justify-content:space-between;margin-top:8px;font-size:12px;font-weight:500;font-variant-numeric:tabular-nums;color:rgba(255,255,255,.58)}
+        #skip{display:none;align-self:flex-start;margin-top:12px;padding:9px 16px;border-radius:999px;border:none;background:rgba(255,255,255,.92);color:#0b0d12;font-size:13px;font-weight:600;letter-spacing:-.1px;box-shadow:0 6px 20px rgba(0,0,0,.28);cursor:pointer;transition:transform .12s ease}
+        #skip:active{transform:scale(.95)}
+        .transport{display:flex;align-items:center;justify-content:space-between;max-width:348px;width:100%;margin:0 auto;padding:4px 0}
+        .icon-btn{border:none;background:transparent;color:rgba(255,255,255,.92);width:50px;height:50px;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:transform .12s ease,background-color .15s ease;padding:0}
+        .icon-btn:active{transform:scale(.88);background:rgba(255,255,255,.14)}
+        .play-btn{width:74px;height:74px;border-radius:50%;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.16);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 10px 30px rgba(0,0,0,.26);transition:transform .12s ease,background-color .15s ease;padding:0}
+        .play-btn:active{transform:scale(.91);background:rgba(255,255,255,.26)}
+        .bottom-controls{display:flex;flex-direction:column;gap:16px}
+        .listen-bar{display:none;align-items:center;justify-content:space-between;padding:9px 14px;border-radius:14px;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.14);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);font-size:12px;font-weight:500;color:rgba(255,255,255,.88)}
+        .listen-bar.show{display:flex}
+        .resync-btn{border:none;background:rgba(255,255,255,.16);color:#fff;font-size:11.5px;font-weight:600;padding:5px 10px;border-radius:999px;cursor:pointer}
+        .resync-btn:active{transform:scale(.94)}
+        .vol-wrap{display:flex;flex-direction:column;gap:6px;transition:opacity .25s ease}
+        .vol-wrap.dim{opacity:.42}
+        .vol-row{display:flex;align-items:center;gap:12px}
+        .vol-ic{width:17px;height:17px;flex-shrink:0;color:rgba(255,255,255,.62)}
+        .vol-cap{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;font-weight:500;color:rgba(255,255,255,.52);min-height:0}
+        .actions{display:grid;grid-template-columns:repeat(4,1fr);gap:9px}
+        .actions.three{grid-template-columns:repeat(3,1fr)}
+        .pill{border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.10);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);color:rgba(255,255,255,.90);border-radius:16px;padding:12px 6px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;font-size:11.5px;font-weight:600;letter-spacing:-.1px;cursor:pointer;transition:transform .12s ease,background-color .18s ease,color .18s ease,border-color .18s ease}
+        .pill svg{width:19px;height:19px;display:block}
+        .pill:active{transform:scale(.94)}
+        .pill.on{background:rgba(255,255,255,.92);border-color:rgba(255,255,255,.95);color:#0b0d12}
         :focus-visible{outline:3px solid #ff942b;outline-offset:4px}
         button:disabled,input:disabled{opacity:.48;cursor:default}
         .connection-status{font-size:13px;text-align:center;padding:6px 12px;color:#fff}
         @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
         </style></head><body>
         <div class="connection-status" id="connectionStatus" role="status" aria-live="polite">Connecting…</div>
-        <div class="brand"><div class="brand-left"><span class="dot"></span>Mavlo</div><div class="pill-live" id="spd">1×</div></div>
-        <div class="glass">
-          <h1 id="title">Now Playing</h1>
-          <input id="scrub" aria-label="Seek" type="range" min="0" max="100" value="0" step="1">
-          <div class="meta"><span id="t0">0:00</span><span id="t1">-0:00</span></div>
-          <button id="skip" onclick="cmd('skip')">Skip</button>
-        </div>
-        <div class="transport">
-          <button class="circle" onclick="cmd('chap',-1)" title="Prev Chapter">⏮</button>
-          <button class="circle" onclick="cmd('seek',-10)">-10s</button>
-          <button id="pp" class="circle play" onclick="cmd('toggle')">❚❚</button>
-          <button class="circle" onclick="cmd('seek',10)">+10s</button>
-          <button class="circle" onclick="cmd('chap',1)" title="Next Chapter">⏭</button>
-        </div>
-        <div class="glass">
-          <div class="meta"><span>Volume</span><span id="vl">100%</span></div>
-          <input id="vol" aria-label="Volume" type="range" min="0" max="150" value="100" step="1">
-          <div class="grid">
-            <button class="chip" id="muteb" onclick="cmd('mute')">Mute</button>
-            <button class="chip" id="subb" onclick="cmd('sub')">Subs</button>
-            <button class="chip" onclick="cmd('audio')">Audio</button>
-            <button class="chip" onclick="cmd('wdts')">-10s Sub</button>
+        <div class="ambient"><img id="ambArt" alt=""></div>
+        <audio id="listenAudio" playsinline preload="auto"></audio>
+        <header class="hero">
+          <img id="heroArt" class="hero-art" alt="">
+          <div class="hero-shade"></div>
+          <div class="topbar">
+            <div class="brand">
+              <img src="/api/icon?t=\(token)" alt="Mavlo" onerror="this.style.display='none'">
+              <span>Mavlo</span>
+            </div>
+            <div class="speed-tag" id="spd"></div>
           </div>
-        </div>
+        </header>
+        <main class="main">
+          <section class="now-playing">
+            <h1 id="title">Now Playing</h1>
+            <div class="subline" id="subline"></div>
+            <div class="scrubber">
+              <input id="scrub" type="range" min="0" max="100" value="0" step="1" aria-label="Seek">
+              <div class="times"><span id="t0">0:00</span><span id="t1">-0:00</span></div>
+            </div>
+            <button id="skip" onclick="cmd('skip')">Skip</button>
+          </section>
+          <section class="transport">
+            <button class="icon-btn" onclick="cmd('chap',-1)" aria-label="Previous Chapter">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" style="display:block"><rect x="4" y="5" width="2.4" height="14" rx="1.2"/><path d="M19 6.4a1.2 1.2 0 0 0-1.86-1l-8.8 5.6a1.2 1.2 0 0 0 0 2l8.8 5.6A1.2 1.2 0 0 0 19 17.6V6.4z"/></svg>
+            </button>
+            <button class="icon-btn" onclick="cmd('seek',-10)" aria-label="Rewind 10 seconds">
+              <svg width="34" height="34" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="display:block"><path d="M15.4 7.8 A10.2 10.2 0 1 1 7.6 12.2"/><path d="M18.0 4.8 L14.4 7.8 L18.0 10.8"/><text x="16" y="21.4" text-anchor="middle" fill="currentColor" stroke="none" font-size="9.4" font-weight="700" letter-spacing="-0.4" font-family="-apple-system,SF Pro Rounded,sans-serif">10</text></svg>
+            </button>
+            <button id="pp" class="play-btn" onclick="cmd('toggle')" aria-label="Play or Pause"></button>
+            <button class="icon-btn" onclick="cmd('seek',10)" aria-label="Forward 10 seconds">
+              <svg width="34" height="34" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="display:block"><path d="M16.6 7.8 A10.2 10.2 0 1 0 24.4 12.2"/><path d="M14.0 4.8 L17.6 7.8 L14.0 10.8"/><text x="16" y="21.4" text-anchor="middle" fill="currentColor" stroke="none" font-size="9.4" font-weight="700" letter-spacing="-0.4" font-family="-apple-system,SF Pro Rounded,sans-serif">10</text></svg>
+            </button>
+            <button class="icon-btn" onclick="cmd('chap',1)" aria-label="Next Chapter">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" style="display:block"><rect x="17.6" y="5" width="2.4" height="14" rx="1.2"/><path d="M5 6.4a1.2 1.2 0 0 1 1.86-1l8.8 5.6a1.2 1.2 0 0 1 0 2l-8.8 5.6A1.2 1.2 0 0 1 5 17.6V6.4z"/></svg>
+            </button>
+          </section>
+          <section class="bottom-controls">
+            <div class="listen-bar" id="listenBar">
+              <span id="listenStatus">Headphones · 48 kHz Lossless</span>
+              <button class="resync-btn" onclick="resyncListen()">Re-sync</button>
+            </div>
+            <div class="vol-wrap" id="volWrap">
+              <div class="vol-cap"><span id="vl">Volume</span><span id="volHint"></span></div>
+              <div class="vol-row">
+                <svg class="vol-ic" viewBox="0 0 24 24" fill="currentColor"><path d="M4.5 9.2h3.4l4.5-3.8c.7-.6 1.6-.1 1.6.8v11.6c0 .9-.9 1.4-1.6.8l-4.5-3.8H4.5c-.8 0-1.5-.7-1.5-1.5v-2.6c0-.8.7-1.5 1.5-1.5z"/></svg>
+                <input id="vol" type="range" min="0" max="100" value="100" step="1" aria-label="Volume">
+                <svg class="vol-ic" viewBox="0 0 24 24" fill="currentColor"><path d="M3.5 9.2h3.1l4.2-3.6c.6-.5 1.5-.1 1.5.7v11.4c0 .8-.9 1.2-1.5.7l-4.2-3.6H3.5c-.8 0-1.5-.7-1.5-1.5v-2.6c0-.8.7-1.5 1.5-1.5z"/><path d="M15.4 8.5a1 1 0 0 1 1.4 0 5 5 0 0 1 0 7 1 1 0 1 1-1.4-1.4 3 3 0 0 0 0-4.2 1 1 0 0 1 0-1.4z"/><path d="M18.3 5.7a1 1 0 0 1 1.4 0 9 9 0 0 1 0 12.6 1 1 0 1 1-1.4-1.4 7 7 0 0 0 0-9.8 1 1 0 0 1 0-1.4z"/></svg>
+              </div>
+            </div>
+            <div class="actions" id="actionsGrid">
+              <button class="pill" id="muteb" onclick="cmd('mute')">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H3v6h3l5 4V5z" fill="currentColor" stroke="none"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+                <span>Mute</span>
+              </button>
+              <button class="pill" id="subb" onclick="cmd('sub')">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><line x1="7" y1="12" x2="13" y2="12"/><line x1="15.5" y1="12" x2="17" y2="12"/><line x1="7" y1="15.5" x2="11" y2="15.5"/><line x1="13.5" y1="15.5" x2="17" y2="15.5"/></svg>
+                <span>Subs</span>
+              </button>
+              <button class="pill" onclick="cmd('audio')">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="7" x2="8" y2="17"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="16" y1="7" x2="16" y2="17"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+                <span>Audio</span>
+              </button>
+              <button class="pill" id="listenb" onclick="toggleListen()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13a8 8 0 0 1 16 0"/><rect x="3" y="13" width="4" height="6.5" rx="2"/><rect x="17" y="13" width="4" height="6.5" rx="2"/></svg>
+                <span>Listen</span>
+              </button>
+            </div>
+          </section>
+        </main>
         <script>
-        const T="\(token)";let drag=false,vdrag=false,dur=0;
+        const T="\(token)";
+        const SVG_PLAY='<svg width="32" height="32" viewBox="0 0 24 24" fill="currentColor" style="display:block"><path d="M7.4 6.2C7.4 5.1 8.6 4.4 9.5 5.0L18.7 10.8C19.6 11.35 19.6 12.65 18.7 13.2L9.5 19.0C8.6 19.6 7.4 18.9 7.4 17.8Z"/></svg>';
+        const SVG_PAUSE='<svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor" style="display:block"><rect x="5.5" y="4.5" width="4.4" height="15" rx="1.6"/><rect x="14.1" y="4.5" width="4.4" height="15" rx="1.6"/></svg>';
+        let drag=false,vdrag=false,dur=0,artVer=-1,lastPaused=null,accent="#f2f3f5";
+        let latestState=null,listening=false,streamBase=0,streamTrack="",streamStartedAt=0;
         const fmt=s=>{s=Math.max(0,Math.floor(s));const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),x=s%60;return h?h+":"+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0"):m+":"+String(x).padStart(2,"0")};
-        const paintRange=el=>{const pct=Math.max(0,Math.min(100,((el.value-el.min)/(Math.max(1,el.max-el.min)))*100));el.style.background=`linear-gradient(90deg,#f56205 0%,#ff9e24 ${pct}%,rgba(255,255,255,.15) ${pct}%)`};
+        const paintRange=el=>{const pct=Math.max(0,Math.min(100,((el.value-el.min)/(Math.max(1,el.max-el.min)))*100));el.style.background=`linear-gradient(90deg,${accent} 0%,${accent} ${pct}%,rgba(255,255,255,.18) ${pct}%)`};
         const C=(()=>{try{let id=sessionStorage.getItem("mavloRemoteClient");if(!id){id=Math.random().toString(36).slice(2)+Date.now().toString(36);sessionStorage.setItem("mavloRemoteClient",id)}return id}catch(e){return Math.random().toString(36).slice(2)}})();
         let connected=false,polling=false,passThrough=false;
         const status=document.getElementById("connectionStatus");
@@ -2039,23 +2661,134 @@ final class CouchRemoteServer: ObservableObject {
           if(!response.ok){connection(false,response.status===403?"Pair again using the Mac QR code":"Command failed. Reconnecting…");return}
           setTimeout(poll,110)}catch(e){connection(false,"Connection lost. Reconnecting…")}
         };
-        const sc=document.getElementById("scrub"),vo=document.getElementById("vol");
+        const sc=document.getElementById("scrub"),vo=document.getElementById("vol"),pp=document.getElementById("pp");
+        const heroArt=document.getElementById("heroArt"),ambArt=document.getElementById("ambArt");
+        const listenEl=document.getElementById("listenAudio"),listenBtn=document.getElementById("listenb");
+        const listenBar=document.getElementById("listenBar"),listenStatus=document.getElementById("listenStatus");
+        const volWrap=document.getElementById("volWrap"),volHint=document.getElementById("volHint");
+        const actionsGrid=document.getElementById("actionsGrid");
+        pp.innerHTML=SVG_PAUSE;
         sc.oninput=()=>{drag=true;paintRange(sc);document.getElementById("t0").textContent=fmt(sc.value);document.getElementById("t1").textContent="-"+fmt(Math.max(0,dur-sc.value))};
         sc.onchange=()=>{drag=false;cmd("seekTo",sc.value)};
-        vo.oninput=()=>{vdrag=true;paintRange(vo);document.getElementById("vl").textContent=vo.value+"%"};
+        vo.oninput=()=>{vdrag=true;paintRange(vo)};
         vo.onchange=()=>{vdrag=false;cmd("vol",vo.value)};
-        async function poll(){if(polling)return;polling=true;try{const r=await remoteFetch(`/api/state?t=${T}&c=${C}`);if(!r.ok){connection(false,r.status===403?"Pair again using the Mac QR code":"Remote unavailable. Reconnecting…");return}const d=await r.json();dur=d.duration||0;
-        passThrough=!!d.bitstream;connection(true,d.paused?"Connected · Paused":"Connected · Playing");document.getElementById("pp").setAttribute("aria-label",d.paused?"Play":"Pause");
-        document.getElementById("title").textContent=d.title||"Mavlo";document.getElementById("pp").textContent=d.paused?"▶":"❚❚";
-        document.getElementById("spd").textContent=(d.speed&&Math.abs(d.speed-1)>0.01?Number(d.speed.toFixed(2))+"×":"Live");
+        function updateMediaSession(d){
+          if(!("mediaSession" in navigator)||!d)return;
+          const art=d.hasArtwork?[{src:`/api/artwork?t=${T}&v=${d.artworkVersion}`,sizes:"1280x720",type:"image/jpeg"}]:[{src:`/api/icon?t=${T}`,sizes:"160x160",type:"image/png"}];
+          navigator.mediaSession.metadata=new MediaMetadata({title:d.title||"Mavlo",artist:d.subtitle||"Mavlo Remote",artwork:art});
+          try{
+            navigator.mediaSession.setActionHandler("play",()=>cmd("play"));
+            navigator.mediaSession.setActionHandler("pause",()=>cmd("pause"));
+            navigator.mediaSession.setActionHandler("seekbackward",()=>cmd("seek",-10));
+            navigator.mediaSession.setActionHandler("seekforward",()=>cmd("seek",10));
+          }catch(e){}
+        }
+        function startListenStream(fromTime){
+          const base=Math.max(0,fromTime);
+          streamBase=base;
+          streamTrack=latestState?(latestState.audioTrackID||""):"";
+          streamStartedAt=performance.now();
+          listenEl.src=`/api/listen.wav?t=${T}&from=${base.toFixed(3)}&k=${Date.now()}`;
+          listenEl.playbackRate=(latestState&&latestState.speed)?latestState.speed:1.0;
+          if(!latestState||!latestState.paused){
+            listenEl.play().catch(()=>{});
+          }
+          listenStatus.textContent="Headphones · 48 kHz Lossless";
+        }
+        function toggleListen(){
+          if(listening){
+            listening=false;
+            listenEl.pause();
+            listenEl.removeAttribute("src");
+            listenEl.load();
+            listenBtn.classList.remove("on");
+            listenBar.classList.remove("show");
+            volWrap.classList.remove("dim");
+            volHint.textContent="";
+            cmd("listen",0);
+            return;
+          }
+          try{if(navigator.audioSession)navigator.audioSession.type="playback";}catch(e){}
+          listening=true;
+          listenBtn.classList.add("on");
+          listenBar.classList.add("show");
+          volWrap.classList.add("dim");
+          volHint.textContent="Use iPhone buttons for headphone volume";
+          const lead=(latestState&&!latestState.paused)?0.22:0.0;
+          const base=latestState?(latestState.time+lead):0;
+          startListenStream(base);
+          updateMediaSession(latestState);
+          cmd("listen",1);
+        }
+        function resyncListen(){
+          if(!listening||!latestState)return;
+          startListenStream(latestState.time+(latestState.paused?0:0.22));
+        }
+        function syncListenToState(d,rttSec){
+          if(!listening||!d)return;
+          const spd=d.speed||1.0;
+          if(d.paused){
+            if(!listenEl.paused)listenEl.pause();
+            listenStatus.textContent="Headphones · Paused";
+            return;
+          }
+          if((d.audioTrackID||"")!==streamTrack){
+            startListenStream(d.time+0.22);
+            return;
+          }
+          if(listenEl.paused){
+            listenEl.play().catch(()=>{});
+          }
+          const sinceStart=performance.now()-streamStartedAt;
+          if(sinceStart<900||listenEl.readyState<2)return;
+          const target=d.time+(rttSec*0.5)*spd;
+          const actual=streamBase+(listenEl.currentTime||0);
+          const drift=target-actual;
+          if(Math.abs(drift)>0.70){
+            startListenStream(target+0.20);
+          }else if(Math.abs(drift)>0.045){
+            const adj=Math.max(0.94,Math.min(1.06,1+drift*0.22));
+            listenEl.playbackRate=spd*adj;
+            listenStatus.textContent="Headphones · Syncing…";
+          }else{
+            listenEl.playbackRate=spd;
+            listenStatus.textContent="Headphones · 48 kHz Lossless";
+          }
+        }
+        window.addEventListener("pagehide",()=>{
+          if(listening){
+            navigator.sendBeacon(`/api/cmd?t=${T}&c=${C}&a=listen&v=0`);
+          }
+        });
+        function loadArt(v){
+          const src=`/api/artwork?t=${T}&v=${v}`;
+          heroArt.onload=()=>heroArt.classList.add("ready");
+          ambArt.onload=()=>ambArt.classList.add("ready");
+          heroArt.src=src;
+          ambArt.src=src;
+        }
+        async function poll(){if(polling)return;polling=true;try{const t0=performance.now();const r=await remoteFetch(`/api/state?t=${T}&c=${C}`);if(!r.ok){connection(false,r.status===403?"Pair again using the Mac QR code":"Remote unavailable. Reconnecting…");return}const d=await r.json();const rtt=(performance.now()-t0)/1000;latestState=d;dur=d.duration||0;
+        passThrough=!!d.bitstream;connection(true,d.paused?"Connected · Paused":"Connected · Playing");pp.setAttribute("aria-label",d.paused?"Play":"Pause");
+        document.getElementById("title").textContent=d.title||"Mavlo";
+        document.getElementById("subline").textContent=d.subtitle||"";
+        if(d.bgColor){document.documentElement.style.setProperty("--bg",d.bgColor);document.getElementById("themeColor").setAttribute("content",d.bgColor)}
+        if(d.accentColor){accent=d.accentColor;document.documentElement.style.setProperty("--accent",accent)}
+        if(d.hasArtwork&&d.artworkVersion!==artVer){artVer=d.artworkVersion;loadArt(artVer);if(listening)updateMediaSession(d)}
+        if(lastPaused!==!!d.paused){lastPaused=!!d.paused;pp.innerHTML=lastPaused?SVG_PLAY:SVG_PAUSE}
+        const canL=!!d.canListen;
+        listenBtn.style.display=canL?"flex":"none";
+        actionsGrid.classList.toggle("three",!canL);
+        const spdEl=document.getElementById("spd");
+        if(d.speed&&Math.abs(d.speed-1)>0.01){spdEl.style.display="block";spdEl.textContent=Number(d.speed.toFixed(2))+"×"}else{spdEl.style.display="none"}
         if(!drag&&dur>0){sc.max=Math.floor(dur);sc.value=Math.floor(d.time||0);paintRange(sc);document.getElementById("t0").textContent=fmt(d.time||0);document.getElementById("t1").textContent="-"+fmt(Math.max(0,dur-(d.time||0)))}
-        if(!vdrag){vo.disabled=!!d.bitstream;vo.value=Math.round(d.volume||0);paintRange(vo);document.getElementById("vl").textContent=d.bitstream?"HDMI":(d.muted?"Muted":Math.round(d.volume||0)+"%")}
+        if(!vdrag){const volVal=Math.round(d.volume||0);vo.disabled=!!d.bitstream;vo.value=volVal;paintRange(vo);document.getElementById("vl").textContent=d.bitstream?"HDMI Pass-Through":(d.muted?"Muted":"")}
         document.getElementById("subb").classList.toggle("on",!!d.subsVisible);
         document.getElementById("subb").setAttribute("aria-pressed",String(!!d.subsVisible));
         document.getElementById("muteb").classList.toggle("on",!!d.muted);
         document.getElementById("muteb").setAttribute("aria-pressed",String(!!d.muted));
-        const sk=document.getElementById("skip");if(d.skipLabel){sk.style.display="block";sk.textContent=d.skipLabel}else{sk.style.display="none"}}catch(e){connection(false,"Connection lost. Reconnecting…")}finally{polling=false}}
-        connection(false,"Connecting…");poll();setInterval(poll,1000);
+        const sk=document.getElementById("skip");if(d.skipLabel){sk.style.display="inline-flex";sk.textContent=d.skipLabel}else{sk.style.display="none"}
+        syncListenToState(d,rtt)}catch(e){connection(false,"Connection lost. Reconnecting…")}finally{polling=false}}
+        connection(false,"Connecting…");poll();setInterval(poll,750);
         </script></body></html>
         """
     }
@@ -3507,10 +4240,22 @@ extension View {
 @MainActor
 final class SnowLedgeBox {
     var ledges: [SnowLedge] = []
+    let engine = SnowPhysicsEngine()
 }
 
 @MainActor
 final class SnowPhysicsEngine {
+    private var hasSeededInitialFlakes = false
+
+    var hasAnySnow: Bool {
+        if !flakes.isEmpty || !shedParticles.isEmpty { return true }
+        return pilesByID.values.contains { ($0.bins.max() ?? 0) >= 0.30 }
+    }
+
+    func pauseTick() {
+        lastTick = nil
+    }
+
     struct Flake {
         var x: CGFloat
         var y: CGFloat
@@ -3828,7 +4573,7 @@ final class SnowPhysicsEngine {
         return strongestSwipeVx
     }
 
-    func step(now: Date, size: CGSize, ledges: [SnowLedge]) {
+    func step(now: Date, size: CGSize, ledges: [SnowLedge], spawning: Bool) {
         guard size.width > 40, size.height > 40 else { return }
         canvasSize = size
         let dt: CGFloat
@@ -3841,16 +4586,26 @@ final class SnowPhysicsEngine {
         elapsed += dt
 
         let targetCount = 128
-        if flakes.isEmpty {
-            flakes = (0..<targetCount).map { _ in spawnFlake(in: size, randomY: true) }
+        if spawning {
+            if !hasSeededInitialFlakes && flakes.isEmpty {
+                hasSeededInitialFlakes = true
+                flakes = (0..<targetCount).map { _ in spawnFlake(in: size, randomY: true) }
+            } else if flakes.count < targetCount {
+                // Smoothly ramp snowfall back in from the top when unpaused
+                let addCount = min(3, targetCount - flakes.count)
+                for _ in 0..<addCount {
+                    flakes.append(spawnFlake(in: size, randomY: false))
+                }
+            }
         }
         let swipeGust = syncPiles(with: ledges, dt: dt)
         let activeIDs = Array(pilesByID.keys)
         let globalWind = sin(elapsed * 0.34) * 14.0 + sin(elapsed * 0.87) * 5.5
 
         // 1. Advance falling snowflakes & collide against live scaled visualRects
-        for i in flakes.indices {
-            var f = flakes[i]
+        var remainingFlakes = [Flake]()
+        remainingFlakes.reserveCapacity(flakes.count)
+        for var f in flakes {
             let prevY = f.y
             let windScale: CGFloat = f.depth == 0 ? 0.55 : (f.depth == 1 ? 1.0 : 1.35)
             let localDrift = cos(elapsed * f.swayFreq + f.phase) * f.swayAmp
@@ -3885,11 +4640,14 @@ final class SnowPhysicsEngine {
             }
 
             if collided || f.y > size.height + 14 {
-                flakes[i] = spawnFlake(in: size, randomY: false)
+                if spawning {
+                    remainingFlakes.append(spawnFlake(in: size, randomY: false))
+                }
             } else {
-                flakes[i] = f
+                remainingFlakes.append(f)
             }
         }
+        flakes = remainingFlakes
 
         // 2. Angle-of-repose settling, gentle equilibrium melt, and edge dripping/clump shedding
         for id in activeIDs {
@@ -3901,7 +4659,7 @@ final class SnowPhysicsEngine {
             var next = pile.bins
 
             for b in 0..<n {
-                if next[b] > maxCap * 0.55 {
+                if spawning && next[b] > maxCap * 0.55 {
                     next[b] = max(0, next[b] - 0.022 * dt)
                 }
                 if b + 1 < n {
@@ -3969,14 +4727,14 @@ struct WinterSnowOverlay: View {
         return m == 12 || (m == 1 && d <= 7)
     }
 
-    @State private var engine = SnowPhysicsEngine()
+    private var engine: SnowPhysicsEngine { ledgeBox.engine }
 
     var body: some View {
         Group {
-            if enabled {
+            if enabled || engine.hasAnySnow {
                 TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
                     Canvas { ctx, size in
-                        engine.step(now: timeline.date, size: size, ledges: ledgeBox.ledges)
+                        engine.step(now: timeline.date, size: size, ledges: ledgeBox.ledges, spawning: enabled)
 
                         for f in engine.flakes {
                             let center = CGPoint(x: f.x, y: f.y)
@@ -4072,13 +4830,10 @@ struct WinterSnowOverlay: View {
                         }
                     }
                 }
-                .onDisappear { engine.reset() }
+                .onDisappear { engine.pauseTick() }
             }
         }
         .allowsHitTesting(false)
-        .onChange(of: enabled) { _, isOn in
-            if !isOn { engine.reset() }
-        }
     }
 }
 

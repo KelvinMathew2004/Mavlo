@@ -2202,6 +2202,7 @@ struct OnlineSubtitle: Identifiable, Equatable, Sendable {
     let lang: String
     let displayLang: String
     let url: URL
+    var isForced: Bool = false
 }
 
 /// Formats ISO language codes & codec tags into clean, human-readable cinema labels.
@@ -2288,6 +2289,7 @@ private enum TrackFormatter {
         if lowerTitle.contains("sdh") || lowerTitle.contains("hearing") { qualifiers.append("SDH") }
         if lowerTitle.contains("commentary") { qualifiers.append("Commentary") }
         if lowerTitle.contains("signs") || lowerTitle.contains("songs") { qualifiers.append("Signs & Songs") }
+        if lowerTitle.contains("(translated)") { qualifiers.append("Translated") }
 
         var parts = [language ?? SubtitleTrackMetadata.readableTitle(title, external: external, fallbackID: fallbackID)]
         parts.append(contentsOf: qualifiers)
@@ -2304,6 +2306,7 @@ actor ThumbnailPreviewer {
     private var prewarmedKeys = Set<String>()
     private var stepSeconds = [String: Double]()
     private let limit = 240
+    private var cropTimelines = [String: MovieCropTimeline]()
 
     private static let hasZscaleTonemap: Bool = {
         let task = Process()
@@ -2319,7 +2322,7 @@ actor ThumbnailPreviewer {
     }()
 
     private func cacheKey(filmKey: String, cropInset: Int, isHDR: Bool) -> String {
-        "\(filmKey)-\(cropInset)-\(isHDR && Self.hasZscaleTonemap ? "hdr" : "sdr")"
+        "\(filmKey)-0-\(isHDR && Self.hasZscaleTonemap ? "hdr" : "sdr")"
     }
 
     private func store(_ data: Data, key: String) {
@@ -2358,13 +2361,11 @@ actor ThumbnailPreviewer {
         guard film.url.isFileURL else { return }
         let dur = defaults.double(forKey: "duration." + film.key)
         guard dur > 15 else { return }
-        let keepBars = defaults.bool(forKey: "keepBlackBars")
-        let cachedCrop = keepBars ? nil : await Letterbox.shared.cached(for: film)
         await prewarm(
             for: film,
             duration: dur,
-            cropInset: cachedCrop?.inset ?? 0,
-            cropHeight: cachedCrop?.height ?? 0
+            cropInset: 0,
+            cropHeight: 0
         )
     }
 
@@ -2379,19 +2380,22 @@ actor ThumbnailPreviewer {
         prewarmedKeys.insert(cKey)
 
         let dir = cache.appendingPathComponent("thumbs-\(cKey)", isDirectory: true)
-        if loadDiskThumbnails(into: cKey, dir: dir, step: step) >= 16 {
-            return
+        let timelinePath = cache.appendingPathComponent("crop-timeline-v1-\(film.key).json")
+        if let cached = MovieCropTimeline.load(from: timelinePath, source: film.url) {
+            cropTimelines[film.key] = cached
         }
+        let loaded = loadDiskThumbnails(into: cKey, dir: dir, step: step)
+        if loaded >= max(16, Int(duration / step) - 2), cropTimelines[film.key] != nil { return }
 
         let filmPath = film.url.path
-        let success = await Task.detached(priority: .background) { () -> Bool in
+        let result = await Task.detached(priority: .utility) { () -> (Bool, MovieCropTimeline?) in
             let fm = FileManager.default
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            func runPass(tonemap: Bool) -> Bool {
-                var vfParts = [String]()
-                if cropInset > 0 && cropHeight > cropInset * 2 {
-                    vfParts.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
-                }
+            func runPass(tonemap: Bool) -> (Bool, MovieCropTimeline?) {
+                var vfParts = [
+                    "cropdetect=limit=0.094:round=2:skip=0:reset=1",
+                    "metadata=mode=print:file=-"
+                ]
                 vfParts.append("fps=1/\(Int(step))")
                 vfParts.append("scale=240:-2:flags=fast_bilinear")
                 if tonemap {
@@ -2399,30 +2403,52 @@ actor ThumbnailPreviewer {
                 }
                 let task = Process()
                 task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
-                task.qualityOfService = .background
+                task.qualityOfService = .utility
                 task.arguments = [
-                    "-nostdin", "-v", "error", "-an", "-sn", "-dn",
+                    "-nostdin", "-v", "error", "-an", "-sn", "-dn", "-threads", "2",
                     "-skip_frame", "nokey",
                     "-i", filmPath,
-                    "-vf", vfParts.joined(separator: ","),
+                    "-filter_threads", "1", "-vf", vfParts.joined(separator: ","),
                     "-q:v", "11", "-y",
                     dir.appendingPathComponent("%04d.jpg").path
                 ]
-                task.standardOutput = FileHandle.nullDevice
+                let pipe = Pipe()
+                task.standardOutput = pipe
                 task.standardError = FileHandle.nullDevice
-                do { try task.run() } catch { return false }
+                let signature = MovieCropTimeline.signature(for: film.url)
+                do { try task.run() } catch { return (false, nil) }
+                let metadata = pipe.fileHandleForReading.readDataToEndOfFile()
                 task.waitUntilExit()
-                return task.terminationStatus == 0
+                guard task.terminationStatus == 0 else { return (false, nil) }
+                let timeline = signature.flatMap {
+                    MovieCropTimeline.parse(metadata: metadata, signature: $0, source: film.url)
+                }
+                return (true, timeline)
             }
-            if useTonemap && runPass(tonemap: true) { return true }
+            if useTonemap {
+                let mapped = runPass(tonemap: true)
+                if mapped.0 { return mapped }
+            }
             return runPass(tonemap: false)
         }.value
 
-        if success && !Task.isCancelled {
+        if result.0 {
+            if let timeline = result.1 {
+                cropTimelines[film.key] = timeline
+                timeline.save(to: timelinePath)
+            }
             _ = loadDiskThumbnails(into: cKey, dir: dir, step: step)
         } else {
             prewarmedKeys.remove(cKey)
         }
+    }
+
+    func cropTimeline(for film: Film) -> MovieCropTimeline? {
+        if let timeline = cropTimelines[film.key] { return timeline }
+        let path = cache.appendingPathComponent("crop-timeline-v1-\(film.key).json")
+        let loaded = MovieCropTimeline.load(from: path, source: film.url)
+        cropTimelines[film.key] = loaded
+        return loaded
     }
 
     func thumbnail(for film: Film, at seconds: Double, cropInset: Int, cropHeight: Int, isHDR: Bool = false) async -> Data? {
@@ -2449,6 +2475,18 @@ actor ThumbnailPreviewer {
             }
         }
 
+        // Existing prewarm strips are usable before the background pass completes.
+        let stripPrefix = "\(cKey)-"
+        if let step = stepSeconds[cKey], step > 0 {
+            for offset in [-2, 2, -3, 3] {
+                let point = max(0, Int((seconds / step).rounded()) + offset)
+                if let hit = memory["\(stripPrefix)\(point * Int(step))"] { return hit }
+                let file = cache.appendingPathComponent("thumbs-\(cKey)", isDirectory: true)
+                    .appendingPathComponent(String(format: "%04d.jpg", point + 1))
+                if let hit = try? Data(contentsOf: file), !hit.isEmpty { return hit }
+            }
+        }
+
         // 2. Instant lookup from exact on-demand memory cache.
         let bucket = max(0, Int((seconds / 5.0).rounded()) * 5)
         let key = "\(cKey)-exact-\(bucket)"
@@ -2460,9 +2498,6 @@ actor ThumbnailPreviewer {
         let data = await Task.detached(priority: .userInitiated) { () -> Data? in
             func runSingle(tonemap: Bool) -> Data? {
                 var vfParts = [String]()
-                if cropInset > 0 && cropHeight > cropInset * 2 {
-                    vfParts.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
-                }
                 vfParts.append("scale=240:-2:flags=fast_bilinear")
                 if tonemap {
                     vfParts.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
@@ -2472,7 +2507,7 @@ actor ThumbnailPreviewer {
                 task.qualityOfService = .userInitiated
                 task.arguments = [
                     "-nostdin", "-v", "error", "-an", "-sn", "-dn",
-                    "-ss", String(bucket), "-i", filmPath,
+                    "-threads", "2", "-noaccurate_seek", "-ss", String(bucket), "-i", filmPath,
                     "-frames:v", "1", "-vf", vfParts.joined(separator: ","),
                     "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "10", "-"
                 ]
@@ -2704,23 +2739,82 @@ enum SegmentLookup {
 /// Free, zero-API-key OpenSubtitles v3 search and download (ordered by popularity within preferred languages).
 enum OnlineSubtitleClient {
     private struct Response: Decodable {
-        struct Item: Decodable { let id: String; let url: String; let lang: String }
+        struct Item: Decodable {
+            let id: String
+            let url: String
+            let lang: String
+            let forced: Bool?
+            let foreign_parts_only: Bool?
+            let title: String?
+            let name: String?
+            let filename: String?
+        }
         let subtitles: [Item]?
     }
 
+    /// Detects forced / foreign-parts-only labels in track titles, filenames, URLs, or headers.
+    static func isForcedMetadata(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        guard !lower.isEmpty else { return false }
+        if lower.contains("non-forced") || lower.contains("non forced") || lower.contains("unforced") || lower.contains("no forced") {
+            return false
+        }
+        let pattern = #"(?:^|[\s._\-\(\[\{/=])(forced|foreign[\s._\-]*(parts|only|audio|dialogue)|signs[\s._\-]*(&|and|/)[\s._\-]*songs|signs[\s._\-]*only)(?:$|[\s._\-\)\]\}/&])"#
+        return lower.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// Classifies downloaded subtitle content as forced vs. full using headers + cue density.
+    /// Returns `nil` if the file contains no valid subtitle cues.
+    private static func classifyForcedContent(data: Data, headerHint: String, mediaDuration: Double, isMovie: Bool) -> Bool? {
+        let text = DownloadedSubtitleText.prepared(data).text
+            ?? String(data: data, encoding: .isoLatin1)
+            ?? String(decoding: data, as: UTF8.self)
+        let lines = text.split(whereSeparator: \.isNewline)
+
+        let isAss = text.contains("[Script Info]") || text.contains("Dialogue:")
+        var cueCount = 0
+        for line in lines {
+            if isAss {
+                if line.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("dialogue:") {
+                    cueCount += 1
+                }
+            } else if line.contains("-->") {
+                cueCount += 1
+            }
+        }
+        guard cueCount > 0 else { return nil }
+
+        if isForcedMetadata(headerHint) { return true }
+        let topHeader = lines.prefix(12).joined(separator: "\n")
+        if isForcedMetadata(topHeader) { return true }
+
+        let effectiveSec = mediaDuration > 60 ? mediaDuration : (isMovie ? 5700.0 : 2400.0)
+        let minutes = max(5.0, effectiveSec / 60.0)
+        let cuesPerMin = Double(cueCount) / minutes
+        return cueCount <= 95 && cuesPerMin <= 1.25
+    }
+
     static func search(imdbID: String, season: Int?, episode: Int?, preferredLangs: [String]) async -> [OnlineSubtitle] {
+        await searchAvailable(imdbID: imdbID, season: season, episode: episode, preferredLangs: preferredLangs) ?? []
+    }
+
+    // A failed request is different from a successful search without a preferred language.
+    static func searchAvailable(imdbID: String, season: Int?, episode: Int?, preferredLangs: [String]) async -> [OnlineSubtitle]? {
         let type = (season != nil && episode != nil) ? "series" : "movie"
         let idPath = (season != nil && episode != nil) ? "\(imdbID):\(season!):\(episode!)" : imdbID
         guard let url = URL(string: "https://opensubtitles-v3.strem.io/subtitles/\(type)/\(idPath).json"),
               let (data, resp) = try? await URLSession.shared.data(from: url),
               (resp as? HTTPURLResponse)?.statusCode == 200,
-              let decoded = try? JSONDecoder().decode(Response.self, from: data) else { return [] }
+              let decoded = try? JSONDecoder().decode(Response.self, from: data),
+              decoded.subtitles != nil else { return nil }
 
         let items = (decoded.subtitles ?? []).compactMap { item -> OnlineSubtitle? in
             guard let subURL = URL(string: item.url) else { return nil }
             let language = SubtitleTrackMetadata.languageTag(item.lang) ?? ""
             let name = SubtitleTrackMetadata.languageName(language) ?? "Unknown language"
-            return OnlineSubtitle(id: item.id, lang: language, displayLang: name, url: subURL)
+            let metaText = [item.title, item.name, item.filename, item.url].compactMap { $0 }.joined(separator: " ")
+            let forced = (item.forced == true) || (item.foreign_parts_only == true) || isForcedMetadata(metaText)
+            return OnlineSubtitle(id: item.id, lang: language, displayLang: name, url: subURL, isForced: forced)
         }
 
         func rankStyledFirst(_ list: [OnlineSubtitle]) -> [OnlineSubtitle] {
@@ -2733,9 +2827,7 @@ enum OnlineSubtitleClient {
         return preferred + others
     }
 
-    static func download(_ sub: OnlineSubtitle, filmKey: String) async -> URL? {
-        guard let (data, resp) = try? await URLSession.shared.data(from: sub.url),
-              (resp as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty else { return nil }
+    private static func writeSubtitleData(_ data: Data, for sub: OnlineSubtitle, filmKey: String, suffix: String = "") -> URL? {
         let safeID = sub.id.filter { $0.isLetter || $0.isNumber }
         let urlExt = sub.url.pathExtension.lowercased()
         let prepared = DownloadedSubtitleText.prepared(data)
@@ -2749,11 +2841,56 @@ enum OnlineSubtitleClient {
             ext = "srt"
         }
         let language = SubtitleTrackMetadata.languageTag(sub.lang) ?? "und"
-        let dest = cache.appendingPathComponent("osub-\(filmKey)-\(safeID).\(language).\(ext)")
+        let dest = cache.appendingPathComponent("osub-\(filmKey)-\(safeID)\(suffix).\(language).\(ext)")
         do {
             try prepared.data.write(to: dest, options: .atomic)
             return dest
         } catch { return nil }
+    }
+
+    static func download(_ sub: OnlineSubtitle, filmKey: String) async -> URL? {
+        guard let (data, resp) = try? await URLSession.shared.data(from: sub.url),
+              (resp as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty else { return nil }
+        return writeSubtitleData(data, for: sub, filmKey: filmKey)
+    }
+
+    /// Downloads the first preferred candidate matching the requested forced vs. full mode,
+    /// strictly excluding forced tracks when full subs are requested and vice versa.
+    static func downloadMatching(_ candidates: [OnlineSubtitle],
+                                 filmKey: String,
+                                 forcedOnly: Bool,
+                                 mediaDuration: Double,
+                                 isMovie: Bool) async -> (sub: OnlineSubtitle, url: URL)? {
+        let ordered: [OnlineSubtitle]
+        if forcedOnly {
+            let tagged = candidates.filter(\.isForced)
+            let untagged = candidates.filter { !$0.isForced }
+            ordered = tagged + untagged
+        } else {
+            ordered = candidates.filter { !$0.isForced }
+        }
+
+        let maxAttempts = forcedOnly ? 8 : 6
+        for sub in ordered.prefix(maxAttempts) {
+            if Task.isCancelled { return nil }
+            guard let (data, resp) = try? await URLSession.shared.data(from: sub.url),
+                  let http = resp as? HTTPURLResponse,
+                  http.statusCode == 200, !data.isEmpty else { continue }
+            let disposition = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+            let hint = disposition + " " + sub.url.absoluteString
+            guard let detectedForced = classifyForcedContent(
+                data: data,
+                headerHint: hint,
+                mediaDuration: mediaDuration,
+                isMovie: isMovie
+            ) else { continue }
+            let effectiveForced = sub.isForced || detectedForced
+            guard effectiveForced == forcedOnly else { continue }
+            if let file = writeSubtitleData(data, for: sub, filmKey: filmKey, suffix: forcedOnly ? "-forced" : "") {
+                return (sub, file)
+            }
+        }
+        return nil
     }
 }
 
@@ -3113,15 +3250,21 @@ struct ActiveSpeaker: Equatable, Sendable {
     let speakerBox: CGRect
     let mouthPoint: CGPoint
     let confidence: Double
+    var yaw: Double = 0.0
 }
 
-/// Frame-level face & active-speaker snapshot emitted by `SpeakerSubtitleTracker`.
-/// `activeSpeaker` is strictly `nil` when dialogue comes from an off-screen character or
-/// silent listeners are on screen, keeping subtitles cleanly at the user's configured fallback position.
+/// Frame-level or lookahead face & active-speaker layout used for speaker-following subtitles.
+/// `activeSpeaker` is strictly `nil` when dialogue is off-screen, split across a shot cut, or
+/// only silent listeners appear on screen.
 struct SpeakerLayout: Equatable, Sendable {
     let activeSpeaker: ActiveSpeaker?
     let allFaceBoxes: [CGRect]
     let isSceneCut: Bool
+    var clutterGrid: [Float]? = nil
+    var motionGrid: [Float]? = nil
+    var gridCols: Int = 0
+    var gridRows: Int = 0
+    var isLookahead: Bool = false
 }
 
 /// Research-backed Audio-Visual Active Speaker Detector (LR-ASD IJCV 2025 CoreML Neural Engine +
@@ -3143,6 +3286,7 @@ actor SpeakerSubtitleTracker {
         let id: Int
         var box: CGRect              // normalized top-left origin (0..1)
         var mouthPoint: CGPoint      // normalized top-left origin (0..1)
+        var yaw: Double = 0.0
         var samples: [Sample]
         var faceCrops112: [[Float]]  // rolling 25-frame 112x112 grayscale crops for CoreML LR-ASD
         var prevMouthGrid: [Float]?
@@ -3380,7 +3524,7 @@ actor SpeakerSubtitleTracker {
                 return SpeakerLayout(activeSpeaker: nil, allFaceBoxes: [], isSceneCut: globalCut)
             }
             let held = activeSpeakerID.flatMap { id in tracks.first(where: { $0.id == id }) }.map {
-                ActiveSpeaker(speakerID: $0.id, speakerBox: $0.box, mouthPoint: $0.mouthPoint, confidence: $0.speechConfidence)
+                ActiveSpeaker(speakerID: $0.id, speakerBox: $0.box, mouthPoint: $0.mouthPoint, confidence: $0.speechConfidence, yaw: $0.yaw)
             }
             return SpeakerLayout(activeSpeaker: held, allFaceBoxes: tracks.map(\.box), isSceneCut: false)
         }
@@ -3443,6 +3587,9 @@ actor SpeakerSubtitleTracker {
                     x: tr.mouthPoint.x + (metrics.mouthNorm.x - tr.mouthPoint.x) * alpha,
                     y: tr.mouthPoint.y + (metrics.mouthNorm.y - tr.mouthPoint.y) * alpha
                 )
+                if let obsYaw = obs.yaw?.doubleValue {
+                    tr.yaw = tr.yaw * 0.65 + obsYaw * 0.35
+                }
 
                 let mouthFlux = meanAbsDiff(mouthGrid, tr.prevMouthGrid) * stabilityFactor
                 let rigidFlux = meanAbsDiff(rigidGrid, tr.prevRigidGrid)
@@ -3547,6 +3694,7 @@ actor SpeakerSubtitleTracker {
                     id: nextID,
                     box: box,
                     mouthPoint: metrics.mouthNorm,
+                    yaw: obs.yaw?.doubleValue ?? 0.0,
                     samples: [Sample(time: playbackTime, innerMAR: metrics.innerMAR, outerMAR: metrics.outerMAR, mouthFlux: 0, relFlux: 0)],
                     faceCrops112: crop112.map { [$0] } ?? [],
                     prevMouthGrid: mouthGrid,
@@ -3579,18 +3727,19 @@ actor SpeakerSubtitleTracker {
 
         if let currentID = activeSpeakerID,
            let current = tracks.first(where: { $0.id == currentID }) {
-            let stillSpeaking = current.speechConfidence >= holdThreshold || (now - current.lastHighConfTime) < 1.8
+            let stillSpeaking = current.speechConfidence >= holdThreshold || (now - current.lastHighConfTime) < 0.85
             if let challenger = activeCandidates
                 .filter({ $0.id != currentID })
                 .max(by: { $0.speechConfidence < $1.speechConfidence }),
-               (!stillSpeaking || challenger.speechConfidence > current.speechConfidence * 1.25 + 0.10) {
+               (!stillSpeaking || current.speechConfidence < 0.28 || challenger.speechConfidence > current.speechConfidence * 1.15 + 0.06) {
                 activeSpeakerID = challenger.id
                 return SpeakerLayout(
                     activeSpeaker: ActiveSpeaker(
                         speakerID: challenger.id,
                         speakerBox: challenger.box,
                         mouthPoint: challenger.mouthPoint,
-                        confidence: challenger.speechConfidence
+                        confidence: challenger.speechConfidence,
+                        yaw: challenger.yaw
                     ),
                     allFaceBoxes: allBoxes,
                     isSceneCut: isSceneCut
@@ -3602,7 +3751,8 @@ actor SpeakerSubtitleTracker {
                         speakerID: current.id,
                         speakerBox: current.box,
                         mouthPoint: current.mouthPoint,
-                        confidence: current.speechConfidence
+                        confidence: current.speechConfidence,
+                        yaw: current.yaw
                     ),
                     allFaceBoxes: allBoxes,
                     isSceneCut: isSceneCut
@@ -3618,7 +3768,8 @@ actor SpeakerSubtitleTracker {
                     speakerID: best.id,
                     speakerBox: best.box,
                     mouthPoint: best.mouthPoint,
-                    confidence: best.speechConfidence
+                    confidence: best.speechConfidence,
+                    yaw: best.yaw
                 ),
                 allFaceBoxes: allBoxes,
                 isSceneCut: isSceneCut
@@ -3626,6 +3777,646 @@ actor SpeakerSubtitleTracker {
         }
 
         return SpeakerLayout(activeSpeaker: nil, allFaceBoxes: allBoxes, isSceneCut: isSceneCut)
+    }
+}
+
+struct CueLookaheadPlan: Sendable {
+    let cueStart: Double
+    let cueEnd: Double
+    let normalizedKey: String
+    let layout: SpeakerLayout
+}
+
+/// Pre-analyzes upcoming subtitle cues `[t_start, t_end]` 2–7 s ahead of playback:
+/// - Builds a temporal union face keep-out envelope so captions never cover a face now OR later.
+/// - Identifies the active speaker across the full cue before Frame 0 (eliminating onset lag & mid-cue jumps).
+/// - Detects mid-cue shot cuts (falling back cleanly when a cut splits the cue or shifts faces into the box).
+/// - Computes `24×14` background clutter (gradient saliency) & future motion energy grids.
+actor SpeakerLookaheadPlanner {
+    private struct SampledFrame {
+        let time: Double
+        let width: Int
+        let height: Int
+        let bgra: Data
+        let luma12x8: [Float]
+        let grid24x14: [Float]
+        let clutter24x14: [Float]
+    }
+
+    private struct FrameFace {
+        let box: CGRect
+        let mouth: CGPoint
+        let innerMAR: Double
+        let outerMAR: Double
+        let yaw: Double
+        let mouthGrid: [Float]?
+        let rigidGrid: [Float]?
+    }
+
+    private var cachedPlans = [CueLookaheadPlan]()
+    private var analyzedCueKeys = Set<String>()
+    private var lastDecodedWindowEnd: Double = -100.0
+    private var lastMediaPath: String = ""
+
+    private static let ffmpegExecutable: String? = {
+        var candidates = [String]()
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            candidates.append(execDir.deletingLastPathComponent().appendingPathComponent("Helpers/ffmpeg").path)
+            candidates.append(execDir.appendingPathComponent("ffmpeg").path)
+        }
+        candidates.append(contentsOf: [
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/usr/bin/ffmpeg"
+        ])
+        let fm = FileManager.default
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }()
+
+    static func cueKey(start: Double, text: String) -> String {
+        let bucket = Int((start * 4.0).rounded())
+        let compact = text.lowercased()
+            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\{[^}]+\}"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(bucket)|\(compact.prefix(48))"
+    }
+
+    static func normalizedText(_ text: String) -> String {
+        text.lowercased()
+            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\{[^}]+\}"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func reset() {
+        cachedPlans.removeAll()
+        analyzedCueKeys.removeAll()
+        lastDecodedWindowEnd = -100.0
+        lastMediaPath = ""
+    }
+
+    func lookup(text: String, at time: Double) -> SpeakerLayout? {
+        let target = Self.normalizedText(text)
+        guard !target.isEmpty else { return nil }
+        var best: (plan: CueLookaheadPlan, dist: Double)?
+        for plan in cachedPlans {
+            guard time >= plan.cueStart - 1.2 && time <= plan.cueEnd + 1.2 else { continue }
+            let textMatch = plan.normalizedKey == target
+                || plan.normalizedKey.contains(target.prefix(24))
+                || target.contains(plan.normalizedKey.prefix(24))
+            let dist = abs(time - plan.cueStart) + (textMatch ? 0.0 : 2.5)
+            if textMatch || (time >= plan.cueStart - 0.35 && time <= plan.cueEnd + 0.35) {
+                if best == nil || dist < best!.dist {
+                    best = (plan, dist)
+                }
+            }
+        }
+        return best?.plan.layout
+    }
+
+    func planUpcoming(mediaPath: String,
+                      cues: [SubtitleCueItem],
+                      subDelay: Double,
+                      currentTime: Double,
+                      videoAspect: Double,
+                      cropInset: Int,
+                      cropHeight: Int,
+                      audioFFIndex: Int?,
+                      audioChannels: Int) async -> [CueLookaheadPlan] {
+        if mediaPath != lastMediaPath {
+            reset()
+            lastMediaPath = mediaPath
+        }
+        cachedPlans.removeAll { $0.cueEnd < currentTime - 12.0 }
+        if currentTime + 1.5 < lastDecodedWindowEnd - 8.0 {
+            analyzedCueKeys.removeAll()
+            cachedPlans.removeAll()
+            lastDecodedWindowEnd = -100.0
+        }
+
+        let windowStart = max(0.0, currentTime - 0.2)
+        let windowEnd = currentTime + 7.5
+
+        let upcoming = cues.filter { cue in
+            let s = cue.start + subDelay
+            let e = cue.end + subDelay
+            guard e > windowStart && s <= windowEnd else { return false }
+            let k = Self.cueKey(start: s, text: cue.text)
+            return !analyzedCueKeys.contains(k)
+        }
+        guard !upcoming.isEmpty else { return cachedPlans }
+
+        let decodeStart = max(0.0, (upcoming.map { $0.start + subDelay }.min() ?? windowStart) - 0.25)
+        let decodeEnd = min(decodeStart + 9.0, (upcoming.map { $0.end + subDelay }.max() ?? windowEnd) + 0.25)
+        guard decodeEnd > decodeStart + 0.1 else { return cachedPlans }
+
+        let aspect = max(1.1, min(2.8, videoAspect))
+        let outW = 352
+        let outH = max(120, (Int((Double(outW) / aspect).rounded()) / 2) * 2)
+
+        let frames = await decodeFrames(
+            mediaPath: mediaPath,
+            startTime: decodeStart,
+            endTime: decodeEnd,
+            width: outW,
+            height: outH,
+            cropInset: cropInset,
+            cropHeight: cropHeight
+        )
+        guard !frames.isEmpty else { return cachedPlans }
+        lastDecodedWindowEnd = max(lastDecodedWindowEnd, decodeEnd)
+
+        let audioEnv = await AudioSpeechEnvelope.shared.window(
+            mediaPath: mediaPath,
+            audioFFIndex: audioFFIndex,
+            sourceChannels: audioChannels,
+            around: (decodeStart + decodeEnd) * 0.5
+        )
+
+        var facesByFrame = [[FrameFace]](repeating: [], count: frames.count)
+        for idx in frames.indices {
+            if Task.isCancelled { return cachedPlans }
+            facesByFrame[idx] = detectFaces(in: frames[idx])
+        }
+
+        for cue in upcoming {
+            if Task.isCancelled { break }
+            let s = cue.start + subDelay
+            let e = max(s + 0.35, cue.end + subDelay)
+            let key = Self.cueKey(start: s, text: cue.text)
+            analyzedCueKeys.insert(key)
+
+            let idxs = frames.indices.filter { frames[$0].time >= s - 0.22 && frames[$0].time <= e + 0.22 }
+            guard !idxs.isEmpty else { continue }
+
+            let layout = buildLookaheadLayout(
+                frameIndices: idxs,
+                frames: frames,
+                facesByFrame: facesByFrame,
+                audioWindow: audioEnv
+            )
+            cachedPlans.append(CueLookaheadPlan(
+                cueStart: s,
+                cueEnd: e,
+                normalizedKey: Self.normalizedText(cue.text),
+                layout: layout
+            ))
+        }
+
+        return cachedPlans
+    }
+
+    private func decodeFrames(mediaPath: String,
+                              startTime: Double,
+                              endTime: Double,
+                              width: Int,
+                              height: Int,
+                              cropInset: Int,
+                              cropHeight: Int) async -> [SampledFrame] {
+        let span = max(0.4, endTime - startTime)
+        let fps = 2.5
+
+        if let ffmpeg = Self.ffmpegExecutable {
+            return await Task.detached(priority: .utility) {
+                var vfParts = [String]()
+                if cropInset > 0 && cropHeight > 32 {
+                    vfParts.append("crop=iw:min(ih-\(cropInset),\(cropHeight)):0:min(ih-2,\(cropInset))")
+                }
+                vfParts.append("fps=\(fps)")
+                vfParts.append("scale=\(width):\(height):flags=fast_bilinear")
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: ffmpeg)
+                proc.arguments = [
+                    "-hide_banner", "-loglevel", "error", "-nostdin",
+                    "-ss", String(format: "%.3f", startTime),
+                    "-i", mediaPath,
+                    "-t", String(format: "%.3f", span),
+                    "-an", "-sn", "-dn",
+                    "-vf", vfParts.joined(separator: ","),
+                    "-f", "rawvideo", "-pix_fmt", "bgra",
+                    "pipe:1"
+                ]
+                let outPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = FileHandle.nullDevice
+                do {
+                    try proc.run()
+                } catch {
+                    return []
+                }
+                let raw = outPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+
+                let frameBytes = width * height * 4
+                guard frameBytes > 0 else { return [] }
+                let count = raw.count / frameBytes
+                guard count > 0 else { return [] }
+
+                var result = [SampledFrame]()
+                result.reserveCapacity(count)
+                for i in 0..<count {
+                    let lo = i * frameBytes
+                    let slice = raw.subdata(in: lo..<(lo + frameBytes))
+                    let t = startTime + Double(i) / fps
+                    let (l12, g24, c24) = Self.extractFrameMaps(bgra: slice, width: width, height: height)
+                    result.append(SampledFrame(time: t, width: width, height: height, bgra: slice, luma12x8: l12, grid24x14: g24, clutter24x14: c24))
+                }
+                return result
+            }.value
+        }
+
+        let ext = URL(fileURLWithPath: mediaPath).pathExtension.lowercased()
+        guard ["mp4", "m4v", "mov"].contains(ext) else { return [] }
+        let asset = AVURLAsset(url: URL(fileURLWithPath: mediaPath))
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: width, height: height)
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 0.15, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
+
+        var frames = [SampledFrame]()
+        var t = startTime
+        while t <= endTime && !Task.isCancelled {
+            let cm = CMTime(seconds: t, preferredTimescale: 600)
+            if let cg = try? await gen.image(at: cm).image,
+               let bgra = Self.rasterizeBGRA(cg, width: width, height: height) {
+                let (l12, g24, c24) = Self.extractFrameMaps(bgra: bgra, width: width, height: height)
+                frames.append(SampledFrame(time: t, width: width, height: height, bgra: bgra, luma12x8: l12, grid24x14: g24, clutter24x14: c24))
+            }
+            t += 1.0 / fps
+        }
+        return frames
+    }
+
+    private static func rasterizeBGRA(_ image: CGImage, width: Int, height: Int) -> Data? {
+        var data = Data(count: width * height * 4)
+        let ok = data.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let cs = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(
+                      data: base,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: width * 4,
+                      space: cs,
+                      bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+                  ) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? data : nil
+    }
+
+    private static func extractFrameMaps(bgra: Data, width: Int, height: Int) -> ([Float], [Float], [Float]) {
+        let bpr = width * 4
+        var l12 = [Float](repeating: 0, count: 12 * 8)
+        var g24 = [Float](repeating: 0, count: 24 * 14)
+        var c24 = [Float](repeating: 0, count: 24 * 14)
+
+        bgra.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            func luma(_ x: Int, _ y: Int) -> Float {
+                let cx = min(width - 1, max(0, x))
+                let cy = min(height - 1, max(0, y))
+                let idx = cy * bpr + cx * 4
+                return (0.114 * Float(base[idx]) + 0.587 * Float(base[idx + 1]) + 0.299 * Float(base[idx + 2])) / 255.0
+            }
+
+            for r in 0..<8 {
+                let py = Int((Double(r) + 0.5) / 8.0 * Double(height))
+                for c in 0..<12 {
+                    let px = Int((Double(c) + 0.5) / 12.0 * Double(width))
+                    l12[r * 12 + c] = luma(px, py)
+                }
+            }
+
+            let cellW = max(2, width / 24)
+            let cellH = max(2, height / 14)
+            for r in 0..<14 {
+                let y0 = r * cellH
+                for c in 0..<24 {
+                    let x0 = c * cellW
+                    let cx = x0 + cellW / 2
+                    let cy = y0 + cellH / 2
+                    let center = luma(cx, cy)
+                    g24[r * 24 + c] = center
+                    let dx = abs(luma(cx + cellW / 3, cy) - luma(cx - cellW / 3, cy))
+                    let dy = abs(luma(cx, cy + cellH / 3) - luma(cx, cy - cellH / 3))
+                    let diag = abs(luma(x0 + 1, y0 + 1) - luma(x0 + cellW - 2, y0 + cellH - 2))
+                    c24[r * 24 + c] = min(1.0, (dx + dy + diag * 0.7) * 0.85)
+                }
+            }
+        }
+        return (l12, g24, c24)
+    }
+
+    private func samplePatch(bgra: Data, width: Int, height: Int, normRect: CGRect, cols: Int = 8, rows: Int = 6) -> [Float]? {
+        let bpr = width * 4
+        let x0 = max(0.0, min(1.0, Double(normRect.minX)))
+        let y0 = max(0.0, min(1.0, Double(normRect.minY)))
+        let rw = max(0.005, min(1.0 - x0, Double(normRect.width)))
+        let rh = max(0.005, min(1.0 - y0, Double(normRect.height)))
+        var grid = [Float]()
+        grid.reserveCapacity(cols * rows)
+        bgra.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            for r in 0..<rows {
+                let py = min(height - 1, max(0, Int(((y0 + (Double(r) + 0.5) / Double(rows) * rh) * Double(height)).rounded(.down))))
+                let rowOff = py * bpr
+                for c in 0..<cols {
+                    let px = min(width - 1, max(0, Int(((x0 + (Double(c) + 0.5) / Double(cols) * rw) * Double(width)).rounded(.down))))
+                    let idx = rowOff + px * 4
+                    grid.append((0.114 * Float(base[idx]) + 0.587 * Float(base[idx + 1]) + 0.299 * Float(base[idx + 2])) / 255.0)
+                }
+            }
+        }
+        return grid.count == cols * rows ? grid : nil
+    }
+
+    private func makeCGImage(from frame: SampledFrame) -> CGImage? {
+        let cfData = frame.bgra as CFData
+        guard let provider = CGDataProvider(data: cfData),
+              let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let info = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+        return CGImage(
+            width: frame.width,
+            height: frame.height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: frame.width * 4,
+            space: cs,
+            bitmapInfo: info,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
+    }
+
+    private func detectFaces(in frame: SampledFrame) -> [FrameFace] {
+        guard let cg = makeCGImage(from: frame) else { return [] }
+        let req = VNDetectFaceLandmarksRequest()
+        let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+        try? handler.perform([req])
+        let obsList = (req.results ?? []).filter { $0.boundingBox.width >= 0.032 && $0.boundingBox.height >= 0.042 }
+        var out = [FrameFace]()
+        out.reserveCapacity(obsList.count)
+
+        for obs in obsList {
+            let bbox = obs.boundingBox
+            let box = CGRect(
+                x: max(0, min(1, bbox.origin.x)),
+                y: max(0, min(1, 1.0 - bbox.origin.y - bbox.size.height)),
+                width: max(0, min(1, bbox.size.width)),
+                height: max(0, min(1, bbox.size.height))
+            )
+            var mouthLocal = CGPoint(x: 0.5, y: 0.25)
+            var innerMAR = 0.0
+            var outerMAR = 0.0
+
+            if let landmarks = obs.landmarks,
+               let outerPts = landmarks.outerLips?.normalizedPoints,
+               outerPts.count >= 6 {
+                let leftCorner = outerPts.min(by: { $0.x < $1.x }) ?? outerPts[0]
+                let rightCorner = outerPts.max(by: { $0.x < $1.x }) ?? outerPts[0]
+                let dx = Double(rightCorner.x - leftCorner.x)
+                let dy = Double(rightCorner.y - leftCorner.y)
+                let mouthWidth = hypot(dx, dy)
+                if mouthWidth >= 0.08 {
+                    let vx = -dy / mouthWidth
+                    let vy = dx / mouthWidth
+                    let oProjs = outerPts.map { Double($0.x) * vx + Double($0.y) * vy }
+                    if let oMin = oProjs.min(), let oMax = oProjs.max() {
+                        outerMAR = max(0.0, (oMax - oMin) / mouthWidth)
+                    }
+                    if let innerPts = landmarks.innerLips?.normalizedPoints, innerPts.count >= 4 {
+                        let iProjs = innerPts.map { Double($0.x) * vx + Double($0.y) * vy }
+                        if let iMin = iProjs.min(), let iMax = iProjs.max() {
+                            innerMAR = max(0.0, (iMax - iMin) / mouthWidth)
+                        }
+                    }
+                    let cx = outerPts.reduce(0.0) { $0 + Double($1.x) } / Double(outerPts.count)
+                    let cy = outerPts.reduce(0.0) { $0 + Double($1.y) } / Double(outerPts.count)
+                    mouthLocal = CGPoint(x: cx, y: cy)
+                }
+            }
+
+            let mouth = CGPoint(
+                x: bbox.origin.x + mouthLocal.x * bbox.size.width,
+                y: 1.0 - (bbox.origin.y + mouthLocal.y * bbox.size.height)
+            )
+            let mouthROI = CGRect(x: mouth.x - box.width * 0.21, y: mouth.y - box.height * 0.11, width: box.width * 0.42, height: box.height * 0.22)
+            let rigidROI = CGRect(x: box.midX - box.width * 0.22, y: box.minY + box.height * 0.12, width: box.width * 0.44, height: box.height * 0.20)
+            let mGrid = samplePatch(bgra: frame.bgra, width: frame.width, height: frame.height, normRect: mouthROI)
+            let rGrid = samplePatch(bgra: frame.bgra, width: frame.width, height: frame.height, normRect: rigidROI)
+
+            out.append(FrameFace(
+                box: box,
+                mouth: mouth,
+                innerMAR: innerMAR,
+                outerMAR: outerMAR,
+                yaw: obs.yaw?.doubleValue ?? 0.0,
+                mouthGrid: mGrid,
+                rigidGrid: rGrid
+            ))
+        }
+        return out
+    }
+
+    private func meanAbsDiff(_ a: [Float], _ b: [Float]) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return 0 }
+        var s = 0.0
+        for i in 0..<a.count { s += abs(Double(a[i] - b[i])) }
+        return s / Double(a.count)
+    }
+
+    private func buildLookaheadLayout(frameIndices: [Int],
+                                      frames: [SampledFrame],
+                                      facesByFrame: [[FrameFace]],
+                                      audioWindow: AudioEnvelopeWindow?) -> SpeakerLayout {
+        let cellCount = 24 * 14
+        var clutterAvg = [Float](repeating: 0, count: cellCount)
+        var motionAvg = [Float](repeating: 0, count: cellCount)
+        let nFrames = Float(frameIndices.count)
+        for fi in frameIndices {
+            let c = frames[fi].clutter24x14
+            for k in 0..<cellCount { clutterAvg[k] += c[k] / nFrames }
+        }
+        if frameIndices.count >= 2 {
+            let pairs = Float(frameIndices.count - 1)
+            for p in 1..<frameIndices.count {
+                let a = frames[frameIndices[p - 1]].grid24x14
+                let b = frames[frameIndices[p]].grid24x14
+                for k in 0..<cellCount { motionAvg[k] += abs(b[k] - a[k]) / pairs }
+            }
+        }
+
+        var shots = [[Int]]()
+        var currentShot = [frameIndices[0]]
+        for p in 1..<frameIndices.count {
+            let prevIdx = frameIndices[p - 1]
+            let currIdx = frameIndices[p]
+            let diff = meanAbsDiff(frames[prevIdx].luma12x8, frames[currIdx].luma12x8)
+            if diff >= 0.24 {
+                shots.append(currentShot)
+                currentShot = [currIdx]
+            } else {
+                currentShot.append(currIdx)
+            }
+        }
+        shots.append(currentShot)
+
+        let allCueFaceBoxes = frameIndices.flatMap { facesByFrame[$0].map(\.box) }
+        let hasCut = shots.count > 1
+
+        guard let dominantShot = shots.max(by: { $0.count < $1.count }) else {
+            return SpeakerLayout(activeSpeaker: nil, allFaceBoxes: allCueFaceBoxes, isSceneCut: hasCut, clutterGrid: clutterAvg, motionGrid: motionAvg, gridCols: 24, gridRows: 14, isLookahead: true)
+        }
+
+        if hasCut && Double(dominantShot.count) / Double(frameIndices.count) < 0.65 {
+            return SpeakerLayout(activeSpeaker: nil, allFaceBoxes: allCueFaceBoxes, isSceneCut: true, clutterGrid: clutterAvg, motionGrid: motionAvg, gridCols: 24, gridRows: 14, isLookahead: true)
+        }
+
+        struct CueTrack {
+            var boxes: [CGRect]
+            var mouths: [CGPoint]
+            var innerMARs: [Double]
+            var outerMARs: [Double]
+            var yaws: [Double]
+            var mouthGrids: [[Float]]
+            var rigidGrids: [[Float]]
+        }
+
+        var tracks = [CueTrack]()
+        for fi in dominantShot {
+            let fList = facesByFrame[fi]
+            var used = Set<Int>()
+            for f in fList {
+                var bestIdx: Int?
+                var bestDist = Double.greatestFiniteMagnitude
+                for (ti, tr) in tracks.enumerated() where !used.contains(ti) {
+                    guard let last = tr.boxes.last else { continue }
+                    let d = hypot(Double(f.box.midX - last.midX), Double(f.box.midY - last.midY))
+                    let thresh = max(0.16, Double(max(f.box.width, last.width)) * 1.4)
+                    if d < thresh && d < bestDist {
+                        bestDist = d
+                        bestIdx = ti
+                    }
+                }
+                if let ti = bestIdx {
+                    used.insert(ti)
+                    tracks[ti].boxes.append(f.box)
+                    tracks[ti].mouths.append(f.mouth)
+                    tracks[ti].innerMARs.append(f.innerMAR)
+                    tracks[ti].outerMARs.append(f.outerMAR)
+                    tracks[ti].yaws.append(f.yaw)
+                    if let mg = f.mouthGrid { tracks[ti].mouthGrids.append(mg) }
+                    if let rg = f.rigidGrid { tracks[ti].rigidGrids.append(rg) }
+                } else {
+                    tracks.append(CueTrack(
+                        boxes: [f.box],
+                        mouths: [f.mouth],
+                        innerMARs: [f.innerMAR],
+                        outerMARs: [f.outerMAR],
+                        yaws: [f.yaw],
+                        mouthGrids: f.mouthGrid.map { [$0] } ?? [],
+                        rigidGrids: f.rigidGrid.map { [$0] } ?? []
+                    ))
+                }
+            }
+        }
+
+        if let audioWindow {
+            let speechPeak = dominantShot.compactMap { audioWindow.sample(at: frames[$0].time) }.max() ?? 0.0
+            if speechPeak < 0.07 {
+                return SpeakerLayout(activeSpeaker: nil, allFaceBoxes: allCueFaceBoxes, isSceneCut: hasCut, clutterGrid: clutterAvg, motionGrid: motionAvg, gridCols: 24, gridRows: 14, isLookahead: true)
+            }
+        }
+
+        var scored = [(track: CueTrack, score: Double, unionBox: CGRect, meanMouth: CGPoint, meanYaw: Double)]()
+        for tr in tracks {
+            let minNeeded = max(1, Int(ceil(Double(dominantShot.count) * 0.45)))
+            guard tr.boxes.count >= minNeeded else { continue }
+
+            let combined = zip(tr.innerMARs, tr.outerMARs).map { $0 * 0.72 + $1 * 0.28 }
+            let peakInner = tr.innerMARs.max() ?? 0.0
+            let marSpread = (combined.max() ?? 0.0) - (combined.min() ?? 0.0)
+
+            var avgMouthFlux = 0.0
+            var avgRelFlux = 0.0
+            if tr.mouthGrids.count >= 2 {
+                var mfSum = 0.0
+                var rfSum = 0.0
+                let pairs = tr.mouthGrids.count - 1
+                for i in 1..<tr.mouthGrids.count {
+                    let mf = meanAbsDiff(tr.mouthGrids[i], tr.mouthGrids[i - 1])
+                    let rf = (i < tr.rigidGrids.count) ? meanAbsDiff(tr.rigidGrids[i], tr.rigidGrids[i - 1]) : 0.015
+                    mfSum += mf
+                    rfSum += mf / max(0.014, rf * 1.15)
+                }
+                avgMouthFlux = mfSum / Double(pairs)
+                avgRelFlux = rfSum / Double(pairs)
+            }
+
+            let speakingVisual = (peakInner >= 0.055 && marSpread >= 0.032)
+                || (avgMouthFlux >= 0.018 && avgRelFlux >= 1.38 && (peakInner >= 0.042 || marSpread >= 0.022))
+
+            var conf = 0.0
+            if speakingVisual {
+                conf = min(1.0, 0.50 + marSpread * 2.5 + min(0.32, max(0.0, (avgRelFlux - 1.25) * 0.20)) + min(0.15, peakInner * 0.8))
+            } else if tracks.count == 1 && peakInner >= 0.048 && avgMouthFlux >= 0.014 {
+                conf = min(0.75, 0.48 + marSpread * 2.0 + avgMouthFlux * 4.0)
+            }
+
+            guard conf >= 0.48 else { continue }
+
+            var unionBox = tr.boxes[0]
+            for b in tr.boxes.dropFirst() { unionBox = unionBox.union(b) }
+            let meanMouth = CGPoint(
+                x: tr.mouths.reduce(0.0) { $0 + $1.x } / CGFloat(tr.mouths.count),
+                y: tr.mouths.reduce(0.0) { $0 + $1.y } / CGFloat(tr.mouths.count)
+            )
+            let meanYaw = tr.yaws.reduce(0.0, +) / Double(tr.yaws.count)
+            scored.append((tr, conf, unionBox, meanMouth, meanYaw))
+        }
+
+        var envelopes = [CGRect]()
+        for b in allCueFaceBoxes {
+            if let idx = envelopes.firstIndex(where: { $0.insetBy(dx: -0.02, dy: -0.02).intersects(b) }) {
+                envelopes[idx] = envelopes[idx].union(b)
+            } else {
+                envelopes.append(b)
+            }
+        }
+
+        guard let winner = scored.max(by: { $0.score < $1.score }) else {
+            return SpeakerLayout(activeSpeaker: nil, allFaceBoxes: envelopes, isSceneCut: hasCut, clutterGrid: clutterAvg, motionGrid: motionAvg, gridCols: 24, gridRows: 14, isLookahead: true)
+        }
+
+        let spatialID = Int((winner.meanMouth.x * 10.0).rounded()) * 100 + Int((winner.meanMouth.y * 10.0).rounded())
+        let active = ActiveSpeaker(
+            speakerID: spatialID,
+            speakerBox: winner.unionBox,
+            mouthPoint: winner.meanMouth,
+            confidence: winner.score,
+            yaw: winner.meanYaw
+        )
+
+        return SpeakerLayout(
+            activeSpeaker: active,
+            allFaceBoxes: envelopes,
+            isSceneCut: hasCut,
+            clutterGrid: clutterAvg,
+            motionGrid: motionAvg,
+            gridCols: 24,
+            gridRows: 14,
+            isLookahead: true
+        )
     }
 }
 
@@ -3648,6 +4439,11 @@ final class Playback: ObservableObject {
     private let pipController = PiPController()
     private let routeMonitor = CoreAudioRouteMonitor()
     private let speakerTracker = SpeakerSubtitleTracker()
+    private let lookaheadPlanner = SpeakerLookaheadPlanner()
+    private var lookaheadTask: Task<Void, Never>?
+    private var lookaheadCues: [SubtitleCueItem] = []
+    private var lookaheadCuesKey: String = ""
+    private var cachedLookaheadPlans: [CueLookaheadPlan] = []
     private let spatialAudio = SpatialAudioEngine()
     private let dacController = AudiophileDACController()
     private let hdmiChannelLayout = HDMIAutoChannelLayout()
@@ -3671,7 +4467,9 @@ final class Playback: ObservableObject {
             !film.isProtected(from: Set(defaults.stringArray(forKey: "privateFolders") ?? []))
     }
 
+    let sharePlay = SharePlayController()
     let couchRemote = CouchRemoteServer()
+    private var privateListeningPreMute: Bool?
     let chromecast = ChromecastEngine()
     let dlna = DLNACastEngine()
     private let servers: [MediaServer]
@@ -3680,11 +4478,12 @@ final class Playback: ObservableObject {
 
     private var sleepActivity: NSObjectProtocol?
     private var started = false
-    private var letterboxStarted = false
-    private var letterboxVerified = false
-    private var preCroppedHeight: Int?
-    private var preCroppedWidth: Int?
-    private var preCroppedInset: Int = 0
+    private var liveLetterbox = LiveLetterbox()
+    private var cropTimeline: MovieCropTimeline?
+    private var lastCropTimelineCheck = Date.distantPast
+    private var observedCrops = [Int: Int]()
+    private var liveLetterboxEnabled = false
+    private var lastLetterboxSample = Date.distantPast
     private var resolvedAudioDevice: CoreAudioDevice?
     private var dv5ShaderActive = false
     private var hwdecFallbackTried = false
@@ -3695,7 +4494,6 @@ final class Playback: ObservableObject {
     private var syncedTrack: String?
     private var pendingSeek: (target: Double, until: Date)?
     private var syncTask: Task<Void, Never>?
-    private var letterboxTask: Task<Void, Never>?
     private var segmentTask: Task<Void, Never>?
     private var onlineSubTask: Task<Void, Never>?
     private var autoSubTask: Task<Void, Never>?
@@ -3838,6 +4636,7 @@ final class Playback: ObservableObject {
     @Published var time = 0.0
     @Published var duration = 0.0
     @Published var volume = 100.0
+    @Published private(set) var volumeBoostDB = 0.0
     @Published var speed = 1.0
     @Published var audioDelay = 0.0
     @Published var audioProfile = "normal"
@@ -4154,9 +4953,10 @@ final class Playback: ObservableObject {
             ?? defaults.object(forKey: "subPosPercentPicture") as? Double
             ?? 4.0
         ))
+        // Default and Speaker modes always read the single shared height variable
         subPosScreen = min(100, max(0,
-            defaults.object(forKey: "subPosScreen." + key) as? Double
-            ?? defaults.object(forKey: "subPosPercentScreen") as? Double
+            defaults.object(forKey: "subPosPercentScreen") as? Double
+            ?? defaults.object(forKey: "subPosScreen." + key) as? Double
             ?? 5.0
         ))
         subBackdrop = defaults.object(forKey: "subBackdrop." + key) as? Bool
@@ -4179,6 +4979,9 @@ final class Playback: ObservableObject {
         defaults.set(subtitleFontSize, forKey: "subSize." + key)
         defaults.set(subPosPicture, forKey: "subPosPicture." + key)
         defaults.set(subPosScreen, forKey: "subPosScreen." + key)
+        // Keep Default & Speaker height unified globally across both modes, Settings, and titles
+        defaults.set(subPosScreen, forKey: "subPosPercentScreen")
+        defaults.set(subPosPicture, forKey: "subPosPercentPicture")
         defaults.set(subBackdrop, forKey: "subBackdrop." + key)
         hasCustomSubtitleStyle = true
         applyMpvSubtitleStyle()
@@ -4226,7 +5029,27 @@ final class Playback: ObservableObject {
         surface.send(["set", "sub-back-color", subBackdrop ? "#90000000" : "#00000000"])
     }
 
-    /// Starts or stops the lightweight CoreML LR-ASD / Apple Vision lip-movement loop based on subtitle mode and playback state.
+    /// Returns a pre-analyzed future-frame lookahead layout for the subtitle cue at `currentTime`, if ready.
+    func lookaheadLayout(for text: String, at currentTime: Double) -> SpeakerLayout? {
+        let target = SpeakerLookaheadPlanner.normalizedText(text)
+        guard !target.isEmpty else { return nil }
+        var best: (plan: CueLookaheadPlan, dist: Double)?
+        for plan in cachedLookaheadPlans {
+            guard currentTime >= plan.cueStart - 1.2 && currentTime <= plan.cueEnd + 1.2 else { continue }
+            let textMatch = plan.normalizedKey == target
+                || plan.normalizedKey.contains(target.prefix(24))
+                || target.contains(plan.normalizedKey.prefix(24))
+            let dist = abs(currentTime - plan.cueStart) + (textMatch ? 0.0 : 2.5)
+            if textMatch || (currentTime >= plan.cueStart - 0.35 && currentTime <= plan.cueEnd + 0.35) {
+                if best == nil || dist < best!.dist {
+                    best = (plan, dist)
+                }
+            }
+        }
+        return best?.plan.layout
+    }
+
+    /// Starts or stops the lightweight CoreML LR-ASD / Apple Vision lip-movement loop + future-frame lookahead planner.
     func updateSpeakerTracking() {
         let modeActive = subPlacementMode == "speaker"
         let hasTextSubs = subsVisible && !captions.isEmpty && captions != "no" && !currentTrackUsesMpvSubRenderer
@@ -4237,12 +5060,71 @@ final class Playback: ObservableObject {
         if !shouldRun {
             speakerTask?.cancel()
             speakerTask = nil
+            lookaheadTask?.cancel()
+            lookaheadTask = nil
             if !modeActive || inPiP || !hasTextSubs {
                 speakerLayout = nil
+                cachedLookaheadPlans = []
                 let tracker = speakerTracker
-                Task { await tracker.reset() }
+                let planner = lookaheadPlanner
+                Task {
+                    await tracker.reset()
+                    await planner.reset()
+                }
             }
             return
+        }
+
+        if lookaheadTask == nil && film.url.isFileURL {
+            lookaheadTask = Task(priority: .utility) { [weak self] in
+                while !Task.isCancelled {
+                    guard let self else { break }
+                    let state = await MainActor.run {
+                        (
+                            path: self.primaryMediaPath,
+                            cap: self.captions,
+                            subDelay: self.subDelay,
+                            nowT: self.time,
+                            aspect: self.videoAspect,
+                            cropY: self.cropInset,
+                            cropH: self.cropHeight,
+                            src: self.activeSubtitleSource(),
+                            cachedKey: self.lookaheadCuesKey,
+                            cues: self.lookaheadCues
+                        )
+                    }
+                    let desiredKey = "\(state.path)|\(state.cap)|\(state.src.path ?? "")|\(state.src.ffIndex ?? -1)"
+                    var activeCues = state.cues
+                    if desiredKey != state.cachedKey || activeCues.isEmpty {
+                        let loaded = await SubtitleCueIO.loadCues(mediaPath: state.path, subPath: state.src.path, subFFIndex: state.src.ffIndex)
+                        activeCues = loaded
+                        await self.lookaheadPlanner.reset()
+                        await MainActor.run {
+                            self.lookaheadCuesKey = desiredKey
+                            self.lookaheadCues = loaded
+                            self.cachedLookaheadPlans = []
+                        }
+                    }
+                    if !activeCues.isEmpty {
+                        let plans = await self.lookaheadPlanner.planUpcoming(
+                            mediaPath: state.path,
+                            cues: activeCues,
+                            subDelay: state.subDelay,
+                            currentTime: state.nowT,
+                            videoAspect: state.aspect,
+                            cropInset: state.cropY,
+                            cropHeight: state.cropH,
+                            audioFFIndex: state.src.audioFFIndex,
+                            audioChannels: state.src.audioChannels
+                        )
+                        await MainActor.run {
+                            guard !Task.isCancelled, self.subPlacementMode == "speaker" else { return }
+                            self.cachedLookaheadPlans = plans
+                        }
+                    }
+                    try? await Task.sleep(for: .milliseconds(1600))
+                }
+            }
         }
 
         guard speakerTask == nil else { return }
@@ -4560,6 +5442,7 @@ final class Playback: ObservableObject {
                 || previousBitstream != route.bitstream else { return }
 
             bitstream = route.bitstream
+            volumeBoostDB = 0
             let exclusiveDAC = shouldUseExclusiveDAC(device: route.device, bitstream: route.bitstream)
             let wantExclusive = route.bitstream || exclusiveDAC
             configureHDMIChannelLayout()
@@ -4633,7 +5516,7 @@ final class Playback: ObservableObject {
             }
 
             if !route.bitstream, let dev = route.device {
-                let maxVol: Double = (inAirPlayVideo || dev.isAirPods) ? 100.0 : 200.0
+                let maxVol: Double = 100.0
                 let restoredVol = rememberedVolume(for: dev, maxVol: maxVol)
                 volume = restoredVol
                 surface.send(["set", "volume", String(format: "%.1f", restoredVol)])
@@ -4729,6 +5612,7 @@ final class Playback: ObservableObject {
         // Mute mpv immediately BEFORE priming SpatialAudioEngine so AirPods never play
         // a 300ms stereo burst followed by a repeated multichannel burst.
         surface.send(["set", "mute", "yes"])
+        volumeBoostDB = 0
 
         if spatialAudioActive {
             spatialAudio.stop()
@@ -4868,11 +5752,8 @@ final class Playback: ObservableObject {
         var initialVideoCrop: String?
         if !keepBars && film.url.isFileURL {
             if let cached = await Letterbox.shared.cached(for: film) {
-                letterboxVerified = true
                 if cached.inset > 0 && cached.inset <= cached.height / 4 {
-                    preCroppedWidth = cached.width
-                    preCroppedHeight = cached.height
-                    preCroppedInset = cached.inset
+                    liveLetterbox.seed(cached.inset)
                     cropHeight = cached.height
                     cropInset = cached.inset
                     initialVideoCrop = "\(cached.width)x\(cached.height - 2 * cached.inset)+0+\(cached.inset)"
@@ -4901,7 +5782,7 @@ final class Playback: ObservableObject {
         eqBands = GraphicEQStore.load(forDeviceUID: route.device?.uid ?? "")
         bitstream = route.bitstream
         if !route.bitstream, let dev = route.device {
-            let maxVol: Double = dev.isAirPods ? 100.0 : 200.0
+            let maxVol: Double = 100.0
             volume = rememberedVolume(for: dev, maxVol: maxVol)
             lastContourBucket = volume < 40.0 ? Int((volume / 5.0).rounded()) : 8
         }
@@ -4963,7 +5844,7 @@ final class Playback: ObservableObject {
             "cache": "yes", "demuxer-max-bytes": "400MiB", "demuxer-max-back-bytes": "100MiB",
             "demuxer-readahead-secs": "30",
             "audio-channels": "auto-safe", "audio-normalize-downmix": "no", "audio-buffer": isAirPlayAudio ? "1.0" : "0.2",
-            "ad-lavc-downmix": "no", "ad-lavc-o": "drc_scale=0", "replaygain": "no", "volume-max": "200", "volume": String(format: "%.1f", volume),
+            "ad-lavc-downmix": "no", "ad-lavc-o": "drc_scale=0", "replaygain": "no", "volume-max": "100", "volume": String(format: "%.1f", volume),
             "audio-pitch-correction": "yes",
             "audio-swresample-o": swresampleOption(for: route.device),
             "audio-stream-silence": (route.bitstream || isAirPlayAudio) ? "yes" : "no",
@@ -4993,6 +5874,10 @@ final class Playback: ObservableObject {
         if defaults.bool(forKey: "enableIVTC") {
             options["vf"] = "lavfi=[pullup]"
             options["deinterlace"] = "no"
+        }
+        if !keepBars && !film.isBluRayDisc && !film.isDVDDisc {
+            options["vf"] = [options["vf"], LiveLetterbox.filter].compactMap { $0 }.joined(separator: ",")
+            liveLetterboxEnabled = true
         }
         if !alang.isEmpty { options["alang"] = alang }
         if !slang.isEmpty { options["slang"] = slang }
@@ -5197,6 +6082,15 @@ final class Playback: ObservableObject {
         watchParty.onRoomsChanged = { [weak self] in
             self?.objectWillChange.send()
         }
+        sharePlay.onStatusToast = { [weak self] msg in self?.showSyncStatus(msg) }
+        sharePlay.currentStateProvider = { [weak self] in
+            guard let self else { return (0, true, 1.0) }
+            return (self.time, self.paused, self.speed)
+        }
+        sharePlay.onRemoteSync = { [weak self] targetTime, remotePaused, remoteSpeed, isHeartbeat in
+            self?.watchParty.onRemoteSync?(targetTime, remotePaused, remoteSpeed, isHeartbeat)
+        }
+        sharePlay.startListening()
         watchParty.onStatusToast = { [weak self] msg in
             self?.showSyncStatus(msg)
             self?.objectWillChange.send()
@@ -5313,9 +6207,19 @@ final class Playback: ObservableObject {
                 }
                 guard let self, let imdbID, !Task.isCancelled, !self.finished else { return }
                 let results = await OnlineSubtitleClient.search(imdbID: imdbID, season: season, episode: episode, preferredLangs: langs)
-                guard let best = results.first,
-                      let file = await OnlineSubtitleClient.download(best, filmKey: key),
+                let prefSet = Set(langs.map { $0.lowercased() })
+                let matchingLangs = results.filter { prefSet.contains($0.lang) || prefSet.contains(String($0.lang.prefix(2))) }
+                let dur = await MainActor.run { self.duration }
+                let wantForced = await MainActor.run { self.wantsForcedOnlySubtitles }
+                guard let picked = await OnlineSubtitleClient.downloadMatching(
+                          matchingLangs.isEmpty ? results : matchingLangs,
+                          filmKey: key,
+                          forcedOnly: wantForced,
+                          mediaDuration: dur,
+                          isMovie: isMovie
+                      ),
                       !Task.isCancelled, !self.finished else { return }
+                let file = picked.url
                 self.airPlay.prepare(
                     mediaURL: targetURL,
                     videoCodec: vCodec,
@@ -5337,6 +6241,7 @@ final class Playback: ObservableObject {
         guard !finished else { return }
         if active {
             inAirPlayVideo = true
+            setVolumeBoost(0)
             airPlayModeLabel = airPlay.qualityLabel
             surface.send(["set", "pause", "yes"])
             spatialAudio.stop()
@@ -5382,6 +6287,7 @@ final class Playback: ObservableObject {
             }
         }
         inChromecast = true
+        setVolumeBoost(0)
         chromecastDeviceName = device.name
         surface.send(["set", "pause", "yes"])
         spatialAudio.stop()
@@ -5440,6 +6346,7 @@ final class Playback: ObservableObject {
         }
         activeDLNADevice = device
         inDLNA = true
+        setVolumeBoost(0)
         dlnaDeviceName = device.name
         surface.send(["set", "pause", "yes"])
         spatialAudio.stop()
@@ -5552,6 +6459,16 @@ final class Playback: ObservableObject {
     func seek(to target: Double) {
         let clamped = duration > 0 ? max(0, min(duration, target)) : max(0, target)
         lastSeekAt = Date()
+        if liveLetterboxEnabled {
+            let known = observedCrops[Int(clamped.rounded())] ?? cropTimeline?.estimate(at: clamped)
+            let proposed = known ?? (abs(clamped - time) <= 15 ? cropInset : 0)
+            liveLetterbox.seed(proposed)
+            if proposed == 0 { restoreFrame() }
+            else if proposed != cropInset, let width = Int(surface.read("video-params/w")),
+                    let height = Int(surface.read("video-params/h")), proposed <= height / 4 {
+                applyCropFilter(width: width, height: height, inset: proposed)
+            }
+        }
         pendingSeek = (clamped, Date().addingTimeInterval(0.9))
         time = clamped
         if inAirPlayVideo {
@@ -5568,6 +6485,7 @@ final class Playback: ObservableObject {
         }
         surface.send(["seek", String(clamped), "absolute"])
         watchParty.broadcastLocalAction(time: clamped, paused: paused, speed: speed)
+        sharePlay.broadcastLocalAction(time: clamped, paused: paused, speed: speed)
         if nativeAppleHDRActive { nativeHDR.seek(to: clamped) }
         if spatialAudioActive {
             spatialAudio.seek(to: max(0, clamped - audioDelay))
@@ -5605,14 +6523,14 @@ final class Playback: ObservableObject {
         }
         if announce {
             watchParty.broadcastLocalAction(time: time, paused: paused, speed: clamped)
+            sharePlay.broadcastLocalAction(time: time, paused: paused, speed: clamped)
             showSyncStatus(String(format: "Speed %.2g×", clamped))
         }
     }
 
     func setVolume(_ value: Double) {
         guard !bitstream else { return }
-        let maxVol: Double = (inAirPlayVideo || spatialAudioActive) ? 100 : 200
-        let wasBoosted = volume > 100.5
+        let maxVol: Double = 100
         let clamped = min(maxVol, max(0, value))
         volume = clamped
         if !isScrubMuting && clamped >= 1.0, let dev = resolvedAudioDevice {
@@ -5629,10 +6547,29 @@ final class Playback: ObservableObject {
         } else {
             surface.send(["set", "volume", String(clamped)])
             let contourBucket = clamped < 40.0 ? Int((clamped / 5.0).rounded()) : 8
-            if wasBoosted != (clamped > 100.5) || contourBucket != lastContourBucket {
+            if contourBucket != lastContourBucket {
                 lastContourBucket = contourBucket
                 scheduleAudioFilterChain(delayMs: 180)
             }
+        }
+    }
+
+    var volumeBoostAvailable: Bool {
+        !isAudioSyncTest && !bitstream && !spatialAudioActive && !spatialStarting &&
+            !inAirPlayVideo && !inChromecast && !inDLNA &&
+            resolvedAudioDevice?.transport != "AirPlay" &&
+            !shouldUseExclusiveDAC(device: resolvedAudioDevice, bitstream: bitstream)
+    }
+
+    func setVolumeBoost(_ decibels: Double) {
+        let gain = volumeBoostAvailable ? PlaybackVolumeBoost.clamped(decibels) : 0
+        guard gain != volumeBoostDB else { return }
+        volumeBoostDB = gain
+        if gain == 0 {
+            audioFilterDebounceTask?.cancel()
+            applyAudioFilterChain()
+        } else {
+            scheduleAudioFilterChain()
         }
     }
 
@@ -5800,15 +6737,16 @@ final class Playback: ObservableObject {
             filters.append("lowshelf=f=90:g=-3,dynaudnorm=f=250:g=31:r=0.35:m=8:s=15:c=1")
         }
         let bitPerfectDAC = shouldUseExclusiveDAC(device: resolvedAudioDevice, bitstream: bitstream)
-        if volume > 100.5 {
-            filters.append("alimiter=limit=0.95:attack=5:release=50")
-        } else if !bitPerfectDAC && resolvedAudioDevice?.isDigitalVideoAudio != true && volume > 0.5 && volume < 40.0 {
+        if !bitPerfectDAC && resolvedAudioDevice?.isDigitalVideoAudio != true && volume > 0.5 && volume < 40.0 {
             let t = min(1.0, max(0.0, (40.0 - volume) / 30.0))
             let lowBoost = (4.5 * t * 10.0).rounded() / 10.0
             let highBoost = (2.5 * t * 10.0).rounded() / 10.0
             if lowBoost >= 0.4 {
                 filters.append(String(format: "lowshelf=f=85:t=q:w=0.7:g=%.1f,highshelf=f=10000:t=q:w=0.7:g=%.1f", lowBoost, highBoost))
             }
+        }
+        if volumeBoostAvailable {
+            filters.append(contentsOf: PlaybackVolumeBoost.filters(decibels: volumeBoostDB))
         }
         var afParts = [String]()
         if abs(speed - 1.0) >= 0.01 && Self.hasRubberband {
@@ -6227,6 +7165,25 @@ final class Playback: ObservableObject {
         }
     }
 
+    func startSharePlay() {
+        let displayTitle = match?.title ?? match?.name ?? film.title
+        let itemID: String
+        if let mid = match?.id {
+            if let s = film.season, let e = film.episode {
+                itemID = "tmdb:tv:\(mid):s\(s)e\(e)"
+            } else {
+                itemID = "tmdb:movie:\(mid)"
+            }
+        } else {
+            let slug = displayTitle.lowercased().filter { $0.isLetter || $0.isNumber }
+            itemID = "title:\(slug):\(film.year)"
+        }
+        var subParts = [String]()
+        if film.episode != nil { subParts.append(film.label) }
+        if !film.year.isEmpty { subParts.append(film.year) }
+        sharePlay.start(itemID: itemID, title: displayTitle, subtitle: subParts.joined(separator: " · "))
+    }
+
     var directMovieSample: MovieStreamState? {
         canHostMovieStream && !finished ? movieStreamState : nil
     }
@@ -6290,8 +7247,16 @@ final class Playback: ObservableObject {
             guard let self else {
                 return CouchRemoteServer.StateSnapshot(title: "Mavlo", time: 0, duration: 0, paused: true, volume: 100, muted: false, speed: 1, subsVisible: false, bitstream: false, skipLabel: "")
             }
+            var parts = [String]()
+            if self.film.episode != nil {
+                parts.append(self.film.label)
+            }
+            if !self.film.year.isEmpty {
+                parts.append(self.film.year)
+            }
             return CouchRemoteServer.StateSnapshot(
                 title: self.match?.title ?? self.match?.name ?? self.film.title,
+                subtitle: parts.joined(separator: " · "),
                 time: self.time,
                 duration: self.duration,
                 paused: self.paused,
@@ -6300,8 +7265,32 @@ final class Playback: ObservableObject {
                 speed: self.speed,
                 subsVisible: self.subsVisible && self.captions != "no" && !self.captions.isEmpty,
                 bitstream: self.bitstream,
-                skipLabel: self.activeSegment?.kind.rawValue ?? ""
+                skipLabel: self.activeSegment?.kind.rawValue ?? "",
+                audioTrackID: self.audio,
+                canListen: self.film.url.isFileURL && self.duration > 1 && CouchRemoteServer.ffmpegExecutable != nil
             )
+        }
+        couchRemote.audioStreamProvider = { [weak self] in
+            guard let self, self.film.url.isFileURL, self.duration > 1 else { return nil }
+            let src = self.activeSubtitleSource()
+            return CouchRemoteServer.AudioStreamInfo(
+                mediaPath: self.primaryMediaPath,
+                audioFFIndex: src.audioFFIndex,
+                duration: self.duration,
+                trackID: self.audio
+            )
+        }
+        couchRemote.onPrivateListeningChanged = { [weak self] active in
+            guard let self, !self.finished else { return }
+            if active {
+                if self.privateListeningPreMute == nil {
+                    self.privateListeningPreMute = self.muted
+                }
+                if !self.muted { self.toggleMute() }
+            } else if let wasMuted = self.privateListeningPreMute {
+                self.privateListeningPreMute = nil
+                if self.muted != wasMuted { self.toggleMute() }
+            }
         }
         couchRemote.onCommand = { [weak self] action, value in
             guard let self, !self.finished else { return }
@@ -6317,11 +7306,32 @@ final class Playback: ObservableObject {
             case "sub": self.toggleSubtitleVisibility()
             case "audio": self.cycleAudioTrack()
             case "skip": self.skipActiveSegment()
-            case "wdts": self.whatDidTheySay()
             default: break
             }
         }
         couchRemote.start()
+
+        let backdrop = match?.backdrop_path
+        let poster = match?.poster_path
+        let remoteRef = couchRemote
+        Task.detached(priority: .userInitiated) {
+            let candidates: [(String, String)] = [
+                backdrop.map { ("w1280", $0) },
+                poster.map { ("w780", $0) }
+            ].compactMap { $0 }
+            for (size, rawPath) in candidates where !rawPath.isEmpty {
+                let clean = rawPath.hasPrefix("/") ? rawPath : "/" + rawPath
+                guard let url = URL(string: "https://image.tmdb.org/t/p/\(size)\(clean)"),
+                      let (data, resp) = try? await URLSession.shared.data(from: url),
+                      let http = resp as? HTTPURLResponse,
+                      http.statusCode == 200, !data.isEmpty else { continue }
+                let mime = http.mimeType ?? "image/jpeg"
+                await MainActor.run {
+                    remoteRef.setArtwork(data: data, contentType: mime)
+                }
+                return
+            }
+        }
     }
 
     func exportClip() {
@@ -6664,7 +7674,7 @@ final class Playback: ObservableObject {
             }
             guard let self, !finished else { return }
             subsVisible = true
-            let title = sub.displayLang
+            let title = sub.isForced ? "\(sub.displayLang) Forced" : sub.displayLang
             surface.send(["sub-add", file.path, "select", title, sub.lang])
             syncedTrack = nil
             subDelay = 0
@@ -6682,17 +7692,20 @@ final class Playback: ObservableObject {
               defaults.string(forKey: "sub." + film.key) != "no" else { return }
 
         let prefs = preferredLanguages(forKey: "language")
+        let wantsForced = wantsForcedOnlySubtitles
         let subTracks = tracks.filter { $0.kind == "sub" }
-        let hasPreferred = subTracks.contains { track in
-            SubtitleTrackMetadata.matches(track.lang, preferences: prefs)
+        let hasMatchingLocal = subTracks.contains { track in
+            guard track.isForced == wantsForced else { return false }
+            return SubtitleTrackMetadata.matches(track.lang, preferences: prefs)
         }
-        guard !hasPreferred else { return }
+        guard !hasMatchingLocal else { return }
 
         let matchID = match?.id
         let isMovie = film.episode == nil
         let season = film.season
         let episode = film.episode
         let key = film.key
+        let knownDuration = duration > 0 ? duration : (Double(surface.read("duration")) ?? 0)
 
         autoSubTask = Task(priority: .utility) { [weak self] in
             var imdbID: String?
@@ -6704,18 +7717,128 @@ final class Playback: ObservableObject {
                 }
             }
             guard let self, let imdbID, !Task.isCancelled, !finished else { return }
-            let results = await OnlineSubtitleClient.search(imdbID: imdbID, season: season, episode: episode, preferredLangs: prefs)
-            guard let best = results.first(where: { SubtitleTrackMetadata.matches($0.lang, preferences: prefs) }),
+            guard let results = await OnlineSubtitleClient.searchAvailable(imdbID: imdbID, season: season, episode: episode, preferredLangs: prefs),
                   !Task.isCancelled, !finished else { return }
-            guard let file = await OnlineSubtitleClient.download(best, filmKey: key),
+            let langMatches = results.filter { SubtitleTrackMetadata.matches($0.lang, preferences: prefs) }
+            let liveDur = self.duration > 0 ? self.duration : knownDuration
+            if langMatches.isEmpty {
+                if #available(macOS 26.0, *),
+                   !prefs.isEmpty,
+                   !wantsForced,
+                   defaults.object(forKey: "autoTranslateMissingSubs") as? Bool ?? true,
+                   defaults.string(forKey: "sub." + key) == nil,
+                   showMemoryKey.flatMap({ defaults.string(forKey: "showSubLang." + $0) }) == nil {
+                    await autoTranslateMissingSubtitle(prefs: prefs, alternatives: results, mediaDuration: liveDur, isMovie: isMovie)
+                }
+                return
+            }
+            guard let picked = await OnlineSubtitleClient.downloadMatching(
+                      langMatches,
+                      filmKey: key,
+                      forcedOnly: wantsForced,
+                      mediaDuration: liveDur,
+                      isMovie: isMovie
+                  ),
                   !Task.isCancelled, !finished else { return }
             subsVisible = true
-            surface.send(["sub-add", file.path, "select", best.displayLang, best.lang])
+            let title = wantsForced ? "\(picked.sub.displayLang) Forced" : picked.sub.displayLang
+            surface.send(["sub-add", picked.url.path, "select", title, picked.sub.lang])
             syncedTrack = nil
             subDelay = 0
             surface.send(["set", "sub-delay", "0"])
 
         }
+    }
+
+    @available(macOS 26.0, *)
+    private func autoTranslateMissingSubtitle(prefs: [String], alternatives: [OnlineSubtitle], mediaDuration: Double, isMovie: Bool) async {
+        guard !Task.isCancelled, !finished, !aiTranslatingSubs, !aiGeneratingSubs else { return }
+        guard let targetCode = prefs.first(where: { $0.count == 2 }) ?? prefs.first else { return }
+        let target = Locale.Language(identifier: targetCode)
+        let availability = LanguageAvailability()
+        let path = primaryMediaPath
+        let key = film.key
+        let selectedSid = captions
+        var candidates: [(language: String, sourcePath: String?, ffIndex: Int?)] = []
+        for i in 0..<(Int(surface.read("track-list/count")) ?? 0) {
+            let prefix = "track-list/\(i)/"
+            guard surface.read(prefix + "type") == "sub",
+                  let track = tracks.first(where: { $0.kind == "sub" && $0.id == surface.read(prefix + "id") }),
+                  !track.isImage, !track.isForced,
+                  let language = SubtitleTrackMetadata.languageTag(track.lang),
+                  !SubtitleTrackMetadata.matches(language, preferences: prefs) else { continue }
+            let external = surface.read(prefix + "external-filename")
+            let candidate = (language, external.isEmpty ? nil : external, external.isEmpty ? Int(surface.read(prefix + "ff-index")) : nil)
+            if track.id == selectedSid { candidates.insert(candidate, at: 0) }
+            else { candidates.append(candidate) }
+        }
+
+        aiTranslatingSubs = true
+        defer { aiTranslatingSubs = false }
+        func translate(language: String, sourcePath: String?, ffIndex: Int?) async -> Bool {
+            guard !Task.isCancelled, !finished else { return false }
+            let source = Locale.Language(identifier: language)
+            guard await availability.status(from: source, to: target) == .installed,
+                  !Task.isCancelled, !finished else { return false }
+            let identity = sourcePath ?? "\(path)#\(ffIndex ?? -1)"
+            let stamp = (try? FileManager.default.attributesOfItem(atPath: sourcePath ?? path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let hash = ServerCatalogueTitle.hash("\(identity):\(stamp):\(language)")
+            let dest = cache.appendingPathComponent("auto-trans-\(key)-\(hash).\(targetCode).srt")
+            if !FileManager.default.fileExists(atPath: dest.path) {
+                let cues = await SubtitleCueIO.loadCues(mediaPath: path, subPath: sourcePath, subFFIndex: ffIndex)
+                guard !cues.isEmpty, !Task.isCancelled, !finished else { return false }
+                let session = TranslationSession(installedSource: source, target: target)
+                var translated: [SubtitleCueItem] = []
+                translated.reserveCapacity(cues.count)
+                do {
+                    for start in stride(from: 0, to: cues.count, by: 48) {
+                        guard !Task.isCancelled, !finished else { return false }
+                        let batch = cues[start..<min(start + 48, cues.count)]
+                        let requests = batch.enumerated().map { offset, cue in
+                            TranslationSession.Request(sourceText: cue.text, clientIdentifier: String(offset))
+                        }
+                        let responses = try await session.translations(from: requests)
+                        for (offset, cue) in batch.enumerated() {
+                            guard let response = responses.first(where: { $0.clientIdentifier == String(offset) }),
+                                  !response.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+                            translated.append(SubtitleCueItem(start: cue.start, end: cue.end, text: response.targetText))
+                        }
+                    }
+                    guard !Task.isCancelled, !finished else { return false }
+                    try SubtitleCueIO.writeSRT(translated, to: dest)
+                } catch { return false }
+            }
+            guard !Task.isCancelled, !finished,
+                  !tracks.contains(where: { $0.kind == "sub" && !$0.isForced && SubtitleTrackMetadata.matches($0.lang, preferences: prefs) }) else { return false }
+            let title = (SubtitleTrackMetadata.languageName(targetCode) ?? targetCode) + " (Translated)"
+            subsVisible = true
+            surface.send(["sub-add", dest.path, "select", title, targetCode])
+            syncedTrack = nil
+            subDelay = 0
+            surface.send(["set", "sub-delay", "0"])
+            return true
+        }
+        for candidate in candidates {
+            if await translate(language: candidate.language, sourcePath: candidate.sourcePath, ffIndex: candidate.ffIndex) { return }
+            if Task.isCancelled || finished { return }
+        }
+
+        // Prefer existing local text tracks. Only download a different language if its
+        // translation model is already installed and no local source could be translated.
+        var compatible: [OnlineSubtitle] = []
+        var checked: [String: Bool] = [:]
+        for sub in alternatives where !sub.isForced {
+            guard !Task.isCancelled, !finished else { return }
+            guard let language = SubtitleTrackMetadata.languageTag(sub.lang) else { continue }
+            if checked[language] == nil {
+                checked[language] = await availability.status(from: Locale.Language(identifier: language), to: target) == .installed
+            }
+            if checked[language] == true { compatible.append(sub) }
+        }
+        guard !compatible.isEmpty, !Task.isCancelled, !finished,
+              let picked = await OnlineSubtitleClient.downloadMatching(compatible, filmKey: key, forcedOnly: false, mediaDuration: mediaDuration, isMovie: isMovie),
+              !Task.isCancelled, !finished else { return }
+        _ = await translate(language: picked.sub.lang, sourcePath: picked.url.path, ffIndex: nil)
     }
 
     func identifySong() {
@@ -7468,7 +8591,7 @@ final class Playback: ObservableObject {
                 if showSpecs { refreshSpecs() }
             }
         }
-        if !isAudioSyncTest && !letterboxStarted && !letterboxVerified && duration > 0 { checkLetterbox() }
+        updateLiveLetterbox()
         if !prewarmStarted && duration > 15 && film.url.isFileURL {
             prewarmStarted = true
             let f = film
@@ -7476,8 +8599,11 @@ final class Playback: ObservableObject {
             let inset = cropInset
             let h = cropHeight
             let hdrFlag = isHDR
-            prewarmTask = Task(priority: .utility) {
+            prewarmTask = Task(priority: .utility) { [weak self] in
+                self?.cropTimeline = await ThumbnailPreviewer.shared.cropTimeline(for: f)
                 await ThumbnailPreviewer.shared.prewarm(for: f, duration: dur, cropInset: inset, cropHeight: h, isHDR: hdrFlag)
+                guard !Task.isCancelled else { return }
+                self?.cropTimeline = await ThumbnailPreviewer.shared.cropTimeline(for: f)
             }
         }
         let isPaused = surface.read("pause") == "yes"
@@ -7496,6 +8622,7 @@ final class Playback: ObservableObject {
             nowPlaying.update(time: time, duration: duration, paused: paused)
             pipController.update(paused: paused, aspect: videoAspect, time: time, duration: duration, speed: speed)
             watchParty.broadcastLocalAction(time: time, paused: paused, speed: speed)
+            sharePlay.broadcastLocalAction(time: time, paused: paused, speed: speed)
             report(paused ? "pause" : "start", percent)
         }
         if spatialAudioActive {
@@ -8011,13 +9138,13 @@ final class Playback: ObservableObject {
                 surface.send(["set", "sid", "no"])
                 captions = "no"
             } else if let matched = tracks.first(where: {
-                $0.kind == "sub" && $0.lang.lowercased() == savedShowSub && !$0.isForced
+                $0.kind == "sub" && $0.lang.lowercased() == savedShowSub && ($0.isForced == wantsForcedOnlySubtitles)
             }) {
                 subsVisible = true
                 surface.send(["set", "sid", matched.id])
                 captions = matched.id
             }
-        } else if subtitle == nil && !subsVisible {
+        } else if subtitle == nil && !subsVisible && wantsForcedOnlySubtitles {
             let prefs = preferredLanguages(forKey: "language")
             if let forced = tracks.first(where: { track in
                 guard track.kind == "sub" && track.isForced else { return false }
@@ -8062,43 +9189,41 @@ final class Playback: ObservableObject {
         updateNativeAppleHDREngine()
     }
 
-    private func checkLetterbox() {
-        guard film.url.isFileURL, !defaults.bool(forKey: "keepBlackBars") else {
-            letterboxStarted = true
+    private func updateLiveLetterbox() {
+        guard liveLetterboxEnabled, ready, !finished, !inAirPlayVideo, !inChromecast, !inDLNA else { return }
+        if defaults.bool(forKey: "keepBlackBars") {
+            liveLetterbox.reset()
+            restoreFrame()
             return
         }
-        let width = preCroppedWidth ?? Int(surface.read("video-dec-params/w")) ?? Int(surface.read("video-params/w")) ?? 0
-        let height = preCroppedHeight ?? Int(surface.read("video-dec-params/h")) ?? Int(surface.read("video-params/h")) ?? 0
-        guard width >= 160, height >= 120 else { return }
-        let index = Int(surface.read("current-tracks/video/ff-index"))
-        letterboxStarted = true
-        let currentFilm = film
-        let length = duration
-        letterboxTask = Task(priority: .background) { [weak self] in
-            let verified = await Letterbox.shared.verifyInset(
-                for: currentFilm,
-                stream: index,
-                width: width,
-                height: height,
-                duration: length
-            )
-            guard let self, !Task.isCancelled, !finished, !defaults.bool(forKey: "keepBlackBars") else { return }
-            letterboxVerified = true
-            if verified > 0 && verified <= height / 4 {
-                if !cropped || abs(verified - preCroppedInset) > 2 {
-                    preCroppedWidth = width
-                    preCroppedInset = verified
-                    applyCropFilter(width: width, height: height, inset: verified)
-                    let f = film
-                    let dur = duration
-                    Task(priority: .utility) {
-                        await ThumbnailPreviewer.shared.prewarm(for: f, duration: dur, cropInset: verified, cropHeight: height)
-                    }
-                }
-            } else if cropped {
-                restoreFrame()
+        let now = Date()
+        if cropTimeline == nil && now.timeIntervalSince(lastCropTimelineCheck) >= 5 {
+            lastCropTimelineCheck = now
+            let source = film
+            Task { [weak self] in
+                self?.cropTimeline = await ThumbnailPreviewer.shared.cropTimeline(for: source)
             }
         }
+        guard now.timeIntervalSince(lastLetterboxSample) >= 0.1, pendingSeek == nil else { return }
+        lastLetterboxSample = now
+        guard let width = Int(surface.read("video-params/w")),
+              let height = Int(surface.read("video-params/h")), width >= 160, height >= 120,
+              let top = Int(surface.read("vf-metadata/mavlo-letterbox/lavfi.cropdetect.y1")),
+              let bottomEdge = Int(surface.read("vf-metadata/mavlo-letterbox/lavfi.cropdetect.y2")),
+              bottomEdge >= top, bottomEdge < height else {
+            // During a seek the filter can briefly have no metadata. Retain the prior crop.
+            if now.timeIntervalSince(lastSeekAt) < 1.0 { return }
+            liveLetterbox.reset()
+            restoreFrame()
+            return
+        }
+        let inset = liveLetterbox.observe(top: top, bottom: height - 1 - bottomEdge, height: height, at: now)
+        if time.isFinite, time >= 0, time < 24 * 3600 {
+            observedCrops[Int(time.rounded())] = inset
+        }
+        guard inset != cropInset else { return }
+        if inset == 0 { restoreFrame() }
+        else { applyCropFilter(width: width, height: height, inset: inset) }
     }
 
     func restoreFrame() {
@@ -8144,7 +9269,8 @@ final class Playback: ObservableObject {
             let rawTitle = surface.read(key + "title")
             let codec = surface.read(key + "codec")
             let channels = Int(surface.read(key + "demux-channel-count")) ?? 0
-            let forced = surface.read(key + "forced") == "yes"
+            let forced = (surface.read(key + "forced") == "yes")
+                || (kind == "sub" && OnlineSubtitleClient.isForcedMetadata(rawTitle))
             let isImage = surface.read(key + "image") == "yes"
             let label = kind == "audio"
                 ? TrackFormatter.audioLabel(lang: lang, title: rawTitle, codec: codec, channels: channels, fallbackID: id)
@@ -8217,7 +9343,7 @@ final class Playback: ObservableObject {
 
     func adjustVolume(by delta: Double) {
         guard !bitstream else { return }
-        let maxVol: Double = (inAirPlayVideo || spatialAudioActive) ? 100 : 200
+        let maxVol: Double = 100
         let next = min(maxVol, max(0, (volume + delta).rounded()))
         guard abs(next - volume) >= 1 else { return }
         setVolume(next)
@@ -8597,6 +9723,7 @@ final class Playback: ObservableObject {
 
     func performOfflineTranslation(session: TranslationSession, targetCode: String, asDual: Bool) async {
         guard !aiTranslatingSubs else { return }
+        autoSubTask?.cancel()
         aiTranslatingSubs = true
         defer { aiTranslatingSubs = false }
         let src = activeSubtitleSource()
@@ -8701,25 +9828,32 @@ final class Playback: ObservableObject {
         }
     }
 
-    private func applySmartForcedSubtitles() {
-        guard defaults.bool(forKey: "smartForcedSubs"),
-              subtitle == nil,
-              defaults.string(forKey: "sub." + film.key) == nil else { return }
+    private var wantsForcedOnlySubtitles: Bool {
+        guard defaults.bool(forKey: "smartForcedSubs") else { return false }
         let prefs = preferredLanguages(forKey: "language")
-        guard !prefs.isEmpty else { return }
+        guard !prefs.isEmpty else { return false }
         let activeAudioLang = tracks.first(where: { $0.kind == "audio" && $0.id == audio })?.lang.lowercased() ?? ""
         let audioBase = activeAudioLang.split(separator: "-").first.map(String.init) ?? activeAudioLang
-        let audioMatchesPref = !activeAudioLang.isEmpty && (prefs.contains(activeAudioLang) || prefs.contains(audioBase))
+        return !activeAudioLang.isEmpty && (prefs.contains(activeAudioLang) || prefs.contains(audioBase))
+    }
+
+    private func applySmartForcedSubtitles() {
+        guard subtitle == nil,
+              defaults.string(forKey: "sub." + film.key) == nil else { return }
+        let prefs = preferredLanguages(forKey: "language")
         let subTracks = tracks.filter { $0.kind == "sub" }
+        let startHidden = defaults.bool(forKey: "hideSubs")
 
         func matchesPref(_ t: Track) -> Bool {
+            guard !prefs.isEmpty else { return true }
             let l = t.lang.lowercased()
             let b = l.split(separator: "-").first.map(String.init) ?? l
             return prefs.contains(l) || prefs.contains(b)
         }
 
-        if audioMatchesPref {
-            if let forced = subTracks.first(where: { $0.isForced && matchesPref($0) }) {
+        if wantsForcedOnlySubtitles {
+            // Forced-only requested: exclude full tracks, pick forced track if available (otherwise leave off for forced-only auto-fetch).
+            if !startHidden, let forced = subTracks.first(where: { $0.isForced && matchesPref($0) }) {
                 subsVisible = true
                 captions = forced.id
                 surface.send(["set", "sid", forced.id])
@@ -8728,10 +9862,27 @@ final class Playback: ObservableObject {
                 captions = "no"
                 surface.send(["set", "sid", "no"])
             }
-        } else if let full = subTracks.first(where: { !$0.isForced && matchesPref($0) }) {
-            subsVisible = true
-            captions = full.id
-            surface.send(["set", "sid", full.id])
+        } else {
+            // Full subtitles requested (toggle OFF, or toggle ON with foreign audio): strictly exclude forced tracks.
+            let currentTrack = subTracks.first(where: { $0.id == captions })
+            if startHidden {
+                if currentTrack?.isForced == true {
+                    subsVisible = false
+                    captions = "no"
+                    surface.send(["set", "sid", "no"])
+                }
+            } else if let cur = currentTrack, !cur.isForced, matchesPref(cur) {
+                subsVisible = true
+            } else if let full = subTracks.first(where: { !$0.isForced && matchesPref($0) }) {
+                subsVisible = true
+                captions = full.id
+                surface.send(["set", "sid", full.id])
+            } else if currentTrack?.isForced == true || !prefs.isEmpty {
+                // No preferred full track in the file — deselect any forced track so auto-fetch can pull a full subtitle.
+                subsVisible = false
+                captions = "no"
+                surface.send(["set", "sid", "no"])
+            }
         }
         syncNativeSubVisibility()
     }
@@ -8794,6 +9945,8 @@ final class Playback: ObservableObject {
         stopOriginalMovieShare?()
         watchParty.stopDiscovery()
         watchParty.leave()
+        sharePlay.leave()
+        sharePlay.stopListening()
         couchRemote.stop()
         chromecast.stopDiscovery()
         chromecast.stop(stopReceiver: true)
@@ -8823,7 +9976,6 @@ final class Playback: ObservableObject {
         }
         sleepTimerTask?.cancel()
         whatDidTheySayTask?.cancel()
-        letterboxTask?.cancel()
         segmentTask?.cancel()
         onlineSubTask?.cancel()
         autoSubTask?.cancel()
@@ -8895,7 +10047,7 @@ private struct LiquidScrubber: View {
             let w = max(1, geo.size.width)
             let pill = Capsule()
             let dragging = drag != nil
-            let active = hovering || dragging
+            let active = hovering || dragging || keyboardFocused
             let trackH: CGFloat = active ? 8 : 6
             let thumbW: CGFloat = 28
             let usable = max(1, w - thumbW)
@@ -8922,7 +10074,6 @@ private struct LiquidScrubber: View {
                 }
                 .frame(height: trackH)
                 .clipShape(pill)
-                .overlay(pill.strokeBorder(.white.opacity(active ? 0.30 : 0.14), lineWidth: 0.75))
 
                 AppleSliderThumb(dragging: dragging, hovering: hovering, compact: true)
                     .position(x: thumbX, y: geo.size.height / 2)
@@ -8959,10 +10110,8 @@ private struct LiquidScrubber: View {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: active)
         }
         .frame(height: 22)
-        .overlay {
-            if keyboardFocused { RoundedRectangle(cornerRadius: 6).strokeBorder(.white, lineWidth: 1) }
-        }
         .focusable(duration > 0)
+        .focusEffectDisabled()
         .focused($keyboardFocused)
         .onKeyPress(.leftArrow) { adjust(-1); return .handled }
         .onKeyPress(.rightArrow) { adjust(1); return .handled }
@@ -9033,10 +10182,12 @@ private struct ScrubPreviewCard: View {
         }
         .fixedSize()
         .allowsHitTesting(false)
-        .task(id: "\(bucket)-\(cropInset)") {
+        .task(id: "\(film.key)-\(bucket)-\(isHDR)") {
             guard isLocal else { return }
+            try? await Task.sleep(for: .milliseconds(65))
+            guard !Task.isCancelled else { return }
             if let data = await ThumbnailPreviewer.shared.thumbnail(
-                for: film, at: Double(bucket), cropInset: cropInset, cropHeight: cropHeight, isHDR: isHDR
+                for: film, at: Double(bucket), cropInset: 0, cropHeight: 0, isHDR: isHDR
             ), !Task.isCancelled {
                 image = NSImage(data: data)
             }
@@ -9385,6 +10536,20 @@ private struct PinnedSpeakerPlacement: Equatable {
     let slot: Int
     let speakerID: Int
     let speakerCenter: CGPoint
+    let mouthNorm: CGPoint
+    let textAlignment: TextAlignment
+
+    var frameAlignment: Alignment {
+        switch textAlignment {
+        case .leading: return .leading
+        case .trailing: return .trailing
+        default: return .center
+        }
+    }
+
+    var rect: CGRect {
+        CGRect(x: center.x - estSize.width * 0.5, y: center.y - estSize.height * 0.5, width: estSize.width, height: estSize.height)
+    }
 }
 
 private struct PlaybackDiagnosticsCard: View {
@@ -9442,6 +10607,8 @@ struct Screening: View {
     @AppStorage(PlaybackHUDLayout.storageKey) private var playbackHUDData = Data()
     @State private var customizeHUDOpen = false
     @State private var volumeOpen = false
+    @State private var backHUDPulse = 0
+    @State private var forwardHUDPulse = 0
     private var hudLayout: PlaybackHUDLayout { PlaybackHUDLayout(data: playbackHUDData) }
     @AppStorage(HorizontalTrackpadAction.storageKey) private var horizontalTrackpad = HorizontalTrackpadAction.scrub
     @AppStorage(VerticalTrackpadAction.storageKey) private var verticalTrackpad = VerticalTrackpadAction.volume
@@ -9539,6 +10706,7 @@ struct Screening: View {
     @State private var horizontalScrubActive = false
     @State private var containerSize: CGSize = .zero
     @State private var pinnedPlacement: PinnedSpeakerPlacement?
+    @State private var lockedCueAt: Date = .distantPast
     @State private var lockedCueText = ""
     @State private var enteredViaAutoPiP = false
     @State private var outOfViewSince: Date?
@@ -9791,6 +10959,21 @@ struct Screening: View {
                     }
                 }
 
+                if player.volumeBoostAvailable {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Volume Boost").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Text(player.volumeBoostDB == 0 ? "Off" : "+\(player.volumeBoostDB.formatted(.number.precision(.fractionLength(1)))) dB")
+                                .font(.caption.monospacedDigit())
+                        }
+                        LiquidSlider(value: Binding(get: { player.volumeBoostDB }, set: { player.setVolumeBoost($0) }),
+                                     range: PlaybackVolumeBoost.range, step: 0.5, accessibilityTitle: "Volume boost",
+                                     accessibilityUnit: " dB")
+                    }
+                }
+
                 if !player.bitstream {
                     Divider()
                     VStack(alignment: .leading, spacing: 8) {
@@ -9999,8 +11182,13 @@ struct Screening: View {
                     )
 
                     HStack {
-                        Text(subPlacementMode == "speaker" ? "Fallback height" : "Height")
+                        Text(subPlacementMode == "picture" ? "Height in picture" : "Height")
                             .font(.caption).foregroundStyle(.secondary)
+                        if subPlacementMode == "speaker" {
+                            Text("· Default & Speaker")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
                         Spacer()
                         Text("\(Int(activeSubPosition.rounded()))%")
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -10187,7 +11375,7 @@ struct Screening: View {
                                             subOpen = false
                                         } label: {
                                             HStack {
-                                                Text("\(sub.displayLang) #\(idx + 1)").lineLimit(1)
+                                                Text("\(sub.displayLang)\(sub.isForced ? " (Forced)" : "") #\(idx + 1)").lineLimit(1)
                                                 Spacer()
                                                 Image(systemName: "arrow.down.circle").foregroundStyle(.orange)
                                             }
@@ -10443,17 +11631,22 @@ struct Screening: View {
                 HStack(spacing: 8) {
                     ForEach(left) { item in transportItem(item, inlineVolume: inlineVolume) }
                 }
-                .frame(width: sideWidth, alignment: .trailing)
+                .frame(width: sideWidth, alignment: .leading)
+                hudSkipButton(.backTen)
                 Button { player.togglePlayPause() } label: {
                     Image(systemName: player.paused ? "play.fill" : "pause.fill")
                         .font(.title)
+                        .contentTransition(.symbolEffect(.replace))
+                        .symbolEffectsRemoved(reduceMotion)
+                        .animation(reduceMotion ? nil : .default, value: player.paused)
                         .frame(width: 34, height: 30)
                 }
                 .help("Play or pause").accessibilityLabel(player.paused ? "Play" : "Pause")
+                hudSkipButton(.forwardTen)
                 HStack(spacing: 8) {
                     ForEach(right) { item in transportItem(item, inlineVolume: inlineVolume) }
                 }
-                .frame(width: sideWidth, alignment: .leading)
+                .frame(width: sideWidth, alignment: .trailing)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -10461,12 +11654,9 @@ struct Screening: View {
     }
 
     private var hudVolumeSlider: some View {
-        LiquidSlider(value: $player.volume,
-                     range: 0...((player.inAirPlayVideo || player.spatialAudioMode != .none) ? 100 : 200),
-                     trackHeight: 5, disabled: player.bitstream,
-                     accessibilityTitle: "Volume", accessibilityUnit: "%") { value in
-            player.setVolume(value)
-        }
+        LiquidSlider(value: Binding(get: { player.volume }, set: { player.setVolume($0) }),
+                     range: 0...100, trackHeight: 5, disabled: player.bitstream,
+                     accessibilityTitle: "Volume", accessibilityUnit: "%")
     }
 
     private var hudMuteButton: some View {
@@ -10516,8 +11706,7 @@ struct Screening: View {
         case .picture: ambientPopoverButton
         case .previousChapter: hudTransportButton(item) { player.stepChapter(-1) }.disabled(!player.chapters)
         case .nextChapter: hudTransportButton(item) { player.stepChapter(1) }.disabled(!player.chapters)
-        case .backTen: hudTransportButton(item) { player.nudgeSeek(by: -10) }
-        case .forwardTen: hudTransportButton(item) { player.nudgeSeek(by: 10) }
+        case .backTen, .forwardTen: hudSkipButton(item)
         case .fill:
             hudTransportButton(item, symbol: player.fillFrame ? "arrow.down.right.and.arrow.up.left" : item.symbol) {
                 player.toggleFillFrame()
@@ -10527,6 +11716,23 @@ struct Screening: View {
         case .fullScreen: hudTransportButton(item) { player.surface.window?.toggleFullScreen(nil) }
         default: EmptyView()
         }
+    }
+
+    private func hudSkipButton(_ item: PlaybackHUDItem) -> some View {
+        let backwards = item == .backTen
+        return Button {
+            if backwards { backHUDPulse &+= 1 }
+            else { forwardHUDPulse &+= 1 }
+            player.nudgeSeek(by: backwards ? -10 : 10)
+        } label: {
+            Image(systemName: item.symbol)
+                .symbolEffect(backwards ? .rotate.counterClockwise.byLayer : .rotate.clockwise.byLayer,
+                              value: backwards ? backHUDPulse : forwardHUDPulse)
+                .symbolEffectsRemoved(reduceMotion)
+                .frame(width: 28, height: 28)
+        }
+        .help(item.label)
+        .accessibilityLabel(item.label)
     }
 
     private func hudTransportButton(_ item: PlaybackHUDItem, symbol: String? = nil, action: @escaping () -> Void) -> some View {
@@ -10680,99 +11886,221 @@ struct Screening: View {
         return dashed.count >= 2
     }
 
+    private func toVitalFaceRect(_ norm: CGRect, in videoFrame: CGRect) -> CGRect {
+        let base = CGRect(
+            x: videoFrame.minX + norm.minX * videoFrame.width,
+            y: videoFrame.minY + norm.minY * videoFrame.height,
+            width: norm.width * videoFrame.width,
+            height: norm.height * videoFrame.height
+        )
+        // Vital keep-out protects eyes, nose, and mouth while ending right at the chin so close-up
+        // under-chin captions are never needlessly pushed off-axis or above the forehead.
+        let padX = max(5, base.width * 0.05)
+        let padTop = max(10, base.height * 0.14)
+        return CGRect(
+            x: base.minX - padX,
+            y: base.minY - padTop,
+            width: base.width + padX * 2,
+            height: base.height + padTop
+        )
+    }
+
     private func resolveSpeakerPosition(container: CGSize,
                                         videoFrame: CGRect,
                                         text: String,
                                         layout: SpeakerLayout,
                                         speaker: ActiveSpeaker,
-                                        preferredSlot: Int?) -> PinnedSpeakerPlacement? {
-        let maxW = min(container.width * 0.44, max(240, videoFrame.width * 0.42))
-        let est = estimateSubtitleSize(text: text, maxWidth: maxW)
+                                        subtitleBottom: CGFloat,
+                                        preferredSlot: Int?,
+                                        previousMouthNorm: CGPoint?) -> PinnedSpeakerPlacement? {
+        let baseMaxW = min(container.width * 0.34, max(210, videoFrame.width * 0.333))
+        let baseEst = estimateSubtitleSize(text: text, maxWidth: baseMaxW)
 
-        let sideMargin: CGFloat = 28
+        let sideMargin: CGFloat = max(28, videoFrame.width * 0.045)
         let topMargin: CGFloat = player.secondarySubtitleText.isEmpty ? 64 : 132
-        let bottomMargin: CGFloat = 32
+        let bottomMargin: CGFloat = isHUDShown ? 126 : 24
 
-        let minCX = sideMargin + est.width / 2
-        let maxCX = max(minCX, container.width - sideMargin - est.width / 2)
-        let minCY = topMargin + est.height / 2
-        let maxCY = max(minCY, container.height - bottomMargin - est.height / 2)
-
-        func clampPoint(_ p: CGPoint) -> CGPoint {
-            CGPoint(x: min(maxCX, max(minCX, p.x)), y: min(maxCY, max(minCY, p.y)))
+        let speakerVital = toVitalFaceRect(speaker.speakerBox, in: videoFrame)
+        let allVitalRects = layout.allFaceBoxes.map { toVitalFaceRect($0, in: videoFrame) }
+        let otherFaceRects = allVitalRects.filter { other in
+            hypot(other.midX - speakerVital.midX, other.midY - speakerVital.midY) > max(24, speakerVital.width * 0.35)
         }
-
-        func toHeadRect(_ norm: CGRect) -> CGRect {
-            let base = CGRect(
-                x: videoFrame.minX + norm.minX * videoFrame.width,
-                y: videoFrame.minY + norm.minY * videoFrame.height,
-                width: norm.width * videoFrame.width,
-                height: norm.height * videoFrame.height
-            )
-            let padX = max(18, base.width * 0.22)
-            let padTop = max(22, base.height * 0.42)
-            let padBot = max(20, base.height * 0.26)
-            return CGRect(
-                x: base.minX - padX,
-                y: base.minY - padTop,
-                width: base.width + padX * 2,
-                height: base.height + padTop + padBot
-            )
-        }
-
-        let speakerHead = toHeadRect(speaker.speakerBox)
-        let allHeadRects = layout.allFaceBoxes.map(toHeadRect)
         let mouthPt = CGPoint(
             x: videoFrame.minX + speaker.mouthPoint.x * videoFrame.width,
             y: videoFrame.minY + speaker.mouthPoint.y * videoFrame.height
         )
 
-        let leftSpace = speakerHead.minX - sideMargin
-        let rightSpace = (container.width - sideMargin) - speakerHead.maxX
-        let openSideRight = rightSpace >= leftSpace
-        let sideOffset = speakerHead.width * 0.5 + est.width * 0.5 + 14
+        func clampedRect(center raw: CGPoint, est: CGSize) -> (center: CGPoint, rect: CGRect) {
+            let minCX = sideMargin + est.width * 0.5
+            let maxCX = max(minCX, container.width - sideMargin - est.width * 0.5)
+            let minCY = topMargin + est.height * 0.5
+            let maxCY = max(minCY, container.height - bottomMargin - est.height * 0.5)
+            let c = CGPoint(x: min(maxCX, max(minCX, raw.x)), y: min(maxCY, max(minCY, raw.y)))
+            let r = CGRect(x: c.x - est.width * 0.5, y: c.y - est.height * 0.5, width: est.width, height: est.height)
+            return (c, r)
+        }
 
-        let rawCandidates: [(slot: Int, pt: CGPoint)] = [
-            (0, CGPoint(x: mouthPt.x, y: speakerHead.maxY + est.height * 0.5 + 10)),
-            (1, CGPoint(x: openSideRight ? speakerHead.midX + sideOffset : speakerHead.midX - sideOffset, y: mouthPt.y + 16)),
-            (2, CGPoint(x: openSideRight ? speakerHead.midX - sideOffset : speakerHead.midX + sideOffset, y: mouthPt.y + 16)),
-            (3, CGPoint(x: mouthPt.x, y: speakerHead.maxY + est.height * 0.5 + 46)),
-            (4, CGPoint(x: openSideRight ? speakerHead.midX + sideOffset : speakerHead.midX - sideOffset, y: speakerHead.maxY + est.height * 0.4)),
-            (5, CGPoint(x: openSideRight ? speakerHead.midX - sideOffset : speakerHead.midX + sideOffset, y: speakerHead.maxY + est.height * 0.4)),
-            (6, CGPoint(x: speakerHead.midX, y: speakerHead.minY - est.height * 0.5 - 12))
+        func edgeDistance(from p: CGPoint, to r: CGRect) -> CGFloat {
+            let dx = max(r.minX - p.x, 0, p.x - r.maxX)
+            let dy = max(r.minY - p.y, 0, p.y - r.maxY)
+            return hypot(dx, dy)
+        }
+
+        func mouthCost(rect: CGRect, center: CGPoint) -> (cost: CGFloat, edgeDist: CGFloat) {
+            let eDist = edgeDistance(from: mouthPt, to: rect)
+            let cDist = hypot(center.x - mouthPt.x, center.y - mouthPt.y)
+            return (eDist + 0.34 * cDist, eDist)
+        }
+
+        func sampleGrid(_ grid: [Float]?, rect: CGRect) -> CGFloat {
+            guard let grid, layout.gridCols > 0, layout.gridRows > 0, videoFrame.width > 1, videoFrame.height > 1 else { return 0 }
+            let nx0 = max(0.0, min(1.0, (rect.minX - videoFrame.minX) / videoFrame.width))
+            let nx1 = max(nx0, min(1.0, (rect.maxX - videoFrame.minX) / videoFrame.width))
+            let ny0 = max(0.0, min(1.0, (rect.minY - videoFrame.minY) / videoFrame.height))
+            let ny1 = max(ny0, min(1.0, (rect.maxY - videoFrame.minY) / videoFrame.height))
+            let c0 = max(0, min(layout.gridCols - 1, Int(floor(nx0 * CGFloat(layout.gridCols)))))
+            let c1 = max(c0, min(layout.gridCols - 1, Int(ceil(nx1 * CGFloat(layout.gridCols))) - 1))
+            let r0 = max(0, min(layout.gridRows - 1, Int(floor(ny0 * CGFloat(layout.gridRows)))))
+            let r1 = max(r0, min(layout.gridRows - 1, Int(ceil(ny1 * CGFloat(layout.gridRows))) - 1))
+            var sum: Float = 0
+            var cnt = 0
+            for r in r0...r1 {
+                for c in c0...c1 {
+                    sum += grid[r * layout.gridCols + c]
+                    cnt += 1
+                }
+            }
+            return cnt > 0 ? CGFloat(sum / Float(cnt)) : 0
+        }
+
+        let fallbackMaxW = max(120, container.width * 0.82)
+        let fallbackEst = estimateSubtitleSize(text: text, maxWidth: fallbackMaxW)
+        let fallbackCenter = CGPoint(
+            x: container.width * 0.5,
+            y: max(topMargin + fallbackEst.height * 0.5, container.height - subtitleBottom - fallbackEst.height * 0.5)
+        )
+        let fallbackRect = CGRect(
+            x: fallbackCenter.x - fallbackEst.width * 0.5,
+            y: fallbackCenter.y - fallbackEst.height * 0.5,
+            width: fallbackEst.width,
+            height: fallbackEst.height
+        )
+        let fallbackHitsAnyFace = allVitalRects.contains { $0.intersects(fallbackRect) }
+        let fallbackHitsMouth = fallbackRect.insetBy(dx: -8, dy: -8).contains(mouthPt)
+        let fallbackMetric = mouthCost(rect: fallbackRect, center: fallbackCenter)
+
+        let leftSpace = max(0, speakerVital.minX - sideMargin - 12)
+        let rightSpace = max(0, (container.width - sideMargin) - speakerVital.maxX - 12)
+        let openSideRight = rightSpace >= leftSpace
+
+        let gazePrefRight: Bool? = abs(speaker.yaw) >= 0.16 ? (speaker.yaw > 0) : nil
+
+        let rightSideW = min(baseMaxW, max(165, min(videoFrame.width * 0.30, rightSpace)))
+        let leftSideW = min(baseMaxW, max(165, min(videoFrame.width * 0.30, leftSpace)))
+        let rightSideEst = estimateSubtitleSize(text: text, maxWidth: rightSideW)
+        let leftSideEst = estimateSubtitleSize(text: text, maxWidth: leftSideW)
+
+        struct Candidate {
+            let slot: Int
+            let rawCenter: CGPoint
+            let maxW: CGFloat
+            let est: CGSize
+            let align: TextAlignment
+            let sideIsRight: Bool?
+            let bias: CGFloat
+        }
+
+        let openMaxW = openSideRight ? rightSideW : leftSideW
+        let openEst = openSideRight ? rightSideEst : leftSideEst
+        let openAlign: TextAlignment = openSideRight ? .leading : .trailing
+        let oppMaxW = openSideRight ? leftSideW : rightSideW
+        let oppEst = openSideRight ? leftSideEst : rightSideEst
+        let oppAlign: TextAlignment = openSideRight ? .trailing : .leading
+
+        let sideGap: CGFloat = 12
+        let openSideX = openSideRight
+            ? (speakerVital.maxX + sideGap + openEst.width * 0.5)
+            : (speakerVital.minX - sideGap - openEst.width * 0.5)
+        let oppSideX = openSideRight
+            ? (speakerVital.minX - sideGap - oppEst.width * 0.5)
+            : (speakerVital.maxX + sideGap + oppEst.width * 0.5)
+
+        let candidates: [Candidate] = [
+            Candidate(slot: 0, rawCenter: CGPoint(x: mouthPt.x, y: speakerVital.maxY + baseEst.height * 0.5 + 8), maxW: baseMaxW, est: baseEst, align: .center, sideIsRight: nil, bias: 0),
+            Candidate(slot: 1, rawCenter: CGPoint(x: mouthPt.x, y: fallbackCenter.y), maxW: baseMaxW, est: baseEst, align: .center, sideIsRight: nil, bias: 6),
+            Candidate(slot: 2, rawCenter: CGPoint(x: openSideX, y: speakerVital.maxY + openEst.height * 0.25), maxW: openMaxW, est: openEst, align: openAlign, sideIsRight: openSideRight, bias: 10),
+            Candidate(slot: 3, rawCenter: CGPoint(x: openSideX, y: mouthPt.y + 6), maxW: openMaxW, est: openEst, align: openAlign, sideIsRight: openSideRight, bias: 14),
+            Candidate(slot: 4, rawCenter: CGPoint(x: oppSideX, y: speakerVital.maxY + oppEst.height * 0.25), maxW: oppMaxW, est: oppEst, align: oppAlign, sideIsRight: !openSideRight, bias: 16),
+            Candidate(slot: 5, rawCenter: CGPoint(x: oppSideX, y: mouthPt.y + 6), maxW: oppMaxW, est: oppEst, align: oppAlign, sideIsRight: !openSideRight, bias: 20),
+            Candidate(slot: 6, rawCenter: CGPoint(x: mouthPt.x, y: speakerVital.maxY + baseEst.height * 0.5 + 26), maxW: baseMaxW, est: baseEst, align: .center, sideIsRight: nil, bias: 12)
         ]
 
-        func overlapsAnyHead(_ center: CGPoint) -> Bool {
-            let subRect = CGRect(x: center.x - est.width / 2, y: center.y - est.height / 2, width: est.width, height: est.height)
-            return allHeadRects.contains { $0.intersects(subRect) }
-        }
+        let stableSpeaker = previousMouthNorm.map {
+            hypot(speaker.mouthPoint.x - $0.x, speaker.mouthPoint.y - $0.y) < 0.08
+        } ?? false
 
-        if let preferredSlot,
-           let pref = rawCandidates.first(where: { $0.slot == preferredSlot }) {
-            let clamped = clampPoint(pref.pt)
-            if !overlapsAnyHead(clamped) {
-                return PinnedSpeakerPlacement(
-                    center: clamped, maxWidth: maxW, estSize: est,
-                    slot: preferredSlot, speakerID: speaker.speakerID,
-                    speakerCenter: CGPoint(x: speakerHead.midX, y: speakerHead.midY)
-                )
+        var bestHit: (cand: Candidate, center: CGPoint, score: CGFloat, rawCost: CGFloat, edgeDist: CGFloat)?
+
+        for cand in candidates {
+            let placed = clampedRect(center: cand.rawCenter, est: cand.est)
+            if allVitalRects.contains(where: { $0.intersects(placed.rect) }) {
+                continue
+            }
+
+            let m = mouthCost(rect: placed.rect, center: placed.center)
+
+            var tooCloseToListener = false
+            var listenerProximityPenalty: CGFloat = 0
+            for other in otherFaceRects {
+                let otherMouth = CGPoint(x: other.midX, y: other.minY + other.height * 0.74)
+                let distToOther = edgeDistance(from: otherMouth, to: placed.rect)
+                if distToOther < m.edgeDist + 20 {
+                    tooCloseToListener = true
+                    break
+                } else if distToOther < 48 {
+                    listenerProximityPenalty = max(listenerProximityPenalty, 85)
+                }
+            }
+            if tooCloseToListener { continue }
+
+            let gazeBonus: CGFloat = (gazePrefRight != nil && cand.sideIsRight == gazePrefRight) ? -16.0 : 0.0
+            let clutterPenalty = sampleGrid(layout.clutterGrid, rect: placed.rect) * 65.0
+            let motionPenalty = sampleGrid(layout.motionGrid, rect: placed.rect) * 110.0
+            let continuityBonus: CGFloat = (stableSpeaker && preferredSlot == cand.slot) ? -18.0 : 0.0
+
+            let totalScore = m.cost + cand.bias + listenerProximityPenalty + gazeBonus + clutterPenalty + motionPenalty + continuityBonus
+            if bestHit == nil || totalScore < bestHit!.score {
+                bestHit = (cand, placed.center, totalScore, m.cost, m.edgeDist)
             }
         }
 
-        for cand in rawCandidates {
-            let clamped = clampPoint(cand.pt)
-            if !overlapsAnyHead(clamped) {
-                return PinnedSpeakerPlacement(
-                    center: clamped, maxWidth: maxW, estSize: est,
-                    slot: cand.slot, speakerID: speaker.speakerID,
-                    speakerCenter: CGPoint(x: speakerHead.midX, y: speakerHead.midY)
-                )
+        guard let win = bestHit else { return nil }
+
+        let maxMouthEdgeLeash = max(140.0, min(videoFrame.height * 0.25, 220.0))
+        if !fallbackHitsMouth {
+            if !fallbackHitsAnyFace {
+                if win.edgeDist > maxMouthEdgeLeash || win.rawCost >= fallbackMetric.cost - 16.0 {
+                    return nil
+                }
+            } else if win.edgeDist > maxMouthEdgeLeash * 1.15 {
+                return nil
             }
         }
 
-        return nil
+        return PinnedSpeakerPlacement(
+            center: win.center,
+            maxWidth: win.cand.maxW,
+            estSize: win.cand.est,
+            slot: win.cand.slot,
+            speakerID: speaker.speakerID,
+            speakerCenter: CGPoint(x: speakerVital.midX, y: speakerVital.midY),
+            mouthNorm: speaker.mouthPoint,
+            textAlignment: win.cand.align
+        )
     }
 
+    /// Computes speaker placement ONCE when a new subtitle cue appears (preferring pre-computed
+    /// future-frame lookahead over single-frame live layout) and freezes it for the entire cue.
     private func refreshPinnedPlacement(forceRelock: Bool) {
         let text = player.subtitleText
         guard subPlacementMode == "speaker",
@@ -10790,21 +12118,26 @@ struct Screening: View {
 
         guard !player.subtitleCueStyle.hasCustomPosition,
               !isDualSpeakerCue(text),
-              let layout = player.speakerLayout,
+              let layout = player.lookaheadLayout(for: text, at: player.time) ?? player.speakerLayout,
               let speaker = layout.activeSpeaker else {
             pinnedPlacement = nil
             return
         }
 
         let vFrame = videoRect(in: containerSize)
+        let fallbackEstH = estimateSubtitleSize(text: text, maxWidth: max(120, containerSize.width * 0.82)).height
+        let subBottom = computeSubtitleBottom(containerHeight: containerSize.height, videoFrame: vFrame, estimatedHeight: fallbackEstH)
         let preferredSlot = (pinnedPlacement?.speakerID == speaker.speakerID) ? pinnedPlacement?.slot : nil
+        let prevMouth = (pinnedPlacement?.speakerID == speaker.speakerID) ? pinnedPlacement?.mouthNorm : nil
         pinnedPlacement = resolveSpeakerPosition(
             container: containerSize,
             videoFrame: vFrame,
             text: text,
             layout: layout,
             speaker: speaker,
-            preferredSlot: preferredSlot
+            subtitleBottom: subBottom,
+            preferredSlot: preferredSlot,
+            previousMouthNorm: prevMouth
         )
     }
 
@@ -11325,7 +12658,8 @@ struct Screening: View {
                 .allowsHitTesting(player.paused)
         } else if subPlacementMode == "speaker", let pinned = pinnedPlacement {
             subtitleBody
-                .frame(maxWidth: pinned.maxWidth)
+                .multilineTextAlignment(pinned.textAlignment)
+                .frame(maxWidth: pinned.maxWidth, alignment: pinned.frameAlignment)
                 .position(pinned.center)
                 .allowsHitTesting(player.paused)
         } else {
@@ -11610,6 +12944,17 @@ struct Screening: View {
                     joinPartyAddress = ""
                     joinPartyOpen = true
                 })
+            }
+            if player.sharePlay.isActive {
+                partyEntries.insert(.item("End SharePlay (\(player.sharePlay.participantCount))", symbol: "shareplay.slash", destructive: true) {
+                    player.sharePlay.leave()
+                }, at: 0)
+                partyEntries.insert(.separator, at: 1)
+            } else {
+                partyEntries.insert(.item("Start SharePlay…", symbol: "shareplay") {
+                    player.startSharePlay()
+                }, at: 0)
+                partyEntries.insert(.separator, at: 1)
             }
             if player.canHostMovieStream {
                 partyEntries.insert(.item("Share Original via SharePlay…", symbol: "shareplay") {
@@ -11956,7 +13301,9 @@ struct Screening: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         if bulletLines.count <= 1 {
-                            Text((try? AttributedString(markdown: bulletLines.first ?? player.aiRecapText)) ?? AttributedString(player.aiRecapText))
+                            let recapText = bulletLines.first ?? player.aiRecapText
+                            let recapAttr = (try? AttributedString(markdown: recapText)) ?? AttributedString(recapText)
+                            Text(recapAttr)
                                 .font(.body)
                                 .lineSpacing(4)
                                 .foregroundStyle(.white.opacity(0.92))
@@ -12029,6 +13376,12 @@ struct Screening: View {
         }
         .onChange(of: cleanSDHSubs) { _, _ in
             player.refreshSDHSubtitleCleaning()
+        }
+        .onChange(of: globalSubPosScreen) { _, newVal in
+            if abs(player.subPosScreen - newVal) >= 0.5 {
+                player.subPosScreen = newVal
+                refreshPinnedPlacement(forceRelock: true)
+            }
         }
         .onChange(of: globalSubKey) { _, _ in
             player.reloadGlobalSubtitleStyleIfUnset()

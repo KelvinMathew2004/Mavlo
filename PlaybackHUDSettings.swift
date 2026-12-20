@@ -19,10 +19,15 @@ struct PlaybackHUDSettings: View {
                 shelf(.leading)
                 VStack(spacing: 6) {
                     Text("Fixed").font(.caption).foregroundStyle(.secondary)
-                    Image(systemName: "playpause.fill").font(.title3)
-                    Text("Play / Pause").font(.caption)
+                    HStack(spacing: 6) {
+                        Image(systemName: "gobackward.10")
+                        Image(systemName: "playpause.fill")
+                        Image(systemName: "goforward.10")
+                    }
+                    .font(.title3)
+                    Text("Playback").font(.caption)
                 }
-                .frame(minWidth: 76)
+                .frame(minWidth: 88)
                 shelf(.trailing)
             }
             Divider()

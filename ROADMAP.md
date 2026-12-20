@@ -23,7 +23,7 @@ Prioritize dependable Mac playback, projector and receiver setups, and fast libr
 - [x] Automate repeated PiP entry and return with a graphical playback session. Verified three native AVKit cycles on the Mac’s 2× display, including immediate closure and re-entry.
 - [x] Verify the local Developer ID candidate through notarization, stapling, Gatekeeper, and SharePlay entitlement inspection.
 - [x] Verify bundled linkage and a relocated FFmpeg/FFprobe smoke test with a system-only PATH.
-- [ ] Test a clean install on a Mac without Homebrew and publish the final DMG after the audit is complete.
+- [ ] Test a clean install on a Mac without Homebrew.
 - [ ] Verify SharePlay start, late join, resync, and missing titles on two Apple Accounts.
 - [x] Verify live Shazam catalog matching through Mavlo’s production song-identification code in a Developer ID test bundle.
 - [x] Generate an inventory of bundled dependency versions, installed license notices, and source links during DMG packaging.

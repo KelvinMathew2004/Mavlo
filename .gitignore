@@ -10,3 +10,5 @@ DerivedData/
 *.xcuserstate
 dist/
 *.dmg
+*.provisionprofile
+/release.entitlements

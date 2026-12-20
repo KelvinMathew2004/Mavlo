@@ -47,3 +47,28 @@ ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0
 ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$work/export.m4a" | grep -qx aac
 swiftc PlaybackHUDLayout.swift Tests/PlaybackHUDLayoutTests.swift -o "$work/hud-layout"
 "$work/hud-layout"
+swiftc PlaybackVolumeBoost.swift Tests/PlaybackVolumeBoostTests.swift -o "$work/volume-boost"
+boost_filter=$("$work/volume-boost")
+"$ffmpeg" -v error -f lavfi -i 'aevalsrc=0.1|0.8:c=stereo:d=0.1:s=48000' -af "$boost_filter" -f f32le "$work/boost-samples"
+python3 - "$work/boost-samples" <<'CHECK'
+import struct
+import sys
+with open(sys.argv[1], "rb") as stream:
+    data = stream.read()
+frames = list(struct.iter_unpack("<2f", data))
+assert len(frames) == 4800
+assert max(abs(right) for _, right in frames) <= 0.951
+assert 0.94 < frames[2400][1] < 0.951
+assert 0.117 < frames[2400][0] < 0.12
+print("Volume Boost limits peaks, preserves the channel balance, and adds no uncompensated frames")
+CHECK
+
+swiftc LiveLetterbox.swift Tests/LiveLetterboxTests.swift -o "$work/live-letterbox"
+"$work/live-letterbox"
+"$ffmpeg" -v error -f lavfi -i 'testsrc2=size=640x360:rate=24:duration=24' \
+    -vf "drawbox=y=0:w=iw:h=46:c=black:t=fill:enable='lt(t,12)',drawbox=y=314:w=iw:h=46:c=black:t=fill:enable='lt(t,12)'" \
+    -c:v libx264 -g 24 -keyint_min 24 -sc_threshold 0 "$work/variable-crop.mkv"
+"$ffmpeg" -v error -skip_frame nokey -i "$work/variable-crop.mkv" \
+    -vf 'cropdetect=limit=0.094:round=2:skip=0:reset=1,metadata=mode=print:file=-' -f null - > "$work/crop-metadata"
+swiftc MovieCropTimeline.swift Tests/MovieCropTimelineTests.swift -o "$work/crop-timeline"
+"$work/crop-timeline" "$work/variable-crop.mkv" "$work/crop-metadata"

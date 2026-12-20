@@ -1932,7 +1932,6 @@ final class Library: ObservableObject {
         guard !playing else { return }
         let queue = films.filter { !$0.isRemote }
         guard !queue.isEmpty else { return }
-        let keepBars = defaults.bool(forKey: "keepBlackBars")
         barPreloader = Task(priority: .background) { [weak self] in
             let prioritized: [Film]
             if let current = self?.selected {
@@ -1942,9 +1941,7 @@ final class Library: ObservableObject {
             }
             for film in prioritized {
                 guard !Task.isCancelled, self?.playing == false else { return }
-                if !keepBars {
-                    await Letterbox.shared.precompute(for: film)
-                } else if defaults.double(forKey: "duration." + film.key) <= 0 {
+                if defaults.double(forKey: "duration." + film.key) <= 0 {
                     _ = await Artwork.shared.duration(film)
                 }
                 guard !Task.isCancelled, self?.playing == false else { return }
@@ -2158,6 +2155,7 @@ final class Library: ObservableObject {
                 }
                 if event != "progress" {
                     if !isGuestProfile {
+                        // Once credits already sent a 100% Trakt scrobble/stop, don't overwrite it with pause/start/stop.
                         if trakt.connected {
                             trakt.send(film, info[film.id], event: event, progress: effectiveValue)
                         }

@@ -71,7 +71,7 @@ struct LibraryBackup: Codable {
         "matchRefreshRate", "motionSmoothing", "enableNativeAppleHDR", "enableGpuNext",
         "enableCinemaUpscaling", "enableIVTC", "blackoutOtherScreens", "enableSkipSegments",
         "autoSkipIntro", "autoplayNextEpisode", "autoSkipCredits", "autoPiPOnBackground",
-        "autoFetchMissingSubs", "keepBlackBars", "disableAmbient", "disableAutoSyncSubs",
+        "autoFetchMissingSubs", "autoTranslateMissingSubs", "keepBlackBars", "disableAmbient", "disableAutoSyncSubs",
         "enableSpatialAudio", "enableDACIntegerMode", "enableLoudnessNorm", "subBackdrop",
         "cleanSDHSubs", "hideSubs", "smartForcedSubs"
     ]

@@ -8,64 +8,179 @@ import SwiftUI
 /// Keychain storage for TMDB, OMDb, and Trakt OAuth credentials.
 enum Vault {
     private static let lock = NSLock()
-    private static var cachedValues: [String: String]?
+    private static let service = "com.kelvinmathew.mavlo.vault"
+    private static let legacyServices = ["local.Mavlo", "local.Defuse.signed", "local.Defuse"]
+    private static var dataProtectionSupported: Bool?
 
-    private static var storeURL: URL {
+    private static var legacyStoreURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base
             .appendingPathComponent("Mavlo", isDirectory: true)
             .appendingPathComponent("credentials.json")
     }
 
-    private static func loadStoreLocked() -> [String: String] {
-        if let existing = cachedValues { return existing }
-        if let data = try? Data(contentsOf: storeURL),
-           let dict = try? JSONDecoder().decode([String: String].self, from: data) {
-            cachedValues = dict
-            return dict
-        }
-        cachedValues = [:]
-        return [:]
-    }
-
-    private static func writeStoreLocked(_ dict: [String: String]) throws {
-        let fm = FileManager.default
-        let dir = storeURL.deletingLastPathComponent()
-        if !fm.fileExists(atPath: dir.path) {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        }
-        let data = try JSONEncoder().encode(dict)
-        try data.write(to: storeURL, options: .atomic)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
-        cachedValues = dict
-    }
-
-    private static func loadFromLegacyKeychain(_ name: String, service: String) -> String? {
-        let q: [String: Any] = [
+    private static func canUseDataProtectionLocked() -> Bool {
+        if let cached = dataProtectionSupported { return cached }
+        let probe: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: name,
-            kSecReturnData as String: true
+            kSecAttrAccount as String: "__mavlo_dp_probe__",
+            kSecUseDataProtectionKeychain as String: true,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
         ]
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        let val = String(decoding: data, as: UTF8.self)
-        return val.isEmpty ? nil : val
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(probe as CFDictionary, &item)
+        let ok = (status == errSecSuccess || status == errSecItemNotFound)
+        dataProtectionSupported = ok
+        return ok
+    }
+
+    private static func keychainRead(_ account: String, service svc: String, dataProtection: Bool) -> String? {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: svc,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        if dataProtection {
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else { return nil }
+        let value = String(decoding: data, as: UTF8.self)
+        return value.isEmpty ? nil : value
+    }
+
+    private static func keychainDelete(_ account: String, dataProtection: Bool) throws {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        if dataProtection {
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
+        let status = SecItemDelete(query as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound && status != errSecMissingEntitlement {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
+    }
+
+    private static func keychainWrite(_ account: String, _ value: String, dataProtection: Bool) throws {
+        if value.isEmpty {
+            try keychainDelete(account, dataProtection: dataProtection)
+            return
+        }
+        let data = Data(value.utf8)
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        if dataProtection {
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
+        var attrs: [String: Any] = [kSecValueData as String: data]
+        if dataProtection {
+            attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        }
+        let updateStatus = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        if updateStatus == errSecSuccess { return }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            if dataProtection {
+                addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            }
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            if addStatus != errSecSuccess {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(addStatus))
+            }
+            return
+        }
+        throw NSError(domain: NSOSStatusErrorDomain, code: Int(updateStatus))
+    }
+
+    private static func writeBestLocked(_ account: String, _ value: String) throws {
+        if canUseDataProtectionLocked() {
+            do {
+                try keychainWrite(account, value, dataProtection: true)
+                if value.isEmpty {
+                    try? keychainDelete(account, dataProtection: false)
+                }
+                return
+            } catch let err as NSError where err.code == Int(errSecMissingEntitlement) {
+                dataProtectionSupported = false
+            }
+        }
+        try keychainWrite(account, value, dataProtection: false)
+    }
+
+    private static func readBestLocked(_ account: String) -> String? {
+        if canUseDataProtectionLocked() {
+            if let dpVal = keychainRead(account, service: service, dataProtection: true) {
+                return dpVal
+            }
+            // Auto-promote item from Login Keychain when upgrading to a provisioned build
+            if let legacyVal = keychainRead(account, service: service, dataProtection: false) {
+                try? keychainWrite(account, legacyVal, dataProtection: true)
+                return legacyVal
+            }
+            return nil
+        }
+        return keychainRead(account, service: service, dataProtection: false)
+    }
+
+    private static func secureRemove(_ url: URL) {
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? Int, size > 0 {
+            try? Data(count: size).write(to: url, options: .atomic)
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private static func migratePlaintextJSONIfNeededLocked() {
+        let url = legacyStoreURL
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              let dict = try? JSONDecoder().decode([String: String].self, from: data) else { return }
+        var allMigrated = true
+        for (k, v) in dict where !v.isEmpty {
+            if readBestLocked(k) == nil {
+                do { try writeBestLocked(k, v) } catch { allMigrated = false }
+            }
+        }
+        if allMigrated {
+            secureRemove(url)
+        }
     }
 
     static func read(_ name: String) -> String {
         lock.lock()
         defer { lock.unlock() }
-        return loadStoreLocked()[name] ?? ""
+        migratePlaintextJSONIfNeededLocked()
+        return readBestLocked(name) ?? ""
     }
 
     static func restore() throws {
-        for name in ["tmdb", "omdb", "oauth"] {
-            guard read(name).isEmpty else { continue }
-            if let value = loadFromLegacyKeychain(name, service: "local.Defuse.signed")
-                ?? loadFromLegacyKeychain(name, service: "local.Defuse") {
-                try save(name, value)
+        lock.lock()
+        defer { lock.unlock() }
+        migratePlaintextJSONIfNeededLocked()
+        var keys = ["tmdb", "omdb", "oauth"]
+        let activeProf = defaults.string(forKey: "activeProfileID") ?? "default"
+        if activeProf != "default" && activeProf != "guest" {
+            keys.append("oauth.\(activeProf)")
+        }
+        for name in keys {
+            if readBestLocked(name) != nil { continue }
+            for svc in legacyServices {
+                if let val = keychainRead(name, service: svc, dataProtection: false) {
+                    try writeBestLocked(name, val)
+                    break
+                }
             }
         }
     }
@@ -73,13 +188,13 @@ enum Vault {
     static func save(_ name: String, _ value: String) throws {
         lock.lock()
         defer { lock.unlock() }
-        var dict = loadStoreLocked()
-        if value.isEmpty {
-            dict.removeValue(forKey: name)
-        } else {
-            dict[name] = value
-        }
-        try writeStoreLocked(dict)
+        try writeBestLocked(name, value)
+    }
+
+    static func delete(_ name: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try writeBestLocked(name, "")
     }
 }
 
@@ -241,7 +356,7 @@ final class Trakt: ObservableObject {
         pending = task
     }
 
-    private var client: String { defaults.string(forKey: "client") ?? "" }
+    private var client: String { (defaults.string(forKey: "client") ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var oauthAccountKey: String {
         activeProfileID == "default" ? "oauth" : "oauth.\(activeProfileID)"
@@ -287,9 +402,11 @@ final class Trakt: ObservableObject {
 
     private func post(_ path: String, _ body: JSON, token: String? = nil) async throws -> JSON {
         let host = path.hasPrefix("oauth/") ? "auth.trakt.tv" : "api.trakt.tv"
-        var request = URLRequest(url: URL(string: "https://" + host + "/" + path)!)
+        var request = URLRequest(url: URL(string: "https://" + host + "/" + path)!, timeoutInterval: 15)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Mavlo/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
         request.setValue("2", forHTTPHeaderField: "trakt-api-version")
         request.setValue(client, forHTTPHeaderField: "trakt-api-key")
         if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }

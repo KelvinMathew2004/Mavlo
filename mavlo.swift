@@ -155,7 +155,7 @@ struct LiquidSlider: View {
         GeometryReader { geo in
             let w = max(1, geo.size.width)
             let pill = Capsule()
-            let active = hovering || dragging
+            let active = hovering || dragging || keyboardFocused
             let h = active && !disabled ? trackHeight + 1.5 : trackHeight
             let usable = max(1, w - thumbWidth)
             let thumbX = thumbWidth / 2 + usable * fraction
@@ -173,12 +173,6 @@ struct LiquidSlider: View {
                 }
                 .frame(height: h)
                 .clipShape(pill)
-                .overlay {
-                    if keyboardFocused {
-                        pill.strokeBorder(amber, lineWidth: 1.5)
-                            .allowsHitTesting(false)
-                    }
-                }
 
                 AppleSliderThumb(dragging: dragging, hovering: hovering, compact: compact, disabled: disabled)
                     .position(x: thumbX, y: geo.size.height / 2)
@@ -3017,8 +3011,8 @@ private struct MediaDetailPage: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                             factCard(runtimeSec: runtimeSec)
-                                .opacity(useMatchedTransition ? (detailContentRevealed ? 1 : 0) : 1)
-                                .offset(y: useMatchedTransition ? (detailContentRevealed ? 0 : 18) : 0)
+                                .opacity(detailContentRevealed ? 1 : 0)
+                                .offset(y: detailContentRevealed ? 0 : 22)
                         }
                         .padding(.horizontal, 40)
                         .padding(.bottom, 22)
@@ -3398,12 +3392,8 @@ private struct MediaDetailPage: View {
             Button("Cancel", role: .cancel) { pendingDelete = [] }
         }
         .onAppear {
-            if useMatchedTransition {
-                detailContentRevealed = false
-                withAnimation(.spring(response: 0.48, dampingFraction: 0.86).delay(0.06)) {
-                    detailContentRevealed = true
-                }
-            } else {
+            detailContentRevealed = false
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.88).delay(0.025)) {
                 detailContentRevealed = true
             }
         }
@@ -3488,29 +3478,34 @@ struct Home: View {
     @State private var statsOpen = false
     @State private var newProfileName = ""
     @Namespace private var heroNamespace
+    @Namespace private var tabBarNamespace
     @State private var detailFilm: Film?
     @State private var animateHeroTransition = false
 
     private func openDetail(_ film: Film, fromSelectedHome: Bool = false) {
-        let shouldAnimate = fromSelectedHome && filter == "Home" && library.selected == film && detailFilm == nil
+        let shouldAnimate = fromSelectedHome && filter == "Home" && detailFilm == nil
         animateHeroTransition = shouldAnimate
         library.select(film)
         if shouldAnimate {
-            withAnimation(.spring(response: 0.46, dampingFraction: 0.86)) {
+            withAnimation(.spring(response: 0.48, dampingFraction: 0.86)) {
                 detailFilm = film
             }
         } else {
-            detailFilm = film
+            withAnimation(.easeOut(duration: 0.22)) {
+                detailFilm = film
+            }
         }
     }
 
     private func closeDetail() {
         if animateHeroTransition && filter == "Home" {
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) {
+            withAnimation(.spring(response: 0.44, dampingFraction: 0.88)) {
                 detailFilm = nil
             }
         } else {
-            detailFilm = nil
+            withAnimation(.easeInOut(duration: 0.20)) {
+                detailFilm = nil
+            }
         }
     }
     @State private var pendingDelete: [Film] = []
@@ -4215,7 +4210,7 @@ struct Home: View {
                             if openOnTap {
                                 openDetail(film)
                             } else if library.selected == film {
-                                detailFilm = film
+                                openDetail(film, fromSelectedHome: true)
                             } else {
                                 library.select(film)
                             }
@@ -4601,21 +4596,24 @@ struct Home: View {
     }
 
     private func libraryFilterPill(label: String, icon: String, active: Bool) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Image(systemName: icon)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(active ? amber : .secondary)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(active ? amber : Color.primary.opacity(0.72))
             Text(label)
-                .font(.caption.weight(active ? .semibold : .medium))
-                .foregroundStyle(active ? .primary : .secondary)
+                .font(.system(size: 12, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? Color.primary : Color.primary.opacity(0.86))
+                .lineLimit(1)
             Image(systemName: "chevron.down")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(active ? amber.opacity(0.85) : .secondary.opacity(0.75))
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(active ? amber.opacity(0.90) : Color.secondary.opacity(0.75))
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 6)
-        .glassEffect(.regular.interactive(), in: Capsule())
-        .overlay(Capsule().strokeBorder(active ? amber.opacity(0.65) : .clear, lineWidth: 1))
+        .padding(.horizontal, 13)
+        .padding(.vertical, 7)
+        .glassEffect(
+            active ? .regular.tint(amber.opacity(0.28)).interactive() : .regular.interactive(),
+            in: Capsule()
+        )
     }
 
     private var libraryFilterToolbar: some View {
@@ -4664,6 +4662,7 @@ struct Home: View {
         }()
 
         return ScrollView(.horizontal, showsIndicators: false) {
+            GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
                 Menu {
                 ForEach(library.smartFilters.items) { preset in
@@ -4786,15 +4785,14 @@ struct Home: View {
                     Button {
                         withAnimation(.easeOut(duration: 0.18)) { personFilter = nil }
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "person.fill").font(.caption2).foregroundStyle(amber)
-                            Text(pf).font(.caption.weight(.semibold))
-                            Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Image(systemName: "person.fill").font(.system(size: 11, weight: .semibold)).foregroundStyle(amber)
+                            Text(pf).font(.system(size: 12, weight: .semibold))
+                            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
                         }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .glassEffect(.regular.interactive(), in: Capsule())
-                        .overlay(Capsule().strokeBorder(amber.opacity(0.65), lineWidth: 1))
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .glassEffect(.regular.tint(amber.opacity(0.28)).interactive(), in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .help("Remove person filter")
@@ -4805,29 +4803,40 @@ struct Home: View {
                     Button {
                         withAnimation(.easeOut(duration: 0.18)) { search = "" }
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "magnifyingglass").font(.caption2).foregroundStyle(amber)
-                            Text(cleanSearch).font(.caption.weight(.semibold))
-                            Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass").font(.system(size: 11, weight: .semibold)).foregroundStyle(amber)
+                            Text(cleanSearch).font(.system(size: 12, weight: .semibold))
+                            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
                         }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .glassEffect(.regular.interactive(), in: Capsule())
-                        .overlay(Capsule().strokeBorder(amber.opacity(0.65), lineWidth: 1))
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .glassEffect(.regular.tint(amber.opacity(0.28)).interactive(), in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .help("Clear search filter")
                 }
 
                 if hasActiveLibraryFilters {
-                    Button("Clear All", action: resetAllLibraryFilters)
-                        .buttonStyle(.plain)
-                        .font(.caption.weight(.semibold))
+                    Button(action: resetAllLibraryFilters) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("Clear Filters")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
                         .foregroundStyle(amber)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .glassEffect(.regular.tint(amber.opacity(0.22)).interactive(), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 }
             }
-            .padding(.vertical, 2)
+            }
+            .padding(.horizontal, 2)
+            .padding(.vertical, 6)
+            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: hasActiveLibraryFilters)
         }
     }
 
@@ -4876,8 +4885,19 @@ struct Home: View {
                                 .font(.title3)
                                 .foregroundStyle(.secondary)
                             if hasActiveLibraryFilters {
-                                Button("Clear Filters", action: resetAllLibraryFilters)
-                                    .buttonStyle(.bordered)
+                                Button(action: resetAllLibraryFilters) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 11, weight: .bold))
+                                        Text("Clear Filters")
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 9)
+                                    .glassEffect(.regular.tint(amber.opacity(0.28)).interactive(), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                         .frame(maxWidth: .infinity)
@@ -4949,6 +4969,37 @@ struct Home: View {
             .allowsHitTesting(false)
     }
 
+    private var topTabBar: some View {
+        HStack(spacing: 2) {
+            ForEach(["Home", "Movies", "TV", "Library"], id: \.self) { tab in
+                let isSelected = filter == tab
+                Button {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                        filter = tab
+                    }
+                } label: {
+                    Text(tab)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.76))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.16))
+                                    .matchedGeometryEffect(id: "mavlo-tab-selection", in: tabBarNamespace)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .glassEffect(.regular, in: Capsule())
+    }
+
     var body: some View {
         let activeBackdropBg: Color = {
             if detailFilm != nil { return homeBgColor ?? canvasColor }
@@ -4962,8 +5013,9 @@ struct Home: View {
         ZStack {
             activeBackdropBg.ignoresSafeArea()
 
-            // Persistent Home backdrop underlay eliminates the 1-frame AppKit NSTabView rebuild black flash on Detail -> Home back.
-            if filter == "Home", !library.homeLayout.usesCustomSections || library.homeLayout.showsFeaturedTitle, let heroFilm = activeHeroFilm() {
+            // Persistent Home backdrop underlay eliminates 1-frame AppKit NSTabView rebuild black flashes in both directions.
+            if filter == "Home", !library.homeLayout.usesCustomSections || library.homeLayout.showsFeaturedTitle,
+               let heroFilm = detailFilm ?? activeHeroFilm() {
                 GeometryReader { bgGeo in
                     let bg = homeBgColor ?? canvasColor
                     let bdHeight = max(540, bgGeo.size.width * 0.5625)
@@ -4980,7 +5032,7 @@ struct Home: View {
                     film: openFilm,
                     heroNamespace: heroNamespace,
                     useMatchedTransition: animateHeroTransition,
-                    initialBgColor: animateHeroTransition ? homeBgColor : nil,
+                    initialBgColor: filter == "Home" ? homeBgColor : (filter == "Movies" ? moviesBgColor : (filter == "TV" ? tvBgColor : nil)),
                     onBack: { closeDetail() },
                     onOpenFilm: { next in openDetail(next) },
                     onFilterPerson: { person in
@@ -4990,17 +5042,22 @@ struct Home: View {
                         closeDetail()
                     }
                 )
+                .id(openFilm.id)
                 .zIndex(2)
                 .transition(.opacity)
             } else {
-                TabView(selection: $filter) {
-                    Tab("Home", systemImage: "house", value: "Home") { if library.homeLayout.usesCustomSections { customHomeContent } else { homeTabContent } }
-                    Tab("Movies", systemImage: "film", value: "Movies") { moviesTabContent }
-                    Tab("TV", systemImage: "tv", value: "TV") { tvTabContent }
-                    Tab("Library", systemImage: "square.grid.2x2", value: "Library") { libraryGridContent }
+                Group {
+                    switch filter {
+                    case "Movies": moviesTabContent
+                    case "TV": tvTabContent
+                    case "Library": libraryGridContent
+                    default:
+                        if library.homeLayout.usesCustomSections { customHomeContent }
+                        else { homeTabContent }
+                    }
                 }
-                .tabViewStyle(.tabBarOnly)
-                .transition(.identity)
+                .zIndex(1)
+                .transition(.opacity)
             }
         }
         .transaction { if reduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
@@ -5018,6 +5075,11 @@ struct Home: View {
                 ToolbarItem(placement: .principal) {
                     Color.clear.frame(width: 1, height: 36)
                 }
+            } else {
+                ToolbarItem(placement: .principal) {
+                    topTabBar
+                }
+                .sharedBackgroundVisibility(.hidden)
             }
             if detailFilm == nil && (!allowedFilms.isEmpty || !search.isEmpty) {
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -5285,6 +5347,7 @@ struct Preferences: View {
     @AppStorage("autoSkipCredits") var autoSkipCredits = false
     @AppStorage("autoPiPOnBackground") var autoPiPOnBackground = false
     @AppStorage("autoFetchMissingSubs") var autoFetchMissingSubs = true
+    @AppStorage("autoTranslateMissingSubs") var autoTranslateMissingSubs = true
     @AppStorage("keepBlackBars") var keepBlackBars = false
     @AppStorage("disableAmbient") var disableAmbient = false
     @AppStorage("ambientBrightness") var ambientBrightness = 0.75
@@ -5774,9 +5837,7 @@ struct Preferences: View {
                         .frame(width: 46, alignment: .trailing)
                 }
                 HStack(spacing: 12) {
-                    Text(subPlacementMode == "picture"
-                         ? "Height in picture"
-                         : (subPlacementMode == "speaker" ? "Fallback height" : "Vertical position"))
+                    Text(subPlacementMode == "picture" ? "Height in picture" : "Height")
                     LiquidSlider(
                         value: activeSubPosBinding,
                         range: 0...100,
@@ -5808,6 +5869,12 @@ struct Preferences: View {
                 )
                 Toggle("Auto-download missing subtitles", isOn: $autoFetchMissingSubs)
                 optionToggle(
+                    "Translate missing languages",
+                    subtitle: "When OpenSubtitles has no preferred language, translate available text using installed Apple translation languages.",
+                    isOn: $autoTranslateMissingSubs
+                )
+                .disabled(!autoFetchMissingSubs)
+                optionToggle(
                     "Auto-sync to voices",
                     subtitle: "Automatically lines up text subtitles if they're ahead or behind speech.",
                     isOn: Binding(get: { !disableAutoSyncSubs }, set: { disableAutoSyncSubs = !$0 })
@@ -5823,10 +5890,10 @@ struct Preferences: View {
             } footer: {
                 Text(
                     subPlacementMode == "speaker"
-                        ? "Follows whoever is speaking on screen (\(speakerEngineStatus.isEmpty ? "Vision + Audio-Visual Sync" : speakerEngineStatus)). Fallback height spans 0% (bottom) to 100% (top). Changes made during a movie save only for that title."
+                        ? "Follows whoever is speaking on screen (\(speakerEngineStatus.isEmpty ? "Vision + Audio-Visual Sync" : speakerEngineStatus)). Shares the same Height (0% bottom to 100% top) as Default mode whenever a speaker is off-screen or closer to the fallback position."
                         : (subPlacementMode == "picture"
-                            ? "Positioned inside the movie frame from 0% (bottom) to 100% (top). Changes made during a movie save only for that title."
-                            : "Measured from 0% (bottom of screen) to 100% (top of screen). Changes made during a movie save only for that title.")
+                            ? "Positioned inside the movie frame from 0% (bottom) to 100% (top)."
+                            : "Shared across Default and Speaker modes from 0% (bottom of screen) to 100% (top of screen).")
                 )
             }
         }
@@ -6062,6 +6129,10 @@ struct Preferences: View {
                 }
                 if !trakt.status.isEmpty {
                     Text(trakt.status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                } else if !client.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !trakt.connected {
+                    Text("Not connected — click Connect Trakt (or Restore from previous build… below) to enable watch tracking.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             } header: {
                 Text("Trakt")
@@ -6420,6 +6491,7 @@ final class MavloAppDelegate: NSObject, NSApplicationDelegate {
                 win.endSheet(sheet)
             }
         }
+        Letterbox.stopScansForAppTermination()
         Self.sharedLibrary?.directMovieSharePlay.stop()
         Self.sharedLibrary?.playback?.close()
         DockLiquidIcon.clear()

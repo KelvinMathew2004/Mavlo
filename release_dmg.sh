@@ -171,6 +171,10 @@ done
 for helper in "$APP"/Contents/Helpers/*; do
     [ -f "$helper" ] && codesign "${LIB_SIGN_FLAGS[@]}" "$helper"
 done
+# Re-attach freshly generated release.entitlements from build.sh
+if [ "$SIGN_ID" != "-" ] && [ -f "$PWD/release.entitlements" ]; then
+    APP_SIGN_FLAGS=(--force --options runtime --timestamp --entitlements "$PWD/release.entitlements" --sign "$SIGN_ID")
+fi
 codesign "${APP_SIGN_FLAGS[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
 

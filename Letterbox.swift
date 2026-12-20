@@ -1,10 +1,27 @@
+import Darwin
 import Foundation
+import os
 
 /// Detects and caches constant hardcoded top/bottom black bars.
 /// Supports background pre-calculation right after library scan so playback starts cropped
 /// on frame 1 once verification finishes. New movies start with their original framing.
 actor Letterbox {
     static let shared = Letterbox()
+
+    private struct ScanProcesses {
+        var stopping = false
+        var active: [ObjectIdentifier: Process] = [:]
+    }
+
+    private static let scanProcesses = OSAllocatedUnfairLock(initialState: ScanProcesses())
+
+    static func stopScansForAppTermination() {
+        let active = scanProcesses.withLock { state in
+            state.stopping = true
+            return Array(state.active.values)
+        }
+        for process in active where process.isRunning { process.terminate() }
+    }
 
     struct CachedCrop: Codable, Sendable {
         let size: Int
@@ -156,7 +173,8 @@ actor Letterbox {
         }
         guard width >= 160, height >= 120, height.isMultiple(of: 2), duration > 0,
               let sig = fileSignature(film.url),
-              let inset = scan(film.url, stream: stream, height: height, duration: duration) else { return 0 }
+              let inset = scan(film.url, stream: stream, height: height, duration: duration,
+                               qualityOfService: .utility) else { return 0 }
         saveCache(inset, width: width, height: height, for: film.url, expected: sig, cacheFile: Self.cacheFile(for: film))
         return inset
     }
@@ -199,12 +217,13 @@ actor Letterbox {
         return (y1, height - 1 - y2)
     }
 
-    func scan(_ url: URL, stream: Int?, height: Int, duration: Double) -> Int? {
+    func scan(_ url: URL, stream: Int?, height: Int, duration: Double,
+              qualityOfService: QualityOfService = .background) -> Int? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
-        task.qualityOfService = .background
+        task.qualityOfService = qualityOfService
         let map = stream.map { "0:\($0)" } ?? "0:v:0"
-        let filters = "format=yuv420p,bbox=min_val=24,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-:direct=1"
+        let filters = "format=yuv420p,bbox=min_val=24,metadata=mode=add:key=defuse:value=1,metadata=mode=print:file=-"
         task.arguments = ["-nostdin", "-v", "error", "-an", "-sn", "-dn", "-threads", "4", "-noautorotate",
                           "-xerror",
                           "-i", url.path, "-map", map, "-filter_threads", "2",
@@ -212,12 +231,26 @@ actor Letterbox {
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
-        let fd = dup(pipe.fileHandleForReading.fileDescriptor)
+        let fd = fcntl(pipe.fileHandleForReading.fileDescriptor, F_DUPFD_CLOEXEC, 0)
         guard fd >= 0 else { return nil }
         guard let input = fdopen(fd, "r") else { close(fd); return nil }
 
-        do { try task.run() } catch { fclose(input); return nil }
+        let id = ObjectIdentifier(task)
+        let launched: Bool
+        do {
+            launched = try Self.scanProcesses.withLock { state in
+                guard !state.stopping, !Task.isCancelled else { return false }
+                try task.run()
+                state.active[id] = task
+                return true
+            }
+        } catch {
+            fclose(input)
+            return nil
+        }
+        guard launched else { fclose(input); return nil }
         defer {
+            Self.scanProcesses.withLock { _ = $0.active.removeValue(forKey: id) }
             fclose(input)
             try? pipe.fileHandleForReading.close()
             if task.isRunning { task.terminate() }
@@ -230,14 +263,19 @@ actor Letterbox {
         var y1: Int?
         var y2: Int?
         var cropH: Int?
-        var topValues = [Int]()
-        var bottomValues = [Int]()
+        let tolerance = max(4, height / 200)
+        var frameCount = 0
+        var topMin = height
+        var topMax = 0
+        var bottomMin = height
+        var bottomMax = 0
         var buffer = [CChar](repeating: 0, count: 1024)
         while fgets(&buffer, Int32(buffer.count), input) != nil {
             if Task.isCancelled { return nil }
             let line = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
             if line.hasPrefix("frame:") {
-                if let stamp = line.components(separatedBy: "pts_time:").last?.split(whereSeparator: \.isWhitespace).first,
+                if let marker = line.range(of: "pts_time:"),
+                   let stamp = line[marker.upperBound...].split(whereSeparator: \.isWhitespace).first,
                    let seconds = Double(stamp), seconds.isFinite {
                     if first == nil { first = seconds }
                     last = seconds
@@ -256,21 +294,22 @@ actor Letterbox {
                 let top = y1
                 let bottom = height - 1 - y2
                 if min(top, bottom) < minimum { return 0 }
-                topValues.append(top)
-                bottomValues.append(bottom)
+                frameCount += 1
+                topMin = min(topMin, top)
+                bottomMin = min(bottomMin, bottom)
+                topMax = max(topMax, top)
+                bottomMax = max(bottomMax, bottom)
+                // A later frame can only widen these ranges, so variation is conclusive immediately.
+                if topMax - topMin > tolerance || bottomMax - bottomMin > tolerance { return 0 }
             }
         }
         task.waitUntilExit()
-        guard task.terminationStatus == 0, topValues.count >= 6 else { return nil }
+        guard task.terminationStatus == 0, frameCount >= 6 else { return nil }
         guard let first, duration.isFinite, first >= -0.25, first <= 0.25,
               last - first >= duration - 0.25 else { return nil }
-        guard let topMin = topValues.min(), let bottomMin = bottomValues.min() else { return 0 }
         let inset = min(topMin, bottomMin)
         guard inset >= minimum, inset <= height / 4 else { return 0 }
         guard abs(topMin - bottomMin) <= max(8, height / 90) else { return 0 }
-        let tolerance = max(4, height / 200)
-        guard topValues.allSatisfy({ $0 <= topMin + tolerance }),
-              bottomValues.allSatisfy({ $0 <= bottomMin + tolerance }) else { return 0 }
         return inset - inset % 2
     }
 }
