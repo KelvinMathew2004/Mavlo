@@ -1,6 +1,7 @@
 import AppKit
 import AVKit
 import Foundation
+import os
 
 private struct FixtureFailure: LocalizedError {
     let errorDescription: String?
@@ -11,9 +12,9 @@ private struct FixtureFailure: LocalizedError {
 @main
 struct PiPFixtureTests {
     @MainActor static func main() {
-        guard CommandLine.arguments.count == 2 else { exit(2) }
-        let path = CommandLine.arguments[1]
-        DispatchQueue.global().asyncAfter(deadline: .now() + 60) {
+        guard CommandLine.arguments.count >= 2 else { exit(2) }
+        let paths = Array(CommandLine.arguments.dropFirst())
+        DispatchQueue.global().asyncAfter(deadline: .now() + 120) {
             fputs("PiP fixture exceeded its time limit\n", stderr)
             exit(1)
         }
@@ -21,7 +22,10 @@ struct PiPFixtureTests {
         app.setActivationPolicy(.regular)
         Task { @MainActor in
             do {
-                try await run(path: path)
+                for path in paths { try await run(path: path) }
+                if let audioPath = ProcessInfo.processInfo.environment["MAVLO_PIP_AUDIO_FIXTURE"] {
+                    try await verifySpatialAudio(path: audioPath)
+                }
                 exit(0)
             } catch {
                 fputs("PiP fixture: \(error.localizedDescription)\n", stderr)
@@ -40,8 +44,66 @@ struct PiPFixtureTests {
         }
     }
 
+    @MainActor private static func verifySpatialAudio(path: String) async throws {
+        let engine = SpatialAudioEngine()
+        let failures = OSAllocatedUnfairLock(initialState: 0)
+        defer { engine.stop() }
+        let started = CACurrentMediaTime()
+        engine.start(mediaPath: path, audioFFIndex: 0, sourceChannels: 6, codec: "flac",
+                     startSeconds: 0, paused: false, volume: 0,
+                     onReady: { _ in }, onFailure: { failures.withLock { $0 += 1 } })
+        try await waitFor("Spatial audio clock did not advance") { (engine.currentAudioTime() ?? 0) > 0.35 }
+        // A clock can advance normally yet remain seconds behind the movie.
+        // Exercise the fallback window against independent elapsed time.
+        for _ in 0..<65 {
+            let video = CACurrentMediaTime() - started
+            engine.syncToVideoTime(floor(video * 24) / 24 - 0.04, paused: false)
+            if video > 2.5 {
+                guard let audio = engine.currentAudioTime(), abs(audio - video) < 0.085,
+                      failures.withLock({ $0 }) == 0 else {
+                    throw FixtureFailure("Spatial Audio lost the video clock during startup")
+                }
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        engine.seek(to: 3)
+        try await waitFor("Spatial audio clock did not advance after seeking") { (3.35...5.5).contains(engine.currentAudioTime() ?? 0) }
+        engine.setPaused(true, at: engine.currentAudioTime() ?? 3.35)
+        try await Task.sleep(for: .milliseconds(200))
+        let paused = engine.currentAudioTime() ?? 0
+        engine.syncToVideoTime(paused, paused: false)
+        try await Task.sleep(for: .milliseconds(200))
+        guard abs((engine.currentAudioTime() ?? -1) - paused) < 0.03 else {
+            throw FixtureFailure("Spatial Audio clock kept advancing while paused")
+        }
+        engine.setPaused(false, at: paused)
+        engine.syncToVideoTime(paused, paused: true)
+        try await waitFor("Spatial audio did not resume after a stale paused clock sample") { (engine.currentAudioTime() ?? 0) > paused + 0.35 }
+        print("PASS: silent multichannel Spatial Audio starts, seeks, pauses and resumes")
+        let deadline = Date().addingTimeInterval(7)
+        while failures.withLock({ $0 }) == 0 && Date() < deadline {
+            guard let clock = engine.currentAudioTime() else { break }
+            engine.syncToVideoTime(clock + 0.24, paused: false)
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard failures.withLock({ $0 }) == 1 else {
+            throw FixtureFailure("Sustained Spatial Audio lag did not trigger the shared-output fallback")
+        }
+        print("PASS: sustained renderer lag triggers one audio fallback")
+    }
+
     @MainActor private static func verifyViewport(_ controller: PiPController, host: SurfaceHostView) async throws {
-        guard controller.debugWindowSource != "fallback" else { return }
+        if controller.debugWindowSource == "fallback" {
+            try await waitFor("Floating video does not fill the panel") {
+                guard let id = controller.viewportWindowID,
+                      let window = NSApp.windows.first(where: { $0.windowNumber == Int(id) }),
+                      let content = window.contentView,
+                      let movie = host.movieView, movie.superview === content else { return false }
+                return abs(movie.frame.width - content.bounds.width) < 1
+                    && abs(movie.frame.height - content.bounds.height) < 1
+            }
+            return
+        }
         do {
             try await waitFor("Native PiP window was not identified") { controller.viewportWindowID != nil }
         } catch {
@@ -74,6 +136,15 @@ struct PiPFixtureTests {
             let actual = host.pipLayerHost.displayLayer.bounds.size
             return abs(actual.width - rect.width) < 2 && abs(actual.height - rect.height) < 2
         }
+        guard host.pipLayerHost.displayLayer.position == .zero,
+              host.pipLayerHost.displayLayer.anchorPoint == .zero else {
+            throw FixtureFailure("Native PiP display layer lost its viewport origin")
+        }
+        guard host.pipLayerHost.layer === host.pipLayerHost.displayLayer,
+              abs(host.pipLayerHost.frame.width - host.pipLayerHost.displayLayer.bounds.width) < 2,
+              abs(host.pipLayerHost.frame.height - host.pipLayerHost.displayLayer.bounds.height) < 2 else {
+            throw FixtureFailure("Native PiP has a mismatched source layer rectangle")
+        }
         print("Native PiP window \(id), render size \(controller.lastRenderSize)")
     }
 
@@ -85,7 +156,16 @@ struct PiPFixtureTests {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                   kCGNullWindowID) as? [[String: Any]] ?? []
         let bounds = windows.first(where: { $0[kCGWindowNumber as String] as? CGWindowID == id })?[kCGWindowBounds as String] as? NSDictionary
-        guard let bounds, let rect = CGRect(dictionaryRepresentation: bounds) else {
+        let captureRect: CGRect?
+        if let bounds, let rect = CGRect(dictionaryRepresentation: bounds) {
+            captureRect = rect
+        } else if let window = NSApp.windows.first(where: { $0.windowNumber == Int(id) }),
+                  let primaryScreen = NSScreen.screens.first {
+            let frame = window.frame
+            captureRect = CGRect(x: frame.minX, y: primaryScreen.frame.maxY - frame.maxY,
+                                 width: frame.width, height: frame.height)
+        } else { captureRect = nil }
+        guard let rect = captureRect else {
             print("Visible PiP capture unavailable; viewport geometry still checked")
             return
         }
@@ -105,6 +185,7 @@ struct PiPFixtureTests {
         }
         var green = 0
         var total = 0
+        var greenByQuadrant = [0, 0, 0, 0]
         for row in 1...8 {
             for column in 1...8 {
                 let x = bitmap.pixelsWide * column / 9
@@ -112,11 +193,14 @@ struct PiPFixtureTests {
                 guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
                 total += 1
                 if color.greenComponent > color.redComponent + 0.15 &&
-                    color.greenComponent > color.blueComponent + 0.15 { green += 1 }
+                    color.greenComponent > color.blueComponent + 0.15 {
+                    green += 1
+                    greenByQuadrant[(row > 4 ? 2 : 0) + (column > 4 ? 1 : 0)] += 1
+                }
             }
         }
-        guard total == 64, green >= 44 else {
-            throw FixtureFailure("PiP image coverage is too small: \(green)/\(total) green interior samples")
+        guard total == 64, green >= 50, greenByQuadrant.allSatisfy({ $0 >= 11 }) else {
+            throw FixtureFailure("PiP image coverage is too small: \(green)/\(total) green interior samples, quadrant totals \(greenByQuadrant)")
         }
         print("PASS: visible video coverage \(green)/\(total) at \(bitmap.pixelsWide)×\(bitmap.pixelsHigh)")
     }
@@ -165,28 +249,53 @@ struct PiPFixtureTests {
         try await waitFor("Generated test video did not begin playing") {
             (Double(movie.read("time-pos")) ?? 0) > 0.25
         }
+        let width = Double(movie.read("video-params/dw")) ?? Double(movie.read("video-params/w")) ?? 16
+        let height = Double(movie.read("video-params/dh")) ?? Double(movie.read("video-params/h")) ?? 9
+        let aspect = width / height
+        movie.setSpeakerTrackingEnabled(true)
         var transitions = [Bool]()
         var unwantedPauses = 0
         for cycle in 1...3 {
-            controller.enter(movieView: movie, aspect: 16.0 / 9, paused: false,
+            controller.enter(movieView: movie, aspect: aspect, paused: false,
                              duration: 12, onTogglePlayPause: {}, onPause: { unwantedPauses += 1 }, onStateChange: { transitions.append($0) })
             try await waitFor("Cycle \(cycle) did not enter PiP") { controller.active }
             guard transitions.last == true else { throw FixtureFailure("Missing PiP entry callback") }
+            if AVPictureInPictureController.isPictureInPictureSupported(), controller.debugWindowSource == "fallback" {
+                throw FixtureFailure("Expected native PiP but got Mavlo's fallback panel")
+            }
             print("PiP cycle \(cycle) source: \(controller.debugWindowSource)")
             try await verifyViewport(controller, host: host)
             try await Task.sleep(for: .milliseconds(700))
-            try verifyVisibleVideo(controller, label: "cycle-\(cycle)")
+            try verifyVisibleVideo(controller, label: "\(width)x\(height)-cycle-\(cycle)")
             if cycle == 1, let id = controller.viewportWindowID,
                let floatingWindow = NSApp.windows.first(where: { $0.windowNumber == Int(id) }) {
-                let oldSize = controller.lastRenderSize
-                var enlarged = floatingWindow.frame
-                let factor = enlarged.width > 400 ? 0.72 : 1.35
-                enlarged.size = CGSize(width: enlarged.width * factor, height: enlarged.height * factor)
-                floatingWindow.setFrame(enlarged, display: true)
-                try await waitFor("Native PiP window did not resize") { abs(controller.lastRenderSize.width - oldSize.width) > 10 }
-                try await verifyViewport(controller, host: host)
-                try await Task.sleep(for: .milliseconds(700))
-                try verifyVisibleVideo(controller, label: "resized")
+                let original = floatingWindow.frame
+                for (index, factor) in [1.50, 0.75, 1.35].enumerated() {
+                    movie.setLiveResizing(true)
+                    let oldSize = controller.lastRenderSize
+                    var resized = original
+                    resized.size.width *= factor
+                    resized.size.height *= factor
+                    floatingWindow.setFrame(resized, display: true)
+                    try await waitFor("Native PiP window did not resize") {
+                        abs(controller.lastRenderSize.width - oldSize.width) > 10
+                    }
+                    try await verifyViewport(controller, host: host)
+                    movie.setLiveResizing(false)
+                    try await waitFor("No complete rendered frame after resizing") {
+                        guard let image = movie.copyCurrentVideoSnapshot() else { return false }
+                        let bitmap = NSBitmapImageRep(cgImage: image)
+                        return [0.22, 0.78].allSatisfy { x in
+                            [0.3, 0.7].allSatisfy { y in
+                                guard let color = bitmap.colorAt(x: Int(Double(bitmap.pixelsWide) * x),
+                                                                y: Int(Double(bitmap.pixelsHigh) * y))?.usingColorSpace(.deviceRGB) else { return false }
+                                return color.greenComponent > color.redComponent + 0.15
+                                    && color.greenComponent > color.blueComponent + 0.15
+                            }
+                        }
+                    }
+                    // AppKit frame setter does not resize AVKit remote compositor.
+                }
             }
             controller.update(paused: false, aspect: 4.0 / 3, time: 1, duration: 12)
             controller.update(paused: true, aspect: 16.0 / 9, time: 2, duration: 12)
@@ -203,6 +312,6 @@ struct PiPFixtureTests {
             throw FixtureFailure("Unexpected PiP callbacks: \(transitions)")
         }
         guard unwantedPauses == 0 else { throw FixtureFailure("Programmatic return paused playback") }
-        print("PiP fixture finished on a \(window.backingScaleFactor)x display")
+        print("PASS: \(Int(width))×\(Int(height)) source, three resizes and three PiP cycles on a \(window.backingScaleFactor)x display")
     }
 }

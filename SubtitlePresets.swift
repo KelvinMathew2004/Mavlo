@@ -14,7 +14,7 @@ struct SubtitleStylePreset: Codable, Identifiable, Equatable {
     var isValid: Bool {
         !name.isEmpty && name.count <= 60 && name == name.trimmingCharacters(in: .whitespacesAndNewlines)
             && ["screen", "picture", "speaker"].contains(placement)
-            && (22...64).contains(size)
+            && (SubtitlePresets.minimumSize...64).contains(size)
             && (0...100).contains(screenPosition) && (0...100).contains(picturePosition)
             && ["white", "yellow", "ivory"].contains(color)
             && ["sans", "serif", "rounded"].contains(font)
@@ -22,6 +22,7 @@ struct SubtitleStylePreset: Codable, Identifiable, Equatable {
 }
 
 enum SubtitlePresets {
+    static let minimumSize = 16
     static func key(_ viewer: String) -> String { "subtitlePresets." + viewer }
 
     static func decode(_ data: Data) -> [SubtitleStylePreset]? {
@@ -48,5 +49,17 @@ enum SubtitlePresets {
     static func save(_ styles: [SubtitleStylePreset], viewer: String, to prefs: UserDefaults) {
         guard viewer != "guest", let data = try? JSONEncoder().encode(styles), decode(data) != nil else { return }
         prefs.set(data, forKey: key(viewer))
+    }
+}
+
+
+enum PiPSubtitleSizing {
+    static func scale(baseSize: CGFloat, screenSize: CGSize, aspect: Double) -> CGFloat {
+        let referenceHeight = min(screenSize.height, screenSize.width / max(0.5, aspect))
+        return baseSize / max(1, referenceHeight)
+    }
+
+    static func pointSize(baseSize: CGFloat, scale: CGFloat, videoHeight: CGFloat) -> CGFloat {
+        min(baseSize, max(CGFloat(SubtitlePresets.minimumSize), videoHeight * scale))
     }
 }

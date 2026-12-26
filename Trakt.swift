@@ -231,6 +231,7 @@ final class Trakt: ObservableObject {
     }
 
     private var pending: Task<Void, Never>?
+    var pendingAtQuit: Task<Void, Never>? { connected ? pending : nil }
 
     private struct HTTPFailure: LocalizedError {
         let code: Int
@@ -595,14 +596,47 @@ final class Trakt: ObservableObject {
             } catch let error as HTTPFailure where error.code == 401 && !refreshed {
                 refreshed = true
                 refresh = true
-            } catch let error as HTTPFailure where completion && !retried &&
+            } catch let error as HTTPFailure where (completion || path == "scrobble/pause") && !retried &&
                 ((500...599).contains(error.code) || (error.code == 429 && (error.retryAfter ?? 3) <= 10)) {
                 retried = true
                 try await Task.sleep(for: .seconds(max(1, error.retryAfter ?? 3)))
-            } catch let error as URLError where completion && !retried &&
+            } catch let error as URLError where (completion || path == "scrobble/pause") && !retried &&
                 [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains(error.code) {
                 retried = true
                 try await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+
+    func sendSeriesRating(showID: Int, season: Int?, rating: Int) {
+        guard activeProfileID != "guest", connected, !client.isEmpty, showID > 0, (season ?? 0) >= 0 else { return }
+        let session = sessionID
+        let identifier = client
+        let previous = pending
+        pending = Task {
+            await previous?.value
+            guard sessionID == session, client == identifier, connected, !Task.isCancelled else { return }
+            var show: JSON = ["ids": ["tmdb": showID]]
+            if let season {
+                var seasonEntry: JSON = ["number": season]
+                if rating > 0 { seasonEntry["rating"] = rating }
+                show["seasons"] = [seasonEntry]
+            } else if rating > 0 {
+                show["rating"] = rating
+            }
+            do {
+                let response = try await postPlayback(rating > 0 ? "sync/ratings" : "sync/ratings/remove",
+                                                      body: ["shows": [show]], session: session,
+                                                      identifier: identifier, completion: false)
+                guard sessionID == session, client == identifier, !Task.isCancelled else { return }
+                if let missing = response["not_found"] as? JSON,
+                   missing.values.contains(where: { ($0 as? [Any])?.isEmpty == false }) {
+                    throw APIError(message: "Trakt couldn’t match this rating to a show.")
+                }
+                status = rating > 0 ? "Rating synced to Trakt" : "Rating removed from Trakt"
+            } catch {
+                guard sessionID == session, client == identifier, !Task.isCancelled else { return }
+                status = error.localizedDescription
             }
         }
     }

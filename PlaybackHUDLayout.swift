@@ -63,7 +63,7 @@ enum PlaybackHUDItem: String, CaseIterable, Identifiable, Codable {
         case .picture: return "light.max"
         case .fill: return "arrow.up.left.and.arrow.down.right"
         case .pictureInPicture: return "pip.enter"
-        case .fullScreen: return "rectangle.inset.filled"
+        case .fullScreen: return "viewfinder"
         case .pin: return "pin"
         case .dialogue: return "magnifyingglass"
         case .airPlay: return "airplay.video"
@@ -101,6 +101,9 @@ struct PlaybackHUDLayout: Codable, Equatable {
     )
 
     static let inlineVolumeMinimumWidth = 224.0
+    static let transportButtonWidth = 32.0
+    static let transportButtonSpacing = 4.0
+    static let inlineVolumeWidth = transportButtonWidth + 4 + 84
 
     static func sideWidth(for totalWidth: Double) -> Double {
         max(0, (totalWidth - 130) / 2)
@@ -187,8 +190,8 @@ struct PlaybackHUDLayout: Codable, Equatable {
         var used = 0.0
         var result = [PlaybackHUDItem]()
         for item in ordered {
-            let cost: Double = item == .volume && inlineVolume ? 116 : 28
-            let spacing: Double = result.isEmpty ? 0 : 8
+            let cost = item == .volume && inlineVolume ? Self.inlineVolumeWidth : Self.transportButtonWidth
+            let spacing = result.isEmpty ? 0 : Self.transportButtonSpacing
             guard used + cost + spacing <= width else { continue }
             used += cost + spacing
             result.append(item)

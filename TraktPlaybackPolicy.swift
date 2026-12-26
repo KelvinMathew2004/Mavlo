@@ -11,13 +11,38 @@ enum TraktPlaybackPolicy {
         }.first
     }
 
+    // An invitation only. Never use this estimate to scrobble automatically.
+    static func offerManualCompletion(time: Double, duration: Double, starts: [Double]) -> Bool {
+        guard time.isFinite, duration.isFinite, duration >= 30, time < duration else { return false }
+        let window = min(15 * 60, duration * 0.15)
+        let marker = starts.filter { validCreditsStart($0, duration: duration) }.min() ?? duration
+        let lead = min(180, duration * 0.03)
+        return time >= min(duration - window, marker - lead)
+    }
+
     static func completedAtCredits(time: Double, duration: Double, playing: Bool,
                                    secondsSinceSeek: Double, starts: [Double]) -> Bool {
         guard playing, secondsSinceSeek >= 2, time.isFinite, duration.isFinite, duration >= 30,
               time < duration else { return false }
-        return starts.contains { start in
-            start.isFinite && start >= duration * 0.65 && start < duration && time >= start
-        }
+        return starts.contains { validCreditsStart($0, duration: duration) && time >= $0 }
+    }
+
+    static func validCreditsStart(_ start: Double, duration: Double) -> Bool {
+        start.isFinite && start >= duration * 0.65 && start < duration
+    }
+
+    /// Observe real playback near the end only when no credible credits marker exists.
+    /// The caller commits the completion on exit, preserving normal queue behavior.
+    static func nearEndFallback(time: Double, duration: Double, playing: Bool,
+                                secondsSinceSeek: Double, starts: [Double]) -> Bool {
+        guard playing, secondsSinceSeek >= 2, time.isFinite, duration.isFinite, duration >= 30,
+              time >= duration * 0.95, time <= duration else { return false }
+        return !starts.contains { validCreditsStart($0, duration: duration) }
+    }
+
+    static func isCompletedViewing(event: String, progress: Double) -> Bool {
+        event == "credits" || event == "end" ||
+            (event == "stop" && progress.isFinite && progress >= 100)
     }
 
     static func chapterStartsCredits(_ title: String) -> Bool {

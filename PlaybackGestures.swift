@@ -100,7 +100,8 @@ struct PlaybackScrollGesture {
     }
 
     mutating func update(x: Double, y: Double, precise: Bool, momentum: Bool, phase: Phase,
-                         horizontal: HorizontalTrackpadAction, vertical: VerticalTrackpadAction) -> Effect? {
+                         horizontal: HorizontalTrackpadAction, vertical: VerticalTrackpadAction,
+                         invertedFromDevice: Bool = false) -> Effect? {
         if momentum { return nil }
         if phase == .ended || phase == .cancelled { return finish(commit: phase == .ended) }
         if phase == .began { _ = finish(commit: false) }
@@ -121,15 +122,18 @@ struct PlaybackScrollGesture {
         }
         if phase != .unphased { axis = chosenAxis }
 
+        // Use physical finger direction for trackpad scrubbing, regardless of Natural Scrolling.
+        let horizontalMotion = invertedFromDevice ? -x : x
         switch chosenAxis {
         case .horizontal where horizontal == .scrub:
-            if phase == .unphased { return .seek(-x * 0.45) }
+            if phase == .unphased { return .seek(horizontalMotion * 0.45) }
             scrubbing = true
-            return .scrub(-x * 0.45)
+            return .scrub(horizontalMotion * 0.45)
         case .vertical where vertical == .volume:
-            return .volume(y * 0.35)
+            // Volume follows finger motion independent of Natural Scrolling.
+            return .volume((invertedFromDevice ? -y : y) * 0.35)
         case .horizontal where horizontal == .seek:
-            return step(delta: -x, phase: phase)
+            return step(delta: horizontalMotion, phase: phase)
         case .vertical where vertical == .seek:
             return step(delta: y, phase: phase)
         default:

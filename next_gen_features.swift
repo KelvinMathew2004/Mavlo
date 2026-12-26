@@ -3415,9 +3415,10 @@ struct NativeMenuEntry {
         case separator
     }
     let kind: Kind
+    var enabled = true
 
-    static func item(_ title: String, symbol: String? = nil, destructive: Bool = false, action: @escaping () -> Void) -> NativeMenuEntry {
-        NativeMenuEntry(kind: .item(title: title, symbol: symbol, destructive: destructive, action: action))
+    static func item(_ title: String, symbol: String? = nil, destructive: Bool = false, enabled: Bool = true, action: @escaping () -> Void) -> NativeMenuEntry {
+        NativeMenuEntry(kind: .item(title: title, symbol: symbol, destructive: destructive, action: action), enabled: enabled)
     }
     static func submenu(_ title: String, symbol: String? = nil, entries: [NativeMenuEntry]) -> NativeMenuEntry {
         NativeMenuEntry(kind: .submenu(title: title, symbol: symbol, entries: entries))
@@ -3467,11 +3468,13 @@ struct GlassIconMenuButton: View {
     let helpText: String
     let entries: () -> [NativeMenuEntry]
     var onHoverChange: ((Bool) -> Void)? = nil
+    var glass: Glass = .regular
 
     @State private var anchorView: NSView?
 
     private func buildMenu(from list: [NativeMenuEntry]) -> NSMenu {
         let menu = NSMenu()
+        menu.autoenablesItems = false
         for entry in list {
             switch entry.kind {
             case .separator:
@@ -3488,6 +3491,7 @@ struct GlassIconMenuButton: View {
                     )
                 }
                 NativeMenuActionTarget.shared.bind(item, action: action)
+                item.isEnabled = entry.enabled
                 menu.addItem(item)
             case .submenu(let title, let symbol, let subEntries):
                 let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
@@ -3511,8 +3515,9 @@ struct GlassIconMenuButton: View {
             Image(systemName: systemImage)
                 .foregroundStyle(tintColor ?? .primary)
                 .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.glass)
+        .buttonStyle(.glass(glass))
         .buttonBorderShape(.circle)
         .controlSize(.large)
         .tint(nil)
@@ -3874,6 +3879,7 @@ final class WatchStatsStore {
 // MARK: - 27. Built-In SMPTE PLUGE / Black & White Clipping Calibration Pattern
 
 struct SMPTECalibrationView: View {
+    @Environment(\.mavloAccent) private var accent
     @Environment(\.dismiss) private var dismiss
     @State private var pattern = "pluge"
 
@@ -3918,7 +3924,7 @@ struct SMPTECalibrationView: View {
         .padding(18)
         .frame(width: 760, height: 500)
         .preferredColorScheme(.dark)
-        .tint(.orange)
+        .tint(accent.color)
     }
 
     private var guideText: String {
@@ -5234,6 +5240,31 @@ final class DLNACastEngine: ObservableObject {
 
 // MARK: - 32. Native macOS Trackpad Two-Finger Swipe Right to Go Back
 
+/// Marks a SwiftUI shelf even when its scroll bars are hidden or all items fit.
+struct HorizontalShelfSwipeRegion: NSViewRepresentable {
+    final class RegionView: NSView {
+        private static let regions = NSHashTable<RegionView>.weakObjects()
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil { Self.regions.remove(self) }
+            else { Self.regions.add(self) }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        static func contains(_ point: NSPoint, in window: NSWindow) -> Bool {
+            regions.allObjects.contains { view in
+                view.window === window && !view.isHiddenOrHasHiddenAncestor
+                    && view.bounds.intersection(view.visibleRect).contains(view.convert(point, from: nil))
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> RegionView { RegionView() }
+    func updateNSView(_ view: RegionView, context: Context) {}
+}
+
 struct SwipeBackGestureMonitor: NSViewRepresentable {
     let direction: LibraryBackSwipe
     let onBack: () -> Void
@@ -5256,18 +5287,16 @@ struct SwipeBackGestureMonitor: NSViewRepresentable {
             }
         }
 
-        private func isOverScrolledHorizontalRow(in win: NSWindow, at pt: NSPoint) -> Bool {
-            var cur = win.contentView?.hitTest(pt)
-            while let v = cur {
-                if let sv = v as? NSScrollView, let doc = sv.documentView {
-                    let clip = sv.contentView.bounds
-                    let remaining = doc.bounds.width - clip.maxX
-                    if doc.bounds.width > clip.width + 6,
-                       (direction == .right ? clip.origin.x > 4 : remaining > 4) {
-                        return true
-                    }
+        private func isOverHorizontalRow(in win: NSWindow, at point: NSPoint) -> Bool {
+            if HorizontalShelfSwipeRegion.RegionView.contains(point, in: win) { return true }
+            guard let content = win.contentView else { return false }
+            var current = content.hitTest(content.convert(point, from: nil))
+            while let view = current {
+                if let scroll = view as? NSScrollView, let document = scroll.documentView,
+                   document.bounds.width > scroll.contentView.bounds.width + 6 {
+                    return true
                 }
-                cur = v.superview
+                current = view.superview
             }
             return false
         }
@@ -5279,6 +5308,8 @@ struct SwipeBackGestureMonitor: NSViewRepresentable {
                     return event
                 }
                 if event.type == .swipe {
+                    guard !self.blockedByHorizontalScroll,
+                          !self.isOverHorizontalRow(in: win, at: event.locationInWindow) else { return event }
                     if self.direction.directedDistance(Double(event.deltaX)) > 0 {
                         DispatchQueue.main.async { self.onBack?() }
                         return nil
@@ -5291,7 +5322,7 @@ struct SwipeBackGestureMonitor: NSViewRepresentable {
                     self.accumX = 0
                     self.accumY = 0
                     self.triggered = false
-                    self.blockedByHorizontalScroll = self.isOverScrolledHorizontalRow(in: win, at: event.locationInWindow)
+                    self.blockedByHorizontalScroll = self.isOverHorizontalRow(in: win, at: event.locationInWindow)
                 case .changed:
                     guard !self.triggered && !self.blockedByHorizontalScroll else { break }
                     let physicalDX = event.isDirectionInvertedFromDevice ? event.scrollingDeltaX : -event.scrollingDeltaX

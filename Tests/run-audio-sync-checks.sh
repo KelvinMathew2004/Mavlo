@@ -31,3 +31,6 @@ assert all(abs(beep - flash) <= 0.01 for beep, flash in zip(beeps, flashes)), (f
 assert max(abs(s) for s in audio) < 4096
 print("Audio sync test: all six flashes align with their PCM tones within 10 ms")
 PY
+
+swiftc SpatialAudioSync.swift Tests/SpatialAudioSyncTests.swift -o "$work/spatial-sync"
+"$work/spatial-sync"

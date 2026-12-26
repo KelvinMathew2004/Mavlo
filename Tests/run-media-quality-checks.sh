@@ -70,5 +70,11 @@ swiftc LiveLetterbox.swift Tests/LiveLetterboxTests.swift -o "$work/live-letterb
     -c:v libx264 -g 24 -keyint_min 24 -sc_threshold 0 "$work/variable-crop.mkv"
 "$ffmpeg" -v error -skip_frame nokey -i "$work/variable-crop.mkv" \
     -vf 'cropdetect=limit=0.094:round=2:skip=0:reset=1,metadata=mode=print:file=-' -f null - > "$work/crop-metadata"
-swiftc MovieCropTimeline.swift Tests/MovieCropTimelineTests.swift -o "$work/crop-timeline"
+swiftc LiveLetterbox.swift MovieCropTimeline.swift Tests/MovieCropTimelineTests.swift -o "$work/crop-timeline"
 "$work/crop-timeline" "$work/variable-crop.mkv" "$work/crop-metadata"
+
+swiftc MovieTrashTarget.swift Tests/MovieTrashTargetTests.swift -o "$work/movie-trash"
+"$work/movie-trash"
+
+swiftc SubtitlePresets.swift Tests/PiPSubtitleSizingTests.swift -o "$work/pip-subtitle-sizing"
+"$work/pip-subtitle-sizing"

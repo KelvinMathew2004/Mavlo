@@ -277,6 +277,20 @@ struct Film: Identifiable, Hashable, Sendable {
             || isProtectedLibraryURL(url, roots: roots)
     }
 
+    func localTrashTarget(protectedPaths: Set<String>) -> URL {
+        if let discRoot = bdmvRoot ?? dvdRoot { return discRoot }
+        guard url.isFileURL, episode == nil, offlineDownloadID == nil else { return url }
+        let folder = url.deletingLastPathComponent()
+        let parsed = Self.parseFilename(folder.lastPathComponent)
+        func normalized(_ value: String) -> String {
+            value.lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        let movieTitle = normalized(title)
+        guard !movieTitle.isEmpty, parsed.episode == nil, normalized(parsed.title) == movieTitle,
+              parsed.year.isEmpty || year.isEmpty || parsed.year == year else { return url }
+        return MovieTrashTarget.dedicatedFolder(for: url, protectedPaths: protectedPaths) ?? url
+    }
+
     static func scan(_ paths: [String], excluding protectedRoots: Set<String> = []) -> [Film] {
         var regularFiles = Set<URL>()
         var extraFiles = [URL]()
@@ -926,6 +940,8 @@ struct EpisodeDetails: Codable, Hashable, Sendable {
     let still_path: String?
     let air_date: String?
     let runtime: Int?
+    let vote_average: Double?
+    let vote_count: Int?
 }
 
 struct Match: Codable {
@@ -1260,7 +1276,7 @@ actor Artwork {
         }()
 
         let rawCompanies = (movie ? details.production_companies : (details.networks ?? details.production_companies)) ?? []
-        let studios = Array(rawCompanies.filter { ($0.logo_path ?? "").isEmpty == false }.prefix(3).map {
+        let studios = Array(rawCompanies.filter { ($0.logo_path ?? "").isEmpty == false }.prefix(6).map {
             StudioBrand(name: $0.name, logo_path: $0.logo_path)
         })
         let recIDs = Array((details.recommendations?.results ?? []).prefix(16).map(\.id))
@@ -1289,23 +1305,55 @@ actor Artwork {
         )
     }
 
+    struct SeriesSummary: Codable {
+        let counts: [Int: Int]
+        let runtimeSeconds: Double?
+    }
+
+    func seriesSummary(showID: Int, token: String) async -> SeriesSummary? {
+        struct Season: Decodable { let season_number: Int; let episode_count: Int }
+        struct Show: Decodable { let seasons: [Season]; let episode_run_time: [Int]? }
+        let file = cache.appendingPathComponent("series-summary-\(showID).json")
+        let saved = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(SeriesSummary.self, from: $0) }
+        if let saved, let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+           date.timeIntervalSinceNow > -86400 { return saved }
+        let oldFile = cache.appendingPathComponent("series-counts-\(showID).json")
+        let oldCounts = (try? Data(contentsOf: oldFile)).flatMap { try? JSONDecoder().decode([Int: Int].self, from: $0) }
+        let fallback = saved ?? oldCounts.map { SeriesSummary(counts: $0, runtimeSeconds: nil) }
+        let key = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard showID > 0, !key.isEmpty, let url = URL(string: "https://api.themoviedb.org/3/tv/\(showID)") else { return fallback }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let show = try? JSONDecoder().decode(Show.self, from: data) else { return fallback }
+        var counts: [Int: Int] = [:]
+        for season in show.seasons where season.season_number > 0 && season.episode_count > 0 {
+            counts[season.season_number] = season.episode_count
+        }
+        guard !counts.isEmpty else { return fallback }
+        let runtime = show.episode_run_time?.first { $0 > 0 }.map { Double($0) * 60 }
+        let result = SeriesSummary(counts: counts, runtimeSeconds: runtime)
+        try? JSONEncoder().encode(result).write(to: file, options: .atomic)
+        return result
+    }
+
     func seasonEpisodes(showID: Int, season: Int, token: String) async -> [Int: EpisodeDetails] {
         struct SeasonResp: Decodable { let episodes: [EpisodeDetails]? }
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard showID > 0, season >= 0 else { return [:] }
         let file = cache.appendingPathComponent("season-\(showID)-\(season).json")
-        if let data = try? Data(contentsOf: file),
-           let cached = try? JSONDecoder().decode([EpisodeDetails].self, from: data) {
-            return Dictionary(uniqueKeysWithValues: cached.map { ($0.episode_number, $0) })
-        }
+        let cached = (try? JSONDecoder().decode([EpisodeDetails].self, from: Data(contentsOf: file))) ?? []
+        let offline = Dictionary(uniqueKeysWithValues: cached.map { ($0.episode_number, $0) })
+        if cached.contains(where: { $0.vote_count != nil }) { return offline }
         guard !cleanToken.isEmpty,
-              let url = URL(string: "https://api.themoviedb.org/3/tv/\(showID)/season/\(season)") else { return [:] }
+              let url = URL(string: "https://api.themoviedb.org/3/tv/\(showID)/season/\(season)") else { return offline }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.setValue("Bearer " + cleanToken, forHTTPHeaderField: "Authorization")
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200,
               let decoded = try? JSONDecoder().decode(SeasonResp.self, from: data),
-              let eps = decoded.episodes else { return [:] }
+              let eps = decoded.episodes else { return offline }
         try? JSONEncoder().encode(eps).write(to: file, options: .atomic)
         return Dictionary(uniqueKeysWithValues: eps.map { ($0.episode_number, $0) })
     }
@@ -1322,12 +1370,40 @@ actor Artwork {
         return hit
     }
 
+    private static func artworkPreferenceKey(for film: Film, matchID: Int) -> String {
+        if film.episode != nil, matchID > 0 { return "customArtwork.show.\(matchID)" }
+        return "customArtwork.file.\(film.key).\(matchID)"
+    }
+
+    static func saveCustomArtwork(for film: Film, matchID: Int, poster: String?, backdrop: String?, logo: String?) {
+        let key = artworkPreferenceKey(for: film, matchID: matchID)
+        var artwork = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+        if let poster { artwork["poster"] = poster }
+        if let backdrop { artwork["backdrop"] = backdrop }
+        if let logo { artwork["logo"] = logo }
+        defaults.set(artwork, forKey: key)
+    }
+
+    static func applyingCustomArtwork(to match: Match, for film: Film) -> Match {
+        let key = artworkPreferenceKey(for: film, matchID: match.id)
+        guard let artwork = defaults.dictionary(forKey: key) as? [String: String] else { return match }
+        var match = match
+        if let poster = artwork["poster"] { match.poster_path = poster }
+        if let backdrop = artwork["backdrop"] { match.backdrop_path = backdrop }
+        if let logo = artwork["logo"] {
+            match.logo_path = logo
+            match.logo_checked = true
+            match.logo_version = 2
+        }
+        return match
+    }
+
     static func cachedMatch(for film: Film) -> Match? {
         let file = cache.appendingPathComponent(film.key + "-ratings.json")
         guard let data = try? Data(contentsOf: file),
               let hit = try? JSONDecoder().decode(Match.self, from: data),
               manualMatchID(for: film).map({ $0 == hit.id }) ?? true else { return nil }
-        return hit
+        return applyingCustomArtwork(to: hit, for: film)
     }
 
     static func manualMatchID(for film: Film) -> Int? {

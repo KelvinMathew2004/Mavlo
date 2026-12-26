@@ -62,9 +62,8 @@ struct MovieCropTimeline: Codable, Sendable {
         var bottom: Int?
         var samples = [Sample]()
         func finish() {
-            guard let time, time.isFinite, time >= 0, let top, let bottom, bottom >= top, bottom < height else { return }
-            let pad = min(top, height - 1 - bottom)
-            let inset = pad >= max(6, height / 90) && pad <= height / 4 && abs(top - (height - 1 - bottom)) <= max(4, height / 200) ? pad - pad % 2 : 0
+            guard let time, time.isFinite, time >= 0, let top, let bottom, bottom >= top, bottom < height,
+                  let inset = LiveLetterbox.measuredInset(top: top, bottom: height - 1 - bottom, height: height) else { return }
             samples.append(Sample(time: time, inset: inset))
         }
         for line in text.split(whereSeparator: \.isNewline) {

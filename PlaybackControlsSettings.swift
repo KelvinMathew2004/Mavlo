@@ -2,6 +2,8 @@ import AppKit
 import SwiftUI
 
 struct PlaybackShortcutsSettings: View {
+    @Environment(\.mavloAccent) private var accent
+    @AppStorage(PlaybackHUDMode.storageKey) private var hudMode = PlaybackHUDMode.compact
     @AppStorage("keepPlaybackControlsVisible") private var keepPlaybackControlsVisible = false
     @AppStorage(PlaybackShortcuts.storageKey) private var saved = Data()
     @State private var recording: PlaybackAction?
@@ -12,6 +14,11 @@ struct PlaybackShortcutsSettings: View {
         let shortcuts = PlaybackShortcuts(data: saved)
         Form {
             Section("Playback HUD") {
+                Picker("Layout", selection: $hudMode) {
+                    ForEach(PlaybackHUDMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
                 Button("Customize Playback Controls…") { customizeHUD = true }
             }
             Section("Accessibility") {
@@ -84,7 +91,7 @@ struct PlaybackShortcutsSettings: View {
             }
             .allowsHitTesting(false)
         }
-        .sheet(isPresented: $customizeHUD) { PlaybackHUDSettings().tint(.orange) }
+        .sheet(isPresented: $customizeHUD) { PlaybackHUDSettings().tint(accent.color) }
         .onDisappear { recording = nil }
     }
 }

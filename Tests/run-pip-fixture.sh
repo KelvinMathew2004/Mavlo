@@ -4,7 +4,12 @@ cd "$(dirname "$0")/.."
 mpv_dir=${MAVLO_MPV_DIR:-"$PWD/.build/mpv"}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-ffmpeg -v error -f lavfi -i 'color=c=lime:size=640x360:rate=24:duration=12' -c:v libx264 -pix_fmt yuv420p "$work/fixture.mp4"
+fixtures=()
+for size in 640x480 640x360 860x360; do
+    fixture="$work/$size.mp4"
+    ffmpeg -v error -f lavfi -i "color=c=lime:size=${size}:rate=24:duration=18" -c:v libx264 -pix_fmt yuv420p "$fixture"
+    fixtures+=("$fixture")
+done
 mkdir -p "$work/PiPFixture.app/Contents/MacOS"
 cat > "$work/PiPFixture.app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -22,4 +27,4 @@ swiftc -swift-version 5 -enable-bare-slash-regex -parse-as-library -D MAVLO_SERV
     -import-objc-header MovieView.h "$work/MovieView.o" -framework OpenGL -L"$mpv_dir/build" -lmpv \
     -Xlinker -rpath -Xlinker "$mpv_dir/build" -o "$work/PiPFixture.app/Contents/MacOS/PiPFixture"
 codesign --force --sign - "$work/PiPFixture.app"
-"$work/PiPFixture.app/Contents/MacOS/PiPFixture" "$work/fixture.mp4"
+"$work/PiPFixture.app/Contents/MacOS/PiPFixture" "${fixtures[@]}"

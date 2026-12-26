@@ -812,6 +812,8 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.mavlo.spatial.audio", qos: .userInitiated)
     private let producerQueue = DispatchQueue(label: "com.mavlo.spatial.producer", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<Bool>()
+    private let producerQueueKey = DispatchSpecificKey<Bool>()
     private let ringCond = NSCondition()
     private var ringBuffer = [CMSampleBuffer]()
     private var ringEOF = false
@@ -819,6 +821,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
     private var renderer: AVSampleBufferAudioRenderer
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private var flushObserver: NSObjectProtocol?
+    private var rendererNeedsRecovery = false
 
     private var activeProcess: Process?
     private var activePipe: Pipe?
@@ -837,6 +840,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
     private var lastRestartAt: TimeInterval = 0.0
     private var lastClockSampleTime: Double = -1.0
     private var lastClockSampleWall: TimeInterval = 0.0
+    private var unreliableClockBeganAt: TimeInterval?
     private var generation: UInt64 = 0
     private var pendingSeekWork: DispatchWorkItem?
     private(set) var mode: Mode = .none
@@ -850,6 +854,8 @@ final class SpatialAudioEngine: @unchecked Sendable {
     private var onFailure: (@Sendable () -> Void)?
 
     init() {
+        queue.setSpecific(key: queueKey, value: true)
+        producerQueue.setSpecific(key: producerQueueKey, value: true)
         let initial = AVSampleBufferAudioRenderer()
         initial.allowedAudioSpatializationFormats = .monoStereoAndMultichannel
         initial.audioTimePitchAlgorithm = .spectral
@@ -886,20 +892,23 @@ final class SpatialAudioEngine: @unchecked Sendable {
             forName: .AVSampleBufferAudioRendererWasFlushedAutomatically,
             object: target,
             queue: nil
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.queue.async {
-                guard self.running else { return }
-                let resumeAt = self.synchronizer.currentTime().seconds.isFinite
-                    ? max(0, self.synchronizer.currentTime().seconds)
-                    : self.lastKnownTime
-                self.recreateRendererLocked()
-                self.restartLocked(at: resumeAt, preferPCMOnFailure: true)
+        ) { [weak self, weak target] _ in
+            self?.queue.async { [weak self, weak target] in
+                guard let self, let target, self.running, self.renderer === target else { return }
+                // Recover once when playback resumes instead of reopening an
+                // inactive Bluetooth renderer repeatedly during a pause.
+                if self.pausedState {
+                    self.rendererNeedsRecovery = true
+                } else if self.pendingSeekWork == nil {
+                    self.recreateRendererLocked()
+                    self.restartLocked(at: self.lastKnownTime, preferPCMOnFailure: false)
+                }
             }
         }
     }
 
     private func recreateRendererLocked() {
+        rendererNeedsRecovery = false
         let old = renderer
         old.stopRequestingMediaData()
         old.flush()
@@ -934,6 +943,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
         let targetChannels = sourceChannels >= 8 ? 8 : 6
         let codecLower = codec.lowercased()
+        let requestedAt = CACurrentMediaTime()
 
         queue.async { [weak self] in
             guard let self else { return }
@@ -946,6 +956,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
             self.mode = .none
             self.sourceMode = .none
             self.forcePCM = false
+            self.unreliableClockBeganAt = nil
             self.teardownSourcesLocked()
             self.synchronizer.rate = 0.0
             if self.renderer.status == .failed {
@@ -969,7 +980,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
             self.renderer.volume = self.currentVolume
             self.renderer.isMuted = false
 
-            let startedMode = self.startAndPrimeLocked(at: max(0, startSeconds), preferPCMOnFailure: false)
+            let startedMode = self.startAndPrimeLocked(at: max(0, startSeconds), sampledAt: requestedAt, preferPCMOnFailure: false)
             guard self.generation == myGen else { return }
             if startedMode != .none {
                 self.running = true
@@ -987,22 +998,26 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
     func setPaused(_ paused: Bool, at seconds: Double) {
         queue.async {
-            guard self.running else { return }
+            guard self.running, self.pausedState != paused else { return }
             self.pausedState = paused
-            self.lastKnownTime = max(0, seconds)
+            self.unreliableClockBeganAt = nil
+            if self.pendingSeekWork == nil { self.lastKnownTime = max(0, seconds) }
             if paused {
                 self.synchronizer.rate = 0.0
                 return
             }
-            if self.renderer.status == .failed {
+            // The scheduled seek will prime the new position at the current rate.
+            guard self.pendingSeekWork == nil else { return }
+            let failed = self.renderer.status == .failed
+            if failed || self.rendererNeedsRecovery {
                 self.recreateRendererLocked()
-                self.restartLocked(at: max(0, seconds), preferPCMOnFailure: true)
+                self.restartLocked(at: max(0, seconds), preferPCMOnFailure: failed)
                 return
             }
             let current = self.synchronizer.currentTime().seconds
-            self.lastRestartAt = CACurrentMediaTime()
-            self.lastClockSampleWall = CACurrentMediaTime()
-            // Keep Spatial Audio warm across pauses without respawning FFmpeg (smooth video-clock lock pulls <= 1.10s cleanly).
+            let now = CACurrentMediaTime()
+            self.lastRestartAt = now
+            self.lastClockSampleWall = now
             if !current.isFinite || abs(current - seconds) > 1.10 {
                 self.restartLocked(at: max(0, seconds), preferPCMOnFailure: false)
             } else {
@@ -1031,35 +1046,28 @@ final class SpatialAudioEngine: @unchecked Sendable {
     }
 
     func currentAudioTime() -> Double? {
-        let sec = synchronizer.currentTime().seconds
-        return sec.isFinite ? sec : nil
+        let time = synchronizer.currentTime().seconds
+        return time.isFinite ? time : nil
     }
 
     func syncToVideoTime(_ videoSeconds: Double, paused: Bool) {
+        let sampledAt = CACurrentMediaTime()
         queue.async {
-            guard self.running else { return }
-            self.pausedState = paused
-            self.lastKnownTime = max(0, videoSeconds)
+            guard self.running, self.pendingSeekWork == nil, !paused, !self.pausedState else { return }
+            let nowWall = CACurrentMediaTime()
+            guard nowWall - sampledAt < 0.25 else { return }
+            let expectedTime = SpatialAudioSync.projectedTime(videoSeconds, sampledAt: sampledAt,
+                now: nowWall, rate: self.targetRate, paused: false)
+            self.lastKnownTime = expectedTime
 
             if self.renderer.status == .failed {
                 self.recreateRendererLocked()
-                self.restartLocked(at: max(0, videoSeconds), preferPCMOnFailure: true)
+                self.restartLocked(at: expectedTime, preferPCMOnFailure: true)
                 return
             }
 
-            if paused {
-                if self.synchronizer.rate != 0 { self.synchronizer.rate = 0 }
-                return
-            }
-
-            let nowWall = CACurrentMediaTime()
             let sinceRestart = nowWall - self.lastRestartAt
-            if sinceRestart < 0.45 {
-                if self.synchronizer.rate == 0 {
-                    self.synchronizer.rate = self.targetRate
-                }
-                return
-            }
+            guard sinceRestart >= 1.65 else { return }
 
             let audioNow = self.synchronizer.currentTime().seconds
             guard audioNow.isFinite else { return }
@@ -1068,32 +1076,41 @@ final class SpatialAudioEngine: @unchecked Sendable {
                 self.lastClockSampleWall = nowWall
             } else if sinceRestart >= 1.5 && (nowWall - self.lastClockSampleWall) > 1.4 {
                 self.recreateRendererLocked()
-                self.restartLocked(at: max(0, videoSeconds), preferPCMOnFailure: true)
+                self.restartLocked(at: expectedTime, preferPCMOnFailure: true)
                 return
             }
 
-            let drift = audioNow - videoSeconds
-            let absDrift = abs(drift)
-            if absDrift > 1.5 && sinceRestart >= 3.0 {
-                self.restartLocked(at: max(0, videoSeconds), preferPCMOnFailure: false)
-            } else if abs(self.synchronizer.rate - self.targetRate) > 0.0005 {
-                self.synchronizer.rate = self.targetRate
+            let drift = audioNow - expectedTime
+            self.unreliableClockBeganAt = SpatialAudioSync.unreliableSince(
+                drift: drift, now: nowWall, previous: self.unreliableClockBeganAt
+            )
+            if let began = self.unreliableClockBeganAt, nowWall - began >= 4 {
+                let fallback = self.onFailure
+                self.stopLocked(waitForProducer: true)
+                fallback?()
+                return
             }
+            // Keep the requested playback rate. Retuning AVSampleBufferAudioRenderer
+            // for frame-quantized mpv timestamps stalls Bluetooth output on each change.
+            // Sustained errors fall back once instead of restarting the decoder.
         }
     }
 
     func seek(to seconds: Double) {
+        let sampledAt = CACurrentMediaTime()
         invalidateProducer()
         queue.async {
             guard self.running else { return }
             let target = max(0, seconds)
             self.lastKnownTime = target
+            self.unreliableClockBeganAt = nil
             self.lastRestartAt = CACurrentMediaTime()
             self.pendingSeekWork?.cancel()
             let myGen = self.generation
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.running, self.generation == myGen else { return }
-                self.restartLocked(at: target, preferPCMOnFailure: false)
+                self.pendingSeekWork = nil
+                self.restartLocked(at: target, sampledAt: sampledAt, preferPCMOnFailure: false)
             }
             self.pendingSeekWork = work
             self.queue.asyncAfter(deadline: .now() + 0.06, execute: work)
@@ -1153,33 +1170,46 @@ final class SpatialAudioEngine: @unchecked Sendable {
         return myProdGen
     }
 
+    func retireForHandoff() {
+        invalidateProducer()
+        queue.async { self.stopLocked(waitForProducer: true) }
+    }
+
     func stop() {
         invalidateProducer()
-        queue.sync {
-            self.generation &+= 1
-            self.pendingSeekWork?.cancel()
-            self.pendingSeekWork = nil
-            self.running = false
-            self.mode = .none
-            self.sourceMode = .none
-            self.onFailure = nil
-            self.teardownSourcesLocked()
-            self.synchronizer.rate = 0.0
-            self.renderer.stopRequestingMediaData()
-            self.renderer.flush()
+        let waitForProducer = DispatchQueue.getSpecific(key: producerQueueKey) != true
+        if DispatchQueue.getSpecific(key: queueKey) == true {
+            stopLocked(waitForProducer: waitForProducer)
+        } else {
+            queue.sync { stopLocked(waitForProducer: waitForProducer) }
         }
     }
 
-    private func teardownSourcesLocked() {
+    private func stopLocked(waitForProducer: Bool) {
+        generation &+= 1
+        pendingSeekWork?.cancel()
+        pendingSeekWork = nil
+        running = false
+        mode = .none
+        sourceMode = .none
+        rendererNeedsRecovery = false
+        onFailure = nil
+        teardownSourcesLocked(waitForProducer: waitForProducer)
+        synchronizer.rate = 0.0
+        renderer.stopRequestingMediaData()
+        renderer.flush()
+    }
+
+    private func teardownSourcesLocked(waitForProducer: Bool = true) {
         invalidateProducer()
         if let proc = activeProcess {
             if proc.isRunning { proc.terminate() }
             activeProcess = nil
         }
         try? activePipe?.fileHandleForReading.close()
-        activePipe = nil
         assetReader?.cancelReading()
-        producerQueue.sync {}
+        if waitForProducer { producerQueue.sync {} }
+        activePipe = nil
         if let concat = tempConcatFile {
             try? FileManager.default.removeItem(at: concat)
             tempConcatFile = nil
@@ -1253,8 +1283,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
         return samples
     }
 
-    private func startAndPrimeLocked(at seconds: Double, preferPCMOnFailure: Bool) -> Mode {
-        let prepStarted = CACurrentMediaTime()
+    private func startAndPrimeLocked(at seconds: Double, sampledAt: TimeInterval, preferPCMOnFailure: Bool) -> Mode {
         let isSingle = currentMediaPaths.count <= 1
         let isMP4Family = isSingle && ["mp4", "m4v", "mov"].contains(URL(fileURLWithPath: currentMediaPath).pathExtension.lowercased())
         let tryEC3 = !preferPCMOnFailure && !forcePCM && abs(targetRate - 1.0) < 0.01 && currentCodec == "eac3"
@@ -1299,22 +1328,33 @@ final class SpatialAudioEngine: @unchecked Sendable {
 
         guard chosenMode != .none, !primed.isEmpty else { return .none }
 
-        if !pausedState && sourceMode == .pcmPipe {
-            let elapsed = CACurrentMediaTime() - prepStarted
-            if elapsed > 0.04 && elapsed < 2.5 {
-                let targetSec = seconds + elapsed
-                var skipped = 0
-                while skipped < 120,
-                      let last = primed.last,
-                      CMSampleBufferGetPresentationTimeStamp(last).seconds < targetSec {
-                    guard let next = prebufferSamplesLocked(count: 1).first else { break }
-                    if primed.count >= 12 { primed.removeFirst() }
+        // Give CoreAudio time to start Bluetooth output against a fixed host deadline.
+        let lead = pausedState || running ? 0.0 : 1.4
+        let deadline = CMClockGetTime(CMClockGetHostTimeClock()).seconds + lead
+        let mediaDeadline = SpatialAudioSync.projectedTime(seconds, sampledAt: sampledAt,
+            now: deadline, rate: targetRate, paused: pausedState)
+        if !pausedState {
+            // Discard samples up to the running video clock. The first retained packet
+            // should overlap the anchor, with the remaining packets kept for prebuffering.
+            var consumed = 0
+            while consumed < 120 {
+                let target = mediaDeadline
+                if primed.count > 1, CMSampleBufferGetPresentationTimeStamp(primed[1]).seconds <= target {
+                    primed.removeFirst()
+                } else if primed.count == 1, CMSampleBufferGetPresentationTimeStamp(primed[0]).seconds < target,
+                          let next = prebufferSamplesLocked(count: 1).first {
                     primed.append(next)
-                    skipped += 1
+                } else {
+                    break
                 }
+                consumed += 1
             }
         }
 
+        let bufferedCount = sourceMode == .pcmPipe ? 12 : 24
+        if primed.count < bufferedCount {
+            primed.append(contentsOf: prebufferSamplesLocked(count: bufferedCount - primed.count))
+        }
         let firstPTS = CMSampleBufferGetPresentationTimeStamp(primed[0])
         let anchorTime = (firstPTS.isValid && firstPTS.isNumeric)
             ? firstPTS
@@ -1329,7 +1369,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
             teardownSourcesLocked()
             sourceMode = .none
             if !preferPCMOnFailure {
-                return startAndPrimeLocked(at: seconds, preferPCMOnFailure: true)
+                return startAndPrimeLocked(at: seconds, sampledAt: sampledAt, preferPCMOnFailure: true)
             }
             return .none
         }
@@ -1340,15 +1380,22 @@ final class SpatialAudioEngine: @unchecked Sendable {
         if !pausedState {
             rampVolumeInLocked()
         }
-        synchronizer.setRate(pausedState ? 0.0 : targetRate, time: anchorTime)
+        if lead == 0 {
+            synchronizer.setRate(pausedState ? 0 : targetRate, time: anchorTime)
+        } else {
+            let startHost = deadline + (anchorTime.seconds - mediaDeadline) / Double(targetRate)
+            synchronizer.setRate(targetRate, time: anchorTime,
+                atHostTime: CMTime(seconds: startHost, preferredTimescale: 1_000_000_000))
+        }
         return chosenMode
     }
 
-    private func restartLocked(at seconds: Double, preferPCMOnFailure: Bool) {
+    private func restartLocked(at seconds: Double, sampledAt: TimeInterval? = nil, preferPCMOnFailure: Bool) {
+        let reference = sampledAt ?? CACurrentMediaTime()
         if preferPCMOnFailure { forcePCM = true }
         lastRestartAt = CACurrentMediaTime()
         synchronizer.rate = 0.0
-        if renderer.status == .failed {
+        if rendererNeedsRecovery || renderer.status == .failed {
             recreateRendererLocked()
         } else {
             renderer.stopRequestingMediaData()
@@ -1357,7 +1404,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
         teardownSourcesLocked()
         sourceMode = .none
 
-        let nextMode = startAndPrimeLocked(at: seconds, preferPCMOnFailure: preferPCMOnFailure)
+        let nextMode = startAndPrimeLocked(at: seconds, sampledAt: reference, preferPCMOnFailure: preferPCMOnFailure)
         if nextMode != .none {
             running = true
             mode = nextMode
@@ -1403,7 +1450,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
         var out = Data()
         out.reserveCapacity(count)
         while out.count < count {
-            let piece = handle.readData(ofLength: count - out.count)
+            guard let piece = try? handle.read(upToCount: count - out.count) else { return nil }
             if piece.isEmpty { return nil }
             out.append(piece)
         }
@@ -1731,37 +1778,49 @@ final class SpatialAudioEngine: @unchecked Sendable {
     }
 
     private func beginPumping() {
-        let myGen = generation
-        let myProdGen = startProducerLocked()
-        let activeRenderer = renderer
-        activeRenderer.requestMediaDataWhenReady(on: queue) { [weak self] in
-            guard let self, self.running, self.generation == myGen, self.renderer === activeRenderer else { return }
-            while activeRenderer.isReadyForMoreMediaData && self.running && self.generation == myGen {
-                if activeRenderer.status == .failed {
-                    let resumeAt = self.synchronizer.currentTime().seconds.isFinite
-                        ? max(0, self.synchronizer.currentTime().seconds)
-                        : self.lastKnownTime
-                    self.recreateRendererLocked()
-                    self.restartLocked(at: resumeAt, preferPCMOnFailure: true)
-                    return
-                }
-                var sample: CMSampleBuffer?
-                var isEOF = false
-                var aborted = false
-                self.ringCond.lock()
-                while self.producerGeneration == myProdGen && self.ringBuffer.isEmpty && !self.ringEOF {
-                    self.ringCond.wait(until: Date().addingTimeInterval(0.05))
-                }
-                if self.producerGeneration != myProdGen { aborted = true }
-                else if !self.ringBuffer.isEmpty {
-                    sample = self.ringBuffer.removeFirst()
-                    self.ringCond.broadcast()
-                } else { isEOF = self.ringEOF }
-                self.ringCond.unlock()
-                if aborted { return }
-                if let sample { activeRenderer.enqueue(sample) }
-                else if isEOF { activeRenderer.stopRequestingMediaData(); return }
+        let producer = startProducerLocked()
+        queue.async { [weak self] in self?.pump(producer: producer) }
+    }
+
+    private func pump(producer: UInt64) {
+        guard running else { return }
+        // Never wait for FFmpeg on the renderer queue. Sync, seek, and Bluetooth
+        // route recovery must stay responsive if a decoder is briefly starved.
+        ringCond.lock()
+        let isCurrent = producerGeneration == producer
+        ringCond.unlock()
+        guard isCurrent else { return }
+
+        if renderer.status == .failed {
+            if pausedState {
+                rendererNeedsRecovery = true
+            } else {
+                recreateRendererLocked()
+                restartLocked(at: lastKnownTime, preferPCMOnFailure: true)
             }
+            return
+        }
+
+        for _ in 0..<24 {
+            guard renderer.isReadyForMoreMediaData else { break }
+            ringCond.lock()
+            guard producerGeneration == producer else {
+                ringCond.unlock()
+                return
+            }
+            let sample = ringBuffer.isEmpty ? nil : ringBuffer.removeFirst()
+            let eof = ringEOF
+            ringCond.broadcast()
+            ringCond.unlock()
+            if let sample {
+                renderer.enqueue(sample)
+            } else {
+                if eof { return }
+                break
+            }
+        }
+        queue.asyncAfter(deadline: .now() + .milliseconds(pausedState ? 40 : 12)) { [weak self] in
+            self?.pump(producer: producer)
         }
     }
 
@@ -1775,7 +1834,7 @@ final class SpatialAudioEngine: @unchecked Sendable {
         var chunk = Data()
         chunk.reserveCapacity(targetBytes)
         while chunk.count < targetBytes {
-            let piece = handle.readData(ofLength: targetBytes - chunk.count)
+            guard let piece = try? handle.read(upToCount: targetBytes - chunk.count) else { break }
             if piece.isEmpty { break }
             chunk.append(piece)
         }
@@ -2706,6 +2765,7 @@ final class AirPlayVideoEngine {
 }
 
 struct AirPlayRouteButton: NSViewRepresentable {
+    @Environment(\.mavloAccent) private var accent
     let engine: AirPlayVideoEngine
     let onWillPresent: () -> Void
 
@@ -2733,12 +2793,13 @@ struct AirPlayRouteButton: NSViewRepresentable {
         picker.delegate = context.coordinator
         picker.isRoutePickerButtonBordered = false
         picker.setRoutePickerButtonColor(.white, for: .normal)
-        picker.setRoutePickerButtonColor(.systemOrange, for: .active)
+        picker.setRoutePickerButtonColor(NSColor(accent.color), for: .active)
         return picker
     }
 
     func updateNSView(_ nsView: AVRoutePickerView, context: Context) {
         context.coordinator.onWillPresent = onWillPresent
+        nsView.setRoutePickerButtonColor(NSColor(accent.color), for: .active)
         if nsView.player !== engine.player {
             nsView.player = engine.player
         }
@@ -3847,9 +3908,10 @@ actor TraktHistorySync {
         var byMovieTitle: [String: Entry] = [:]
         var byEpisodeKey: [String: Entry] = [:]
         var byEpisodeTitleKey: [String: Entry] = [:]
+        var showRatings: [Int: Int] = [:]
 
         var isEmpty: Bool {
-            byMovieTMDB.isEmpty && byMovieTitle.isEmpty && byEpisodeKey.isEmpty && byEpisodeTitleKey.isEmpty
+            byMovieTMDB.isEmpty && byMovieTitle.isEmpty && byEpisodeKey.isEmpty && byEpisodeTitleKey.isEmpty && showRatings.isEmpty
         }
 
         static func normalizeTitle(_ raw: String) -> String {
@@ -3880,6 +3942,15 @@ actor TraktHistorySync {
     private struct WatchedMovieItem: Decodable {
         let last_watched_at: String?
         let movie: TraktMovie?
+    }
+    private struct MovieViewing: Decodable {
+        let watched_at: String?
+        let movie: TraktMovie?
+    }
+    private struct EpisodeViewing: Decodable {
+        let watched_at: String?
+        let show: TraktShow?
+        let episode: TraktEpisode?
     }
     private struct WatchedShowItem: Decodable {
         struct Season: Decodable {
@@ -3922,20 +3993,41 @@ actor TraktHistorySync {
         return 0
     }
 
-    private func getJSON<T: Decodable>(_ type: T.Type, path: String, clientID: String, token: String) async -> T? {
+    private func page(path: String, clientID: String, token: String) async -> (Data, HTTPURLResponse)? {
         guard let url = URL(string: "https://api.trakt.tv" + path) else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 5)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.setValue("Mavlo/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("2", forHTTPHeaderField: "trakt-api-version")
         req.setValue(clientID, forHTTPHeaderField: "trakt-api-key")
         req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
-        if path.hasPrefix("/sync/watched/"),
-           let pages = http.value(forHTTPHeaderField: "X-Pagination-Page-Count").flatMap(Int.init), pages > 1 {
-            return nil
-        }
+        return (data, http)
+    }
+
+    private func getJSON<T: Decodable>(_ type: T.Type, path: String, clientID: String, token: String) async -> T? {
+        guard let (data, _) = await page(path: path, clientID: clientID, token: token) else { return nil }
         return try? JSONDecoder().decode(type, from: data)
+    }
+
+    // Incomplete history must never be interpreted as an unwatched episode.
+    private func watched<T: Decodable>(_ type: T.Type, path: String, clientID: String, token: String) async -> [T]? {
+        var records = [T]()
+        var count = 1
+        var number = 1
+        while number <= count {
+            let endpoint = number == 1 ? path : path + "?page=\(number)"
+            guard !Task.isCancelled, let (data, response) = await page(path: endpoint, clientID: clientID, token: token),
+                  let items = try? JSONDecoder().decode([T].self, from: data) else { return nil }
+            let pages = response.value(forHTTPHeaderField: "X-Pagination-Page-Count").flatMap(Int.init) ?? 1
+            guard pages <= 1000, number == 1 || (pages == count &&
+                response.value(forHTTPHeaderField: "X-Pagination-Page").flatMap(Int.init) == number) else { return nil }
+            count = pages
+            records.append(contentsOf: items)
+            number += 1
+        }
+        return records
     }
 
     private static func merge(_ incoming: Entry, into existing: Entry?) -> Entry {
@@ -3961,16 +4053,24 @@ actor TraktHistorySync {
         let startedAt = Date().timeIntervalSinceReferenceDate
         async let activityReq = getJSON(LastActivities.self, path: "/sync/last_activities", clientID: cleanClient, token: token)
         async let playbackReq = getJSON([PlaybackItem].self, path: "/sync/playback", clientID: cleanClient, token: token)
-        async let watchedMoviesReq = getJSON([WatchedMovieItem].self, path: "/sync/watched/movies", clientID: cleanClient, token: token)
-        async let watchedShowsReq = getJSON([WatchedShowItem].self, path: "/sync/watched/shows", clientID: cleanClient, token: token)
+        async let watchedMoviesReq = watched(WatchedMovieItem.self, path: "/sync/watched/movies", clientID: cleanClient, token: token)
+        async let watchedShowsReq = watched(WatchedShowItem.self, path: "/sync/watched/shows", clientID: cleanClient, token: token)
+        async let showRatingsReq = watched(RatingItem.self, path: "/sync/ratings/shows", clientID: cleanClient, token: token)
         async let movieRatingsReq = getJSON([RatingItem].self, path: "/sync/ratings/movies", clientID: cleanClient, token: token)
         async let epRatingsReq = getJSON([RatingItem].self, path: "/sync/ratings/episodes", clientID: cleanClient, token: token)
+
+        async let recentMovieReq = getJSON([MovieViewing].self, path: "/sync/history/movies?limit=100",
+                                            clientID: cleanClient, token: token)
 
         let playback = await playbackReq ?? []
         let movieHistory = await watchedMoviesReq
         let episodeHistory = await watchedShowsReq
         let watchedMovies = movieHistory ?? []
         let watchedShows = episodeHistory ?? []
+        // Recent scrobbles can appear in history before the per-show summary updates.
+        // This bounded list contributes positive matches only, never removals.
+        let recent = await getJSON([EpisodeViewing].self, path: "/sync/history/episodes?limit=100",
+                                   clientID: cleanClient, token: token) ?? []
         let activity = await activityReq
         let movieRatings = await movieRatingsReq ?? []
         let epRatings = await epRatingsReq ?? []
@@ -4015,6 +4115,13 @@ actor TraktHistorySync {
             recordMovie(item.movie, entry: Entry(progress: nil, watched: true, rating: nil, updatedAt: ts, watchedAt: ts))
         }
 
+        for viewing in await recentMovieReq ?? [] {
+            let stamp = Self.parseDate(viewing.watched_at)
+            guard stamp > 0 else { continue }
+            recordMovie(viewing.movie, entry: Entry(progress: nil, watched: true, rating: nil,
+                                                    updatedAt: stamp, watchedAt: stamp))
+        }
+
         for item in watchedShows {
             let showTS = Self.parseDate(item.last_watched_at)
             for s in item.seasons ?? [] {
@@ -4028,6 +4135,13 @@ actor TraktHistorySync {
             }
         }
 
+        for viewing in recent {
+            let stamp = Self.parseDate(viewing.watched_at)
+            guard stamp > 0, let ep = viewing.episode else { continue }
+            recordEpisode(show: viewing.show, season: ep.season, episode: ep.number,
+                          entry: Entry(progress: nil, watched: true, rating: nil, updatedAt: stamp, watchedAt: stamp))
+        }
+
         for item in playback {
             guard let p = item.progress, p > 0.5 else { continue }
             let ts = Self.parseDate(item.paused_at)
@@ -4036,6 +4150,12 @@ actor TraktHistorySync {
                 recordMovie(item.movie, entry: entry)
             } else if let ep = item.episode {
                 recordEpisode(show: item.show, season: ep.season, episode: ep.number, entry: entry)
+            }
+        }
+
+        for item in await showRatingsReq ?? [] {
+            if let id = item.show?.ids?.tmdb, let rating = item.rating, (1...10).contains(rating) {
+                snap.showRatings[id] = rating
             }
         }
 

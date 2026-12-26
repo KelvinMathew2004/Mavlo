@@ -119,7 +119,7 @@ enableBitstream:(BOOL)enableBitstream
 - (void)setPiPFrameHandler:(nullable void (^)(CVPixelBufferRef pixelBuffer))handler;
 
 /// Updates crisp CoreText subtitles composited onto native PiP frames (empty string clears).
-- (void)setPiPSubtitleText:(NSString *)text italic:(BOOL)italic backdrop:(BOOL)backdrop fontDesign:(NSString *)fontDesign;
+- (void)setPiPSubtitleText:(NSString *)text italic:(BOOL)italic backdrop:(BOOL)backdrop fontDesign:(NSString *)fontDesign fontScale:(double)fontScale;
 
 /// Tears down the Metal/IOSurface bridge, render context, and mpv handle cleanly.
 - (void)shutdown;

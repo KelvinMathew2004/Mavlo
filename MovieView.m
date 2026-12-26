@@ -65,10 +65,7 @@ static void *lookupGLProc(void *ctx, const char *name) {
 }
 @end
 
-static void mpvRedrawCallback(void *ctx) {
-    MovieView *view = (__bridge MovieView *)ctx;
-    [view scheduleRender];
-}
+static char movieRenderQueueKey;
 
 // Uniform payload shared by the Metal passthrough, extract, blur, snapshot, and composite shaders.
 typedef struct {
@@ -328,6 +325,7 @@ static NSString *const kMetalShadersSource =
     BOOL pipSubItalic;
     BOOL pipSubBackdrop;
     NSString *pipSubFontDesign;
+    double pipSubFontScale;
     BOOL pipSubDirty;
     BOOL pipSubHasContent;
     NSData *pipSubBitmapData;
@@ -370,7 +368,7 @@ static NSString *const kMetalShadersSource =
 
     BOOL ambientEnabled;
     BOOL ambientReady;
-    float ambientFadeGain;
+    float ambientFadeProgress;
     double ambientFadeLastTime;
     float ambientBrightness;
     float ambientSpread;
@@ -397,6 +395,7 @@ static NSString *const kMetalShadersSource =
 
     dispatch_queue_t renderQueue;
     dispatch_semaphore_t ioRingSem;
+    dispatch_source_t renderTimer;
     atomic_bool renderPending;
     atomic_bool forceRedraw;
     atomic_bool shuttingDown;
@@ -437,7 +436,7 @@ static NSString *const kMetalShadersSource =
     backingMetalLayer = (CAMetalLayer *)self.layer;
     ambientEnabled = YES;
     ambientReady = NO;
-    ambientFadeGain = 0.0f;
+    ambientFadeProgress = 0.0f;
     ambientFadeLastTime = 0.0;
     ambientBrightness = 0.75f;
     ambientSpread = 0.95f;
@@ -447,6 +446,7 @@ static NSString *const kMetalShadersSource =
     hdrMaxLuma = 1000.0;
 
     renderQueue = dispatch_queue_create("com.mavlo.metal.render", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_set_specific(renderQueue, &movieRenderQueueKey, (__bridge void *)self, NULL);
     ioRingSem = dispatch_semaphore_create(kIOSurfaceRingCount);
     atomic_init(&renderPending, false);
     atomic_init(&forceRedraw, true);
@@ -908,7 +908,7 @@ static NSString *const kMetalShadersSource =
         self->ambientSpread = s;
         if (!enabled) {
             self->ambientHistoryValid = NO;
-            self->ambientFadeGain = 0.0f;
+            self->ambientFadeProgress = 0.0f;
         }
     });
     atomic_store(&forceRedraw, true);
@@ -920,13 +920,13 @@ static NSString *const kMetalShadersSource =
         if (!ready) {
             self->ambientReady = NO;
             self->ambientHistoryValid = NO;
-            self->ambientFadeGain = 0.0f;
+            self->ambientFadeProgress = 0.0f;
             self->ambientFadeLastTime = 0.0;
         } else if (!self->ambientReady) {
             self->ambientReady = YES;
             self->ambientHistoryValid = NO;
-            self->ambientFadeGain = 0.0f;
-            self->ambientFadeLastTime = CACurrentMediaTime();
+            self->ambientFadeProgress = 0.0f;
+            self->ambientFadeLastTime = 0.0;
         }
     });
     atomic_store(&forceRedraw, true);
@@ -1017,11 +1017,13 @@ static NSString *const kMetalShadersSource =
         BOOL italic = NO;
         BOOL backdrop = NO;
         NSString *design = nil;
+        double fontScale = 0;
         os_unfair_lock_lock(&strongSelf->pipLock);
         text = strongSelf->pipSubText;
         italic = strongSelf->pipSubItalic;
         backdrop = strongSelf->pipSubBackdrop;
         design = strongSelf->pipSubFontDesign;
+        fontScale = strongSelf->pipSubFontScale;
         os_unfair_lock_unlock(&strongSelf->pipLock);
 
         NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -1053,7 +1055,7 @@ static NSString *const kMetalShadersSource =
         NSGraphicsContext *nsCtx = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES];
         [NSGraphicsContext setCurrentContext:nsCtx];
 
-        CGFloat fontSize = fmax(24.0, fmin(38.0, (CGFloat)targetH * 0.064));
+        CGFloat fontSize = fmax(1.0, (CGFloat)targetH * (fontScale > 0 ? fontScale : 28.0 / 720.0));
         NSFont *baseFont = [NSFont systemFontOfSize:fontSize weight:NSFontWeightSemibold];
         if ([design isEqualToString:@"serif"]) {
             NSFontDescriptor *d = [[baseFont fontDescriptor] fontDescriptorWithDesign:NSFontDescriptorSystemDesignSerif];
@@ -1114,18 +1116,19 @@ static NSString *const kMetalShadersSource =
     else { dispatch_async(dispatch_get_main_queue(), work); }
 }
 
-- (void)setPiPSubtitleText:(NSString *)text italic:(BOOL)italic backdrop:(BOOL)backdrop fontDesign:(NSString *)fontDesign {
+- (void)setPiPSubtitleText:(NSString *)text italic:(BOOL)italic backdrop:(BOOL)backdrop fontDesign:(NSString *)fontDesign fontScale:(double)fontScale {
     NSString *copyText = [text ?: @"" copy];
     NSString *copyDesign = [fontDesign ?: @"sans" copy];
     int curW = 0, curH = 0;
     BOOL changed = NO;
     os_unfair_lock_lock(&pipLock);
-    changed = ![pipSubText isEqualToString:copyText] || pipSubItalic != italic || pipSubBackdrop != backdrop || ![pipSubFontDesign isEqualToString:copyDesign];
+    changed = ![pipSubText isEqualToString:copyText] || pipSubItalic != italic || pipSubBackdrop != backdrop || ![pipSubFontDesign isEqualToString:copyDesign] || fabs(pipSubFontScale - fontScale) > 0.000001;
     if (changed) {
         pipSubText = copyText;
         pipSubItalic = italic;
         pipSubBackdrop = backdrop;
         pipSubFontDesign = copyDesign;
+        pipSubFontScale = fontScale;
         pipSubDirty = YES;
     }
     curW = pipW;
@@ -1523,7 +1526,15 @@ enableBitstream:(BOOL)enableBitstream {
     CGLSetCurrentContext(NULL);
     if (result < 0) return NO;
 
-    mpv_render_context_set_update_callback(renderer, mpvRedrawCallback, (__bridge void *)self);
+    // Keep all Objective-C ownership on Mavlo's render queue. libmpv's
+    // video-output thread must never be handed a view or an ARC object.
+    renderTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, renderQueue);
+    dispatch_source_set_timer(renderTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 120, NSEC_PER_MSEC);
+    __weak MovieView *weakSelf = self;
+    dispatch_source_set_event_handler(renderTimer, ^{
+        [weakSelf renderFrameOnRenderQueue];
+    });
+    dispatch_activate(renderTimer);
     [self send:@[@"loadfile", path]];
     return YES;
 }
@@ -1890,23 +1901,22 @@ enableBitstream:(BOOL)enableBitstream
                            (1.0f - (activeRect[0] + activeRect[2])) > 0.002f ||
                            (1.0f - (activeRect[1] + activeRect[3])) > 0.002f);
 
-        if (ambientEnabled && ambientReady) {
-            double fadeNow = CACurrentMediaTime();
-            double fadeDt = (ambientFadeLastTime > 0.0) ? fmax(0.0, fmin(0.1, fadeNow - ambientFadeLastTime)) : 0.016;
-            ambientFadeLastTime = fadeNow;
-            if (ambientFadeGain < 1.0f) {
-                ambientFadeGain = fminf(1.0f, ambientFadeGain + (float)(fadeDt / 0.45));
-            }
-        } else {
-            ambientFadeGain = 0.0f;
-        }
-
-        BOOL useAmbient = ambientEnabled &&
-                          ambientReady &&
-                          ambientFadeGain > 0.005f &&
-                          hasMargins &&
+        BOOL useAmbient = ambientEnabled && ambientReady && hasMargins &&
                           pipeExtract && pipeBlur && pipeCompose &&
                           blurA1 && blurA2 && blurB1 && blurB2;
+
+        // Cropping can expose the bars well after playback starts. Count only
+        // drawable glow frames, preserving progress across seeks and IMAX cuts.
+        if (!useAmbient) {
+            ambientFadeLastTime = 0.0;
+        } else if (ambientFadeProgress < 1.0f) {
+            double now = CACurrentMediaTime();
+            double dt = ambientFadeLastTime > 0 ? fmax(0, fmin(0.1, now - ambientFadeLastTime)) : 0;
+            ambientFadeLastTime = now;
+            ambientFadeProgress = fminf(1, ambientFadeProgress + (float)(dt / 1.5));
+        }
+        float t = ambientFadeProgress;
+        float glowGain = t * t * (3.0f - 2.0f * t);
 
         AmbientUniforms u = {0};
         u.rect[0] = activeRect[0];
@@ -1915,7 +1925,7 @@ enableBitstream:(BOOL)enableBitstream
         u.rect[3] = activeRect[3];
         u.screenSize[0] = (float)width;
         u.screenSize[1] = (float)height;
-        u.brightness = ambientBrightness * ambientFadeGain;
+        u.brightness = ambientBrightness * glowGain;
         u.spread = ambientSpread;
         u.isHDR = (float)hdrMode;
         u.dynamicGain = dynamicSceneGain;
@@ -2098,9 +2108,8 @@ enableBitstream:(BOOL)enableBitstream
                                                      tex2:nil
                                                  uniforms:&u];
                         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
-                            (void)cb;
                             CFRelease(cvTex);
-                            activePiPHandler(pb);
+                            if (cb.status == MTLCommandBufferStatusCompleted) activePiPHandler(pb);
                             CVPixelBufferRelease(pb);
                         }];
                     } else {
@@ -2158,7 +2167,7 @@ enableBitstream:(BOOL)enableBitstream
 }
 
 - (void)shutdown {
-    atomic_store(&shuttingDown, true);
+    if (atomic_exchange(&shuttingDown, true)) return;
     [self stopDisplayLink];
     atomic_store(&speakerTrackingEnabled, false);
     os_unfair_lock_lock(&pipLock);
@@ -2170,31 +2179,39 @@ enableBitstream:(BOOL)enableBitstream
     latestSnapshotHeight = 0;
     os_unfair_lock_unlock(&snapshotLock);
     if (renderQueue) {
-        dispatch_sync(renderQueue, ^{
-            if (self->renderer) {
-                mpv_render_context_set_update_callback(self->renderer, NULL, NULL);
-                if (self->cglContext) CGLSetCurrentContext(self->cglContext);
-                mpv_render_context_free(self->renderer);
-                self->renderer = NULL;
+        // Shutdown may run while releasing the last render-queue reference.
+        // The view remains valid for this synchronous cleanup, including in dealloc.
+        __unsafe_unretained MovieView *view = self;
+        dispatch_block_t cleanup = ^{
+            if (view->renderTimer) {
+                dispatch_source_cancel(view->renderTimer);
+                view->renderTimer = nil;
+            }
+            if (view->renderer) {
+                if (view->cglContext) CGLSetCurrentContext(view->cglContext);
+                mpv_render_context_free(view->renderer);
+                view->renderer = NULL;
                 CGLSetCurrentContext(NULL);
             }
-            self->snapshotTex = nil;
-            self->lumaSampleTex = nil;
-            self->emptySubTex = nil;
-            [self destroyPiPBuffers];
-            if (self->pipTexCache) { CFRelease(self->pipTexCache); self->pipTexCache = NULL; }
-            self->ambientHistA = nil;
-            self->ambientHistB = nil;
-            self->ambientHistoryValid = NO;
-            self->spatialScaler = nil;
-            self->metalFXOutTex = nil;
-            [self destroyIOSurfaceBridge];
-            if (self->cglContext) {
-                CGLDestroyContext(self->cglContext);
-                self->cglContext = NULL;
+            view->snapshotTex = nil;
+            view->lumaSampleTex = nil;
+            view->emptySubTex = nil;
+            [view destroyPiPBuffers];
+            if (view->pipTexCache) { CFRelease(view->pipTexCache); view->pipTexCache = NULL; }
+            view->ambientHistA = nil;
+            view->ambientHistB = nil;
+            view->ambientHistoryValid = NO;
+            view->spatialScaler = nil;
+            view->metalFXOutTex = nil;
+            [view destroyIOSurfaceBridge];
+            if (view->cglContext) {
+                CGLDestroyContext(view->cglContext);
+                view->cglContext = NULL;
             }
-            self->gpuNextActive = NO;
-        });
+            view->gpuNextActive = NO;
+        };
+        if (dispatch_get_specific(&movieRenderQueueKey) == (__bridge void *)self) cleanup();
+        else dispatch_sync(renderQueue, cleanup);
     }
     if (vkLayer) {
         CALayer *oldVK = vkLayer;
