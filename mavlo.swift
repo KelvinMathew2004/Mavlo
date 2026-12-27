@@ -917,6 +917,7 @@ private enum HeroBackdropCache {
 }
 
 private struct HeroBackdrop: View {
+    let fitArtwork: Bool
     let film: Film
     let remote: String?
     var onColorExtracted: ((Color, Double) -> Void)? = nil
@@ -929,7 +930,8 @@ private struct HeroBackdrop: View {
 
     private var targetKey: String { HeroBackdropCache.key(for: film, remote: remote) }
 
-    init(film: Film, remote: String?, onColorExtracted: ((Color, Double) -> Void)? = nil) {
+    init(film: Film, remote: String?, fitArtwork: Bool = false, onColorExtracted: ((Color, Double) -> Void)? = nil) {
+        self.fitArtwork = fitArtwork
         self.film = film
         self.remote = remote
         self.onColorExtracted = onColorExtracted
@@ -946,22 +948,22 @@ private struct HeroBackdrop: View {
     var body: some View {
         GeometryReader { rect in
             ZStack {
-                ink
+                if !fitArtwork { ink }
                 if let previous {
                     Image(nsImage: previous)
                         .resizable()
-                        .aspectRatio(contentMode: .fill)
+                        .aspectRatio(contentMode: fitArtwork ? .fit : .fill)
                         .frame(width: rect.size.width, height: rect.size.height)
-                        .scaleEffect(1.0 - 0.015 * morph)
+                        .scaleEffect(fitArtwork ? 1 : 1.0 - 0.015 * morph)
                         .opacity(Double(1.0 - morph))
                         .clipped()
                 }
                 if let current {
                     Image(nsImage: current)
                         .resizable()
-                        .aspectRatio(contentMode: .fill)
+                        .aspectRatio(contentMode: fitArtwork ? .fit : .fill)
                         .frame(width: rect.size.width, height: rect.size.height)
-                        .scaleEffect(1.0 + 0.03 * (1.0 - morph))
+                        .scaleEffect(fitArtwork ? 1 : 1.0 + 0.03 * (1.0 - morph))
                         .blur(radius: 4.0 * (1.0 - morph))
                         .opacity(Double(morph))
                         .clipped()
@@ -1216,6 +1218,129 @@ private func visibleWatchProgress(_ percent: Double) -> CGFloat {
     return CGFloat(min(1, max(0.03, percent / 100)))
 }
 
+@MainActor
+private struct TrashAnchor: NSViewRepresentable {
+    let id: String
+    final class Marker: NSView {
+        var id = ""
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    static let markers = NSHashTable<Marker>.weakObjects()
+    func makeNSView(context: Context) -> Marker {
+        let view = Marker()
+        Self.markers.add(view)
+        return view
+    }
+    func updateNSView(_ view: Marker, context: Context) { view.id = id }
+
+    static var prepared: (id: String, image: CGImage, window: NSWindow, frame: CGRect)?
+
+    static func prepare(_ id: String, image: CGImage?) {
+        prepared = nil
+        guard let image, let marker = markers.allObjects.first(where: {
+            $0.id == id && $0.window?.isVisible == true && !$0.isHiddenOrHasHiddenAncestor &&
+            abs($0.bounds.width - 308) < 1 && abs($0.bounds.height - 243) < 1
+        }), let window = marker.window else { return }
+        prepared = (id, image, window, marker.convert(marker.bounds, to: nil))
+    }
+
+    static func dissolve(_ ids: Set<String>) {
+        defer { prepared = nil }
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        if let prepared, ids.contains(prepared.id) {
+            scatter(prepared.image, in: prepared.window, rect: prepared.frame)
+            return
+        }
+        // The confirmation sheet can own keyWindow until its dismissal finishes.
+        let targets = markers.allObjects.filter {
+            ids.contains($0.id) && $0.window?.isVisible == true &&
+            !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty
+        }
+        for marker in targets.prefix(6) {
+            guard let root = marker.window?.contentView else { continue }
+            let rect = marker.convert(marker.visibleRect, to: root).intersection(root.bounds)
+            guard rect.width > 1, rect.height > 1 else { continue }
+            guard let rep = root.bitmapImageRepForCachingDisplay(in: rect),
+                  let window = marker.window else { continue }
+            root.cacheDisplay(in: rect, to: rep)
+            guard let image = rep.cgImage else { continue }
+            scatter(image, in: window, rect: root.convert(rect, to: nil))
+        }
+    }
+
+    static func scatter(_ image: CGImage, in window: NSWindow, rect: CGRect) {
+        // SwiftUI can replace the hosting view as soon as the episode disappears.
+        let card = window.convertToScreen(rect)
+        let screen = card.insetBy(dx: -60, dy: -80).intersection(window.frame)
+        guard !screen.isEmpty else { return }
+        let panel = NSPanel(contentRect: screen, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.animationBehavior = .none
+        panel.isReleasedWhenClosed = false
+        let overlay = Marker(frame: CGRect(origin: .zero, size: screen.size))
+        overlay.wantsLayer = true
+        panel.contentView = overlay
+        window.addChildWindow(panel, ordered: .above)
+        panel.orderFront(nil)
+        let step = max(4, sqrt(rect.width * rect.height / 1300).rounded())
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let start = CACurrentMediaTime() + 0.16
+        for y in stride(from: CGFloat.zero, to: rect.height, by: step) {
+            for x in stride(from: CGFloat.zero, to: rect.width, by: step) {
+                let part = CGRect(x: x, y: y, width: step, height: step).intersection(CGRect(origin: .zero, size: rect.size))
+                let flake = CALayer()
+                flake.frame = part.offsetBy(dx: card.minX - screen.minX, dy: card.minY - screen.minY)
+                flake.contents = image
+                flake.contentsRect = CGRect(x: x / rect.width, y: y / rect.height,
+                                            width: part.width / rect.width, height: part.height / rect.height)
+                overlay.layer?.addSublayer(flake)
+                let drift = CABasicAnimation(keyPath: "transform")
+                drift.fromValue = CATransform3DIdentity
+                drift.toValue = CATransform3DScale(CATransform3DMakeTranslation(.random(in: -12...54), .random(in: 8...72), 0), 0.08, 0.08, 1)
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 1
+                fade.toValue = 0
+                let group = CAAnimationGroup()
+                group.animations = [drift, fade]
+                group.beginTime = start + 0.27 * (1 - x / rect.width) + .random(in: 0...0.09)
+                group.duration = .random(in: 0.45...0.66)
+                group.fillMode = .both
+                group.isRemovedOnCompletion = false
+                flake.add(group, forKey: "dust")
+            }
+        }
+        CATransaction.commit()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.25) {
+            panel.parent?.removeChildWindow(panel)
+            panel.orderOut(nil)
+        }
+    }
+}
+
+private struct ShelfPosterBlur: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.visualEffect { view, geometry in
+                let viewport = geometry.bounds(of: .scrollView(axis: .horizontal)) ?? CGRect(x: -40, y: 0, width: geometry.size.width + 80, height: geometry.size.height)
+                return view.layerEffect(
+                    ShaderLibrary.shelfEdge(.float4(Float(viewport.minX), 0, Float(viewport.width), 0), .float(40)),
+                    maxSampleOffset: CGSize(width: 10, height: 10),
+                    isEnabled: viewport.minX > -40 || viewport.maxX < geometry.size.width + 40
+                )
+            }
+        } else {
+            content
+        }
+    }
+}
+
 private struct LibraryTile: View {
     @Environment(\.mavloAccent) private var accent
     let film: Film
@@ -1224,6 +1349,7 @@ private struct LibraryTile: View {
     let progress: Double
     let badgeText: String?
     var showLabels: Bool = false
+    var blurAtEdges = false
     var onHoverChange: ((Bool) -> Void)? = nil
     let action: () -> Void
     @Environment(\.colorScheme) private var colorScheme
@@ -1272,6 +1398,7 @@ private struct LibraryTile: View {
                             .padding(7)
                         }
                     }
+                    .modifier(ShelfPosterBlur(enabled: blurAtEdges))
                     .overlay(alignment: .topTrailing) {
                         if let badgeText, !badgeText.isEmpty {
                             Text(badgeText)
@@ -1287,7 +1414,6 @@ private struct LibraryTile: View {
                         RoundedRectangle(cornerRadius: 11)
                             .strokeBorder(selected ? accent.color : borderBase.opacity(keyboardFocused || contrast == .increased ? 0.9 : (hovering ? 0.34 : 0.12)), lineWidth: selected || keyboardFocused ? 2 : 1)
                     }
-                    .scaleEffect(hovering && !reduceMotion ? 1.02 : 1.0)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
 
                 if showLabels {
@@ -1307,6 +1433,7 @@ private struct LibraryTile: View {
         }
         .buttonStyle(.plain)
         .onHover { h in hovering = h; onHoverChange?(h) }
+        .background(TrashAnchor(id: film.id))
         .help(year.isEmpty ? title : "\(title) (\(year))")
         .focused($keyboardFocused)
         .accessibilityLabel([title, year, film.episode != nil ? film.label : "", badgeText ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
@@ -1643,11 +1770,11 @@ private struct EpisodeDrawer: View {
         ) {
             Button(pendingDelete.contains(where: \.isRemote) ? "Confirm" : (pendingDelete.count > 1 ? "Move Show to Trash" : "Move to Trash"), role: .destructive) {
                 let deletingAll = pendingDelete.count >= episodes.count
-                library.deleteFilms(pendingDelete)
+                library.deleteFilms(pendingDelete, onTrash: TrashAnchor.dissolve)
                 pendingDelete = []
                 if deletingAll { dismiss() }
             }
-            Button("Cancel", role: .cancel) { pendingDelete = [] }
+            Button("Cancel", role: .cancel) { TrashAnchor.prepared = nil; pendingDelete = [] }
         } message: {
             Text(pendingDelete.first?.isRemote == true
                  ? "All cached artwork, progress, and settings will be removed."
@@ -1688,9 +1815,7 @@ private struct ResumeProgressButton: View {
     var title: String = "Play"
     let mode: FillMode
     var onHoverChange: ((Bool) -> Void)? = nil
-    var usesReturnShortcut = true
     let action: () -> Void
-    @State private var hovering = false
 
     private var fraction: CGFloat {
         switch mode {
@@ -1735,38 +1860,24 @@ private struct ResumeProgressButton: View {
                         let fillWidth = movieResume ? max(14, geo.size.width * fraction) : geo.size.width * fraction
 
                         ZStack(alignment: .leading) {
-                            Color.white.opacity(rewatch || movieResume ? 0 : (hovering ? 0.12 : 0.04))
-                            accent.color.opacity(movieResume ? (hovering ? 0.22 : 0.14) : 0)
-
+                            Color.clear
                             // Keep the liquid in the same layer as the selected title and fill mode change.
                             LiquidFill(behindWhiteText: true, leadingGlowOpacity: movieResume ? 1 : 0)
                                 .modifier(ResumeLiquidWidth(width: fillWidth))
-                                .brightness(rewatch && hovering ? 0.05 : 0)
                                 .shadow(color: accent.color.opacity(movieResume ? 0.55 : (rewatch ? 0.45 : 0)),
                                         radius: 6, x: movieResume ? 2 : 0)
                         }
                         .animation(reduceMotion ? nil : .easeInOut(duration: 0.34), value: mode)
                     }
                     .clipShape(pill)
-                    .glassEffect(.regular, in: pill)
-                    .overlay(
-                        pill.strokeBorder(
-                            LinearGradient(
-                                colors: [.white.opacity(hovering ? 0.50 : 0.32), .white.opacity(0.10)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.75
-                        )
-                    )
                 }
+                // Keep the label and progress together as the foreground of the glass.
+                .glassEffect(.regular.interactive(), in: Capsule())
                 .contentShape(pill)
-                .scaleEffect(hovering ? 1.02 : 1.0)
-                .animation(.easeOut(duration: 0.14), value: hovering)
         }
         .buttonStyle(.plain)
-        .keyboardShortcut(usesReturnShortcut ? KeyboardShortcut(.return, modifiers: []) : nil)
-        .onHover { h in hovering = h; onHoverChange?(h) }
+        .keyboardShortcut(.return, modifiers: [])
+        .onHover { onHoverChange?($0) }
         .help(helpText)
         .accessibilityValue(accessibilityText)
     }
@@ -1775,8 +1886,6 @@ private struct ResumeProgressButton: View {
 /// Compact 5-star half-star rating popover with liquid-amber fills, automatic Trakt rating + watched sync,
 /// and optional one-click Letterboxd Diary & IMDb page opening.
 private struct RatingPopover: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.mavloAccent) private var accent
     @ObservedObject var library: Library
     let film: Film
     let match: Match?
@@ -1789,6 +1898,7 @@ private struct RatingPopover: View {
     @AppStorage("rateOpenLetterboxd") private var openLetterboxd = false
     @AppStorage("rateOpenIMDb") private var openIMDb = false
     @State private var hoverRating: Int?
+    @State private var hoveringPrompt = false
 
     private var savedRating: Int {
         if let season { return library.seasonRating(for: film, showID: match?.id ?? film.remoteTMDBID, season: season) }
@@ -1849,7 +1959,7 @@ private struct RatingPopover: View {
                 if displayedRating > 0 {
                     Text("\(displayedRating)/10")
                         .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(accent.foreground(in: colorScheme))
+                        .foregroundStyle(Color.orange)
                 }
                 if savedRating > 0 {
                     Button("Clear") { commit(0) }
@@ -1880,18 +1990,19 @@ private struct RatingPopover: View {
                         if fill < 1 {
                             Image(systemName: "star")
                                 .font(.system(size: 18))
-                                .foregroundStyle(accent.foreground(in: colorScheme).opacity(0.58))
+                                .foregroundStyle(Color.orange.opacity(0.58))
                         }
                         if fill > 0 {
                             GeometryReader { geo in
                                 LiquidFill(leadingGlow: false)
+                                    .environment(\.mavloAccent, MavloAccent())
                                     .frame(width: geo.size.width * fill)
                             }
                             .mask(
                                 Image(systemName: "star.fill")
                                     .font(.system(size: 18))
                             )
-                            .shadow(color: accent.color.opacity(0.45), radius: 4)
+                            .shadow(color: Color.orange.opacity(0.45), radius: 4)
                         }
                     }
                     .frame(width: 26, height: 25)
@@ -1920,9 +2031,16 @@ private struct RatingPopover: View {
 
         }
         .padding(9)
-        .frame(minWidth: 164)
+        .frame(minWidth: 164, maxWidth: dismissible ? 184 : nil)
         .glassEffect(dismissible ? .regular : .identity, in: RoundedRectangle(cornerRadius: 14))
-        .tint(accent.color)
+        .onHover { hoveringPrompt = $0 }
+        .task(id: hoveringPrompt) {
+            guard dismissible, !hoveringPrompt else { return }
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) { isPresented = false }
+        }
+        .tint(Color.orange)
     }
 }
 
@@ -1939,11 +2057,18 @@ private struct RatingLinkSettings: View {
 }
 
 @MainActor
-private func watchMenuEntries(for film: Film, library: Library) -> [NativeMenuEntry] {
+private func resetTargets(_ film: Film, episodes: [Film], library: Library) -> [Film] {
+    (episodes.isEmpty ? [film] : episodes).filter {
+        library.isWatched($0) || (library.progress[$0.id] ?? 0) > 0 || library.personalRating(for: $0) > 0
+    }
+}
+
+@MainActor
+private func watchMenuEntries(for film: Film, library: Library, episodes: [Film] = []) -> [NativeMenuEntry] {
     let watched = library.isWatched(film)
-    let hasProgress = (library.progress[film.id] ?? 0) > 0
-    var items = [NativeMenuEntry.item("Mark as Unwatched", symbol: "eye.slash", enabled: watched || hasProgress) {
-        library.resetProgress(for: film)
+    let targets = resetTargets(film, episodes: episodes, library: library)
+    var items = [NativeMenuEntry.item(episodes.isEmpty ? "Mark as Unwatched" : "Mark Series as Unwatched", symbol: "eye.slash", enabled: !targets.isEmpty) {
+        for target in targets { library.resetProgress(for: target) }
     }]
     if !watched {
         items.append(.item("Mark as Watched", symbol: "checkmark.circle") { library.toggleWatched(for: film) })
@@ -1954,11 +2079,15 @@ private func watchMenuEntries(for film: Film, library: Library) -> [NativeMenuEn
 private struct WatchMenuActions: View {
     @ObservedObject var library: Library
     let film: Film
+    var episodes: [Film] = []
 
     var body: some View {
         let watched = library.isWatched(film)
-        Button("Mark as Unwatched", systemImage: "eye.slash") { library.resetProgress(for: film) }
-            .disabled(!watched && (library.progress[film.id] ?? 0) <= 0)
+        let targets = resetTargets(film, episodes: episodes, library: library)
+        Button(episodes.isEmpty ? "Mark as Unwatched" : "Mark Series as Unwatched", systemImage: "eye.slash") {
+            for target in targets { library.resetProgress(for: target) }
+        }
+        .disabled(targets.isEmpty)
         if !watched {
             Button("Mark as Watched", systemImage: "checkmark.circle") { library.toggleWatched(for: film) }
         }
@@ -2994,6 +3123,7 @@ private struct MediaDetailPage: View {
     let onFilterPerson: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var flippedCastID: String?
     @State private var ratingOpen = false
     @State private var artworkPickerOpen = false
     @State private var collectionPickerOpen = false
@@ -3007,8 +3137,12 @@ private struct MediaDetailPage: View {
     @State private var loadingTech = true
     @State private var seasonOverride: Int?
     @State private var selectedEpisodeID: String?
+    @State private var selectedCardFrame: CGRect = .zero
+    @State private var seasonStartID: String?
+    @State private var loadedCredits: (seasonKey: String, episode: Int?, members: [CastMember])?
     @State private var episodeScores: (id: String, episode: AudienceScore?, season: AudienceScore?)?
-    @State private var seasonDetails = [Int: EpisodeDetails]()
+    @State private var loadedSeason: (key: String, details: [Int: EpisodeDetails])?
+    @Environment(\.accessibilityReduceMotion) private var reduceSeasonMotion
     @State private var loadingSeason = false
     @State private var trailerImages: [String: NSImage] = [:]
     @State private var queuedFeedback = false
@@ -3115,19 +3249,33 @@ private struct MediaDetailPage: View {
         return results
     }
 
-    private var castList: [(name: String, role: String, photo: String?)] {
-        var list = [(String, String, String?)]()
-        if let dir = match?.director, !dir.isEmpty {
-            list.append((dir, isShow ? "Creator" : "Director", match?.director_profile_path))
-        }
-        if let members = match?.cast_members, !members.isEmpty {
-            for m in members {
-                list.append((m.name, m.character ?? "", m.profile_path))
+    private func castList(_ credits: [CastMember]) -> [CastMember] {
+        var people = credits
+        if people.isEmpty {
+            people = match?.cast_members ?? []
+            if people.isEmpty {
+                people = (match?.cast ?? []).map { CastMember(name: $0, character: nil, profile_path: nil) }
             }
-        } else if let plain = match?.cast {
-            for name in plain { list.append((name, "", nil)) }
+            if let director = match?.director, !director.isEmpty {
+                people.insert(CastMember(name: director, character: isShow ? "Creator" : "Director",
+                                         profile_path: match?.director_profile_path), at: 0)
+            }
         }
-        return list
+        // Roles can change between episodes. Keep one portrait per person.
+        var indices = [String: Int]()
+        var result = [CastMember]()
+        for person in people {
+            if let index = indices[person.portraitID] {
+                let existing = result[index]
+                let roles = [existing.character, person.character].compactMap { $0 }.filter { !$0.isEmpty }
+                result[index] = CastMember(name: person.name, character: roles.first == roles.last ? roles.first : roles.joined(separator: " · "),
+                                           profile_path: existing.profile_path ?? person.profile_path)
+            } else {
+                indices[person.portraitID] = result.count
+                result.append(person)
+            }
+        }
+        return result
     }
 
     private func formatUSD(_ amount: Int64) -> String {
@@ -3258,30 +3406,26 @@ private struct MediaDetailPage: View {
         .frame(width: 286)
     }
 
-    private func selectedEpisodeButton(_ episode: Film, next: Film) -> some View {
-        let progress = library.progress[episode.id] ?? 0
-        let watched = library.isWatched(episode)
-        let mode: ResumeProgressButton.FillMode = watched ? .full : progress > 0 ? .progress(progress) : .empty
-        return ResumeProgressButton(title: "Play \(episode.label)", mode: mode, usesReturnShortcut: false) {
-            library.play(episode, restart: watched)
-        }
-        .help(library.skippedEpisodeLabel(next: next, selected: episode) ?? "Play \(episode.label)")
-    }
-
     var body: some View {
         let available = showEpisodes.filter { library.availableEpisode($0) }
         let seasons = Array(Set(available.map { $0.season ?? 1 })).sorted()
         let choice = library.episodeChoice(available, fallback: film)
         let explicitEpisode = available.first { $0.id == selectedEpisodeID }
-        let target = explicitEpisode ?? choice.target
+        // Position the shelf near the next episode without treating it as a click.
+        let target = choice.target
+        let shelfTarget = explicitEpisode ?? available.first { $0.id == seasonStartID } ?? choice.target
         let selectedSeason = seasonOverride.flatMap { seasons.contains($0) ? $0 : nil }
             ?? target.season ?? seasons.first ?? 1
+        let seasonKey = "\(match?.id ?? 0)-\(selectedSeason)"
+        let castEpisode = explicitEpisode?.episode
+        let castSeasonKey = "\(match?.id ?? film.remoteTMDBID ?? 0)-\(selectedSeason)"
+        let castKey = "\(castSeasonKey)-\(castEpisode.map(String.init) ?? "season")"
+        let credits = loadedCredits?.seasonKey == castSeasonKey ? loadedCredits : nil
+        let visibleCast = castList(credits?.members ?? [])
+        let castHeading = credits?.episode.map { "Episode \($0) Cast & Crew" } ?? (isShow ? "Season \(selectedSeason) Cast & Crew" : "Cast & Crew")
+        let seasonDetails = loadedSeason?.key == seasonKey ? loadedSeason?.details ?? [:] : EpisodeCache.seasons[seasonKey] ?? [:]
         let nextUp = choice.target
-        let alternate = explicitEpisode.flatMap { episode -> Film? in
-            let sameEpisode = episode.episode == nextUp.episode && (episode.season ?? 1) == (nextUp.season ?? 1)
-            return sameEpisode ? nil : episode
-        }
-        let scores = episodeScores?.id == target.id ? episodeScores : nil
+        let scores = episodeScores?.id == shelfTarget.id ? episodeScores : nil
         let pos = library.progress[nextUp.id] ?? 0
         let watched = library.isWatched(nextUp)
         let resume = pos > 0 && pos < 95 && (!isShow || !watched)
@@ -3310,7 +3454,7 @@ private struct MediaDetailPage: View {
         let yearStr = String((match?.release_date ?? match?.first_air_date ?? film.year).prefix(4))
 
         ZStack(alignment: .topLeading) {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 30) {
                     // Full-bleed Hero Banner
                     ZStack(alignment: .bottomLeading) {
@@ -3395,11 +3539,7 @@ private struct MediaDetailPage: View {
                                     ResumeProgressButton(title: primaryLabel, mode: buttonMode) {
                                         library.play(nextUp, restart: rewatch)
                                     }
-                                    .matchedGeometryEffect(id: useMatchedTransition ? "hero-play-\(film.id)" : "detail-idle-play-\(film.id)", in: heroNamespace)
-
-                                    if let alternate {
-                                        selectedEpisodeButton(alternate, next: nextUp)
-                                    }
+                                        .matchedGeometryEffect(id: useMatchedTransition ? "hero-play-\(film.id)" : "detail-idle-play-\(film.id)", in: heroNamespace)
 
                                     if versions.count > 1 || library.editionName(for: film) != nil {
                                         Menu {
@@ -3477,7 +3617,7 @@ private struct MediaDetailPage: View {
 
                                     GlassIconMenuButton(systemImage: "ellipsis", tintColor: .white, helpText: "More options") {
                                         var items = [NativeMenuEntry]()
-                                        items += watchMenuEntries(for: target, library: library)
+                                        items += watchMenuEntries(for: target, library: library, episodes: showEpisodes)
                                         items.append(.item("Play with External Subtitle…", symbol: "captions.bubble") {
                                             let panel = NSOpenPanel()
                                             panel.allowedContentTypes = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"].compactMap { UTType(filenameExtension: $0) }
@@ -3545,20 +3685,15 @@ private struct MediaDetailPage: View {
                                 .tint(nil)
                                 .padding(.top, 4)
                                 .overlay(alignment: .bottomLeading) {
-                                    if isShow {
-                                        let warning = alternate.flatMap {
-                                            library.skippedEpisodeLabel(next: nextUp, selected: $0)
+                                    if isShow, let notice = choice.missing {
+                                        GeometryReader { row in
+                                            Label(notice, systemImage: "arrow.down.circle")
+                                                .font(.caption)
+                                                .foregroundStyle(.white.opacity(0.68))
+                                                .lineLimit(1)
+                                                .offset(y: row.size.height + 9)
                                         }
-                                        if let notice = warning ?? choice.missing {
-                                            GeometryReader { row in
-                                                Label(notice, systemImage: warning == nil ? "arrow.down.circle" : "forward.end")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.white.opacity(0.68))
-                                                    .lineLimit(1)
-                                                    .offset(y: row.size.height + 5)
-                                            }
-                                            .allowsHitTesting(false)
-                                        }
+                                        .allowsHitTesting(false)
                                     }
                                 }
                             }
@@ -3572,21 +3707,26 @@ private struct MediaDetailPage: View {
                         .padding(.bottom, 22)
                     }
 
+
                     // 1. TV Episodes Section with Season Dropdown & Official TMDB Stills
                     if isShow && !available.isEmpty {
                         EpisodeShelf(library: library, episodes: available,
                                      seasons: Array(Set(seasons + library.knownSeasons(for: film))).sorted(),
                                      selectedSeason: selectedSeason, details: seasonDetails,
-                                     loading: loadingSeason, selectedEpisodeID: target.id, show: film, showMatch: match,
-                                     seasonScore: (target.season ?? 1) == selectedSeason ? scores?.season : nil,
+                                     loading: loadingSeason || (match?.id != nil && loadedSeason?.key != seasonKey && seasonDetails.isEmpty), selectedEpisodeID: explicitEpisode?.id,
+                                     targetID: shelfTarget.id,
+                                     skipWarning: explicitEpisode.flatMap { library.skippedEpisodeLabel(next: nextUp, selected: $0) },
+                                     show: film, showMatch: match,
+                                     seasonScore: (shelfTarget.season ?? 1) == selectedSeason ? scores?.season : nil,
                                      showID: match?.id ?? film.remoteTMDBID,
                                      episodeScore: scores?.episode, select: { episode in
                             selectedEpisodeID = episode.id
                         }, changeSeason: { season in
                             let choices = available.filter { ($0.season ?? 1) == season }
                             guard let first = choices.first else { return }
+                            selectedEpisodeID = nil
                             seasonOverride = season
-                            selectedEpisodeID = library.episodeChoice(choices, fallback: first, withinSeason: season).target.id
+                            seasonStartID = library.episodeChoice(choices, fallback: first, withinSeason: season).target.id
                         }, delete: { episode in
                             pendingDelete = [episode]
                             deletePromptOpen = true
@@ -3623,17 +3763,20 @@ private struct MediaDetailPage: View {
                     }
 
                     // 3. Cast & Crew with Circular Headshots
-                    if !castList.isEmpty {
+                    if !visibleCast.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Cast & Crew").font(.title3.bold())
+                            Text(castHeading).font(.title3.bold())
                             FadedHorizontalScroll(inset: 40) {
                                 LazyHStack(alignment: .top, spacing: 18) {
-                                    ForEach(Array(castList.enumerated()), id: \.offset) { _, person in
-                                        CastTile(name: person.name, role: person.role, photo: person.photo) {
+                                    ForEach(visibleCast, id: \.portraitID) { person in
+                                        CastTile(id: person.portraitID, activeID: $flippedCastID, name: person.name,
+                                                 role: person.character ?? "", photo: person.profile_path) {
                                             onFilterPerson(person.name)
                                         }
+                                        .transition(.opacity)
                                     }
                                 }
+                                .animation(reduceSeasonMotion ? nil : .smooth(duration: 0.36), value: visibleCast.map(\.portraitID))
                                 .padding(.vertical, 2)
                             }
                             .padding(.horizontal, -40)
@@ -3786,6 +3929,14 @@ private struct MediaDetailPage: View {
 
         }
         .background(canvasColor)
+        .coordinateSpace(name: "episodeDetail")
+        .onPreferenceChange(SelectedCardFrame.self) { selectedCardFrame = $0 }
+        .simultaneousGesture(SpatialTapGesture(coordinateSpace: .named("episodeDetail")).onEnded { [previous = selectedEpisodeID] tap in
+            // A different card's button may already have handled this same click.
+            guard let previous, selectedEpisodeID == previous,
+                  !selectedCardFrame.contains(tap.location) else { return }
+            selectedEpisodeID = nil
+        })
         .ignoresSafeArea(.container, edges: .top)
         .onExitCommand(perform: onBack)
         .background(SwipeBackGestureMonitor(direction: libraryBackSwipe, onBack: onBack).allowsHitTesting(false))
@@ -3814,11 +3965,11 @@ private struct MediaDetailPage: View {
         ) {
             Button(pendingDelete.first?.isRemote == true ? "Hide" : "Move to Trash", role: .destructive) {
                 let leave = pendingDelete.contains { $0.id == film.id }
-                library.deleteFilms(pendingDelete)
+                library.deleteFilms(pendingDelete, onTrash: TrashAnchor.dissolve)
                 pendingDelete = []
                 if leave { onBack() }
             }
-            Button("Cancel", role: .cancel) { pendingDelete = [] }
+            Button("Cancel", role: .cancel) { TrashAnchor.prepared = nil; pendingDelete = [] }
         } message: {
             if let target = pendingDelete.first, !target.isRemote {
                 Text(library.trashConfirmationMessage(for: target))
@@ -3848,13 +3999,27 @@ private struct MediaDetailPage: View {
             await library.metadata(film)
             if isShow { await library.syncTraktAutomatically() }
         }
-        .task(id: "\(target.id)-\(match?.id ?? 0)") {
-            guard let number = target.episode, let id = match?.id ?? target.remoteTMDBID else { return }
-            let result = await RatingLookup.audienceScores(showID: id, season: target.season ?? 1, episode: number)
-            if !Task.isCancelled { episodeScores = (target.id, result.episode, result.season) }
+        .task(id: "\(shelfTarget.id)-\(match?.id ?? 0)") {
+            guard let number = shelfTarget.episode, let id = match?.id ?? shelfTarget.remoteTMDBID else { return }
+            let result = await RatingLookup.audienceScores(showID: id, season: shelfTarget.season ?? 1, episode: number)
+            if !Task.isCancelled { episodeScores = (shelfTarget.id, result.episode, result.season) }
         }
         .task(id: match?.id ?? film.remoteTMDBID) {
             if isShow { await library.loadSeriesCounts(film) }
+        }
+        .task(id: castKey) {
+            flippedCastID = nil
+            guard isShow, let id = match?.id ?? film.remoteTMDBID else { return }
+            // Keep the previous row intact until we can apply the new membership in one update.
+            let file = EpisodeCache.file(explicitEpisode?.key ?? film.key, "credits-\(castKey).json")
+            let result = await Artwork.shared.tvCredits(showID: id, season: selectedSeason, episode: castEpisode,
+                                                        file: file, token: Vault.read("tmdb"))
+            guard !Task.isCancelled else { return }
+            if result.isEmpty {
+                loadedCredits = nil
+            } else {
+                loadedCredits = (castSeasonKey, castEpisode, result)
+            }
         }
         .task(id: target.id) {
             durationSeconds = nil
@@ -3879,13 +4044,18 @@ private struct MediaDetailPage: View {
             }
         }
         .task(id: "\(film.id)-\(selectedSeason)-\(match?.id ?? 0)") {
-            seasonDetails = [:]
             loadingSeason = false
             guard isShow, let showID = match?.id, showID > 0 else { return }
-            loadingSeason = true
+            loadingSeason = seasonDetails.isEmpty
             let result = await Artwork.shared.seasonEpisodes(showID: showID, season: selectedSeason, token: Vault.read("tmdb"))
             guard !Task.isCancelled else { return }
-            seasonDetails = result
+            if result.isEmpty && seasonDetails.isEmpty { loadedSeason = (seasonKey, [:]) }
+            if !result.isEmpty {
+                EpisodeCache.seasons[seasonKey] = result
+                withAnimation(reduceSeasonMotion ? nil : .easeOut(duration: 0.22)) {
+                    loadedSeason = (seasonKey, result)
+                }
+            }
             loadingSeason = false
         }
     }
@@ -4490,7 +4660,7 @@ struct Home: View {
         Button { library.enqueueNext(film) } label: {
             Label("Play Next", systemImage: "text.insert")
         }
-        WatchMenuActions(library: library, film: film)
+        WatchMenuActions(library: library, film: film, episodes: group.isShow ? group.episodes : [])
         if !film.isRemote {
             Button { NSWorkspace.shared.activateFileViewerSelecting([film.bdmvRoot ?? film.dvdRoot ?? film.url]) } label: {
                 Label("Reveal in Finder", systemImage: "folder")
@@ -4589,28 +4759,24 @@ struct Home: View {
                     library.play(film, restart: rewatch)
                 }
                 .matchedGeometryEffect(id: "hero-play-\(film.id)", in: heroNamespace)
-                .snowCatcher(id: "btn-play", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-play", hoverScale: 1.02)
+                .snowCatcher(id: "btn-play", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-play", hoverScale: 1)
 
                 Button { openDetail(film, fromSelectedHome: true) } label: {
                     Image(systemName: "info.circle").frame(width: 24, height: 24)
                 }
-                .scaleEffect(hoveredHeroBtn == "btn-details" ? 1.05 : 1.0)
-                .animation(.easeOut(duration: 0.14), value: hoveredHeroBtn == "btn-details")
                 .onHover { h in hoveredHeroBtn = h ? "btn-details" : (hoveredHeroBtn == "btn-details" ? nil : hoveredHeroBtn) }
-                .snowCatcher(id: "btn-details", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-details", hoverScale: 1.05)
+                .snowCatcher(id: "btn-details", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-details", hoverScale: 1)
                 .help("Details")
 
                 let personalScore = isShow ? library.seriesRating(for: film, match: match) : library.personalRating(for: film)
                 Button { ratingOpen.toggle() } label: {
-                    PersonalRatingLabel(value: personalScore)
+                    PersonalRatingLabel(value: personalScore, size: .home)
                         .frame(minWidth: personalScore > 0 ? 44 : 24, minHeight: 24)
                 }
                 .buttonBorderShape(personalScore > 0 ? .capsule : .circle)
-                .scaleEffect(hoveredHeroBtn == "btn-rate" ? 1.05 : 1.0)
-                .animation(.easeOut(duration: 0.14), value: hoveredHeroBtn == "btn-rate")
                 .onHover { h in hoveredHeroBtn = h ? "btn-rate" : (hoveredHeroBtn == "btn-rate" ? nil : hoveredHeroBtn) }
                 .matchedGeometryEffect(id: "hero-rate-\(film.id)", in: heroNamespace)
-                .snowCatcher(id: "btn-rate", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-rate", hoverScale: 1.05)
+                .snowCatcher(id: "btn-rate", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-rate", hoverScale: 1)
                 .help("Rate")
                 .popover(isPresented: $ratingOpen) {
                     RatingPopover(library: library, film: film, match: match, isPresented: $ratingOpen, ratesSeries: isShow)
@@ -4620,7 +4786,7 @@ struct Home: View {
                     var items = [NativeMenuEntry]()
                     items.append(.item("View Details", symbol: "info.circle") { openDetail(film, fromSelectedHome: true) })
                     items.append(.item("Play Next", symbol: "text.insert") { library.enqueueNext(film) })
-                    items += watchMenuEntries(for: film, library: library)
+                    items += watchMenuEntries(for: film, library: library, episodes: episodes)
                     if !film.isRemote {
                         items.append(.item("Reveal in Finder", symbol: "folder") {
                             NSWorkspace.shared.activateFileViewerSelecting([film.bdmvRoot ?? film.dvdRoot ?? film.url])
@@ -4646,10 +4812,8 @@ struct Home: View {
                 } onHoverChange: { h in
                     hoveredHeroBtn = h ? "btn-more" : (hoveredHeroBtn == "btn-more" ? nil : hoveredHeroBtn)
                 }
-                .scaleEffect(hoveredHeroBtn == "btn-more" ? 1.05 : 1.0)
-                .animation(.easeOut(duration: 0.14), value: hoveredHeroBtn == "btn-more")
                 .matchedGeometryEffect(id: "hero-more-\(film.id)", in: heroNamespace)
-                .snowCatcher(id: "btn-more", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-more", hoverScale: 1.05)
+                .snowCatcher(id: "btn-more", cornerRadius: 18, isHovered: hoveredHeroBtn == "btn-more", hoverScale: 1)
 
                 if let match {
                     RatingStrip(match: match, movie: !isShow, generation: generation)
@@ -4682,7 +4846,7 @@ struct Home: View {
             Text(title)
                 .font(.title3.bold())
                 .padding(.horizontal, 40)
-            FadedHorizontalScroll {
+            ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 18) {
                     ForEach(groups) { group in
                         let film = group.active
@@ -4692,7 +4856,8 @@ struct Home: View {
                             hit: library.info[film.id],
                             selected: !openOnTap && (library.selected == film || (library.selected != nil && group.episodes.contains(library.selected!))),
                             progress: p,
-                            badgeText: group.badgeText
+                            badgeText: group.badgeText,
+                            blurAtEdges: true
                         ) {
                             if openOnTap {
                                 openDetail(film)
@@ -4715,6 +4880,9 @@ struct Home: View {
                 .padding(.horizontal, 40)
                 .padding(.vertical, 4)
             }
+            .scrollEdgeEffectHidden(for: .horizontal)
+            .mask { ShelfEdgeMask(width: 40) }
+            .background { HorizontalShelfSwipeRegion().allowsHitTesting(false) }
         }
     }
 
@@ -4872,7 +5040,7 @@ struct Home: View {
             }
         }
         .frame(width: width)
-        .snowCatcher(id: "tile-\(group.id)", cornerRadius: 11, isScrolling: true, isHovered: hoveredTileID == group.id, hoverScale: 1.02)
+        .snowCatcher(id: "tile-\(group.id)", cornerRadius: 11, isScrolling: true, isHovered: hoveredTileID == group.id, hoverScale: 1)
         .modifier(LiquidTileRevealModifier(isNew: newlyAddedIDs.contains(film.id)))
         .contextMenu { tileContextMenu(for: group) }
         .task(id: "\(group.id)-\(film.id)-\(generation)-\(library.info[film.id]?.id ?? 0)") {
@@ -4950,10 +5118,10 @@ struct Home: View {
                         moviesBgBrightness = bri
                     }
                 }
-                .frame(width: rect.size.width, height: max(520, rect.size.height * 0.72))
+                .frame(width: rect.size.width, height: rect.size.width * 9 / 16)
                 .allowsHitTesting(false)
 
-                ScrollView {
+                ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 28) {
                         if !recent.isEmpty {
                             horizontalRow(title: "Recently Added", groups: Array(recent.prefix(16)))
@@ -5032,10 +5200,10 @@ struct Home: View {
                         tvBgBrightness = bri
                     }
                 }
-                .frame(width: rect.size.width, height: max(520, rect.size.height * 0.72))
+                .frame(width: rect.size.width, height: rect.size.width * 9 / 16)
                 .allowsHitTesting(false)
 
-                ScrollView {
+                ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 28) {
                         if !cont.isEmpty { horizontalRow(title: "Continue Series", groups: cont) }
                         if !recent.isEmpty { horizontalRow(title: "Recently Added", groups: Array(recent.prefix(16))) }
@@ -5432,8 +5600,7 @@ struct Home: View {
         let brightExcess = max(0.0, brightness - 0.32)
         let immersiveBlur: CGFloat = immersive ? CGFloat(14.0 + min(14.0, brightExcess * 32.0)) : 0.0
         let immersiveDarken: Double = immersive ? min(0.72, 0.40 + brightExcess * 0.65) : 0.0
-        return HeroBackdrop(film: film, remote: library.info[film.id]?.backdrop_path, onColorExtracted: onColor)
-            .scaleEffect(immersive ? 1.08 : 1.0)
+        return HeroBackdrop(film: film, remote: library.info[film.id]?.backdrop_path, fitArtwork: immersive, onColorExtracted: onColor)
             .blur(radius: immersiveBlur)
             .clipped()
             .overlay(immersive ? Color.black.opacity(immersiveDarken) : Color.clear)
@@ -5806,10 +5973,10 @@ struct Home: View {
             titleVisibility: .visible
         ) {
             Button(pendingDelete.first?.isRemote == true ? "Hide" : "Move to Trash", role: .destructive) {
-                library.deleteFilms(pendingDelete)
+                library.deleteFilms(pendingDelete, onTrash: TrashAnchor.dissolve)
                 pendingDelete = []
             }
-            Button("Cancel", role: .cancel) { pendingDelete = [] }
+            Button("Cancel", role: .cancel) { TrashAnchor.prepared = nil; pendingDelete = [] }
         } message: {
             if let target = pendingDelete.first {
                 Text(target.isRemote
@@ -5951,13 +6118,10 @@ struct Preferences: View {
         LabeledContent("Preferred languages") {
             Menu {
                 ForEach(PreferredLanguage.all) { item in
-                    Button {
-                        toggleAudioLanguage(item)
-                    } label: {
-                        if preferredAudioLanguages.contains(item) || (item.codes == "auto" && preferredAudioLanguages.isEmpty) {
-                            Label(item.name, systemImage: "checkmark")
-                        } else { Text(item.name) }
-                    }
+                    Toggle(item.name, isOn: Binding(
+                        get: { preferredAudioLanguages.contains(item) || (item.codes == "auto" && preferredAudioLanguages.isEmpty) },
+                        set: { _ in toggleAudioLanguage(item) }
+                    ))
                 }
             } label: {
                 Text(preferredAudioLanguages.isEmpty ? "Original / Auto" : preferredAudioLanguages.map(\.name).joined(separator: ", "))
@@ -6553,7 +6717,7 @@ struct Preferences: View {
             } header: {
                 Text("iCloud Sync")
             } footer: {
-                Text("Uses CloudKit Private Database on Xcode-signed builds and automatically falls back to iCloud Drive on local builds.")
+                Text("iCloud syncs watch progress, ratings and audio or subtitle delays. General settings stay on this Mac.")
             }
 
             Section {
@@ -7030,6 +7194,7 @@ struct Preferences: View {
         .onDisappear {
             lanDiscovery.stop()
             _ = save()
+            LibraryBackup.savePreferences()
         }
     }
 }
@@ -7038,7 +7203,10 @@ struct Preferences: View {
 final class MavloAppDelegate: NSObject, NSApplicationDelegate {
     static weak var sharedLibrary: Library?
 
+    func applicationWillTerminate(_ notification: Notification) { LibraryBackup.savePreferences() }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        LibraryBackup.savePreferences()
         let ws = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             ws.addObserver(forName: name, object: nil, queue: .main) { _ in
@@ -7132,6 +7300,7 @@ final class MavloAppDelegate: NSObject, NSApplicationDelegate {
 @main
 #endif
 struct Mavlo: App {
+    init() { LibraryBackup.recoverPreferences() }
     @NSApplicationDelegateAdaptor(MavloAppDelegate.self) private var appDelegate
     @StateObject private var library = Library()
     @StateObject private var releaseUpdater = ReleaseUpdater()
@@ -7182,8 +7351,9 @@ struct Mavlo: App {
                                   isPresented: Binding(get: { library.completionRating != nil },
                                                        set: { if !$0 { library.completionRating = nil } }),
                                   dismissible: true)
-                    .padding(.trailing, 36).padding(.top, 58)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(.top, 62)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .transition(.opacity)
                     .id(completed.id)
                     .zIndex(5)
                 }
@@ -7394,21 +7564,40 @@ private struct AudienceRatingBadge: View {
 }
 
 private struct PersonalRatingLabel: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.mavloAccent) private var accent
+    enum Size { case standard, home, episode }
+
     let value: Int
+    var size: Size = .standard
+
+    private var numberFont: Font {
+        switch size {
+        case .standard: .system(size: 19, weight: .semibold)
+        case .home: .system(size: 16, weight: .semibold)
+        case .episode: .caption.weight(.bold)
+        }
+    }
+
+    private var starSize: CGFloat {
+        guard value > 0 else { return 14 }
+        switch size {
+        case .standard: return 14
+        case .home: return 13
+        case .episode: return 8
+        }
+    }
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: size == .episode ? 2 : 4) {
             if value > 0 {
                 Text("\(value)")
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(numberFont)
                     .monospacedDigit()
             }
             Image(systemName: value > 0 ? "star.fill" : "star")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: starSize, weight: .semibold))
+                .offset(y: size == .episode && value > 0 ? -0.5 : 0)
         }
-        .foregroundStyle(value > 0 ? accent.foreground(in: colorScheme) : Color.primary)
+        .foregroundStyle(value > 0 ? Color.orange : Color.primary)
         .fixedSize()
         .accessibilityHidden(true)
     }
@@ -7419,6 +7608,7 @@ private struct ExpandableAudienceBadge: View {
     @Binding var expanded: Bool
     let expand: () async -> [AudienceScore]
     @State private var additional: [AudienceScore] = []
+    @State private var hovering = false
 
     var body: some View {
         Button {
@@ -7437,6 +7627,13 @@ private struct ExpandableAudienceBadge: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint(expanded ? "Collapse audience ratings" : "Show all audience ratings")
+        .onHover { hovering = $0 }
+        .task(id: expanded && !hovering) {
+            guard expanded, !hovering else { return }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, expanded, !hovering else { return }
+            withAnimation(.smooth(duration: 0.22)) { expanded = false }
+        }
         .task(id: expanded) {
             guard expanded else { return }
             let scores = await expand()
@@ -7449,18 +7646,21 @@ private struct ExpandableAudienceBadge: View {
 
 }
 
+private extension CastMember {
+    var portraitID: String { profile_path ?? name }
+}
+
 private struct CastTile: View {
     @Environment(\.mavloAccent) private var accent
+    let id: String
+    @Binding var activeID: String?
     let name: String
     let role: String
     let photo: String?
     let filter: () -> Void
-    @State private var flipped = false
-    @State private var hovering = false
+    @State private var returnTask: Task<Void, Never>?
+    private var flipped: Bool { activeID == id }
     @State private var hoveredRow: Int?
-    @State private var pointerAtAppearance: CGPoint?
-    @State private var waitForExit = false
-    @State private var flipTask: Task<Void, Never>?
 
     private func search(_ host: String, path: String, key: String) -> URL {
         var components = URLComponents()
@@ -7475,32 +7675,26 @@ private struct CastTile: View {
         CastRowHover(row: row, hoveredRow: $hoveredRow)
     }
 
-    private func handleHover(_ inside: Bool) {
-        hovering = inside
-        flipTask?.cancel()
-        if !inside {
-            pointerAtAppearance = nil
-            waitForExit = false
-            hoveredRow = nil
-            withAnimation(.easeInOut(duration: 0.44)) { flipped = false }
-            return
-        }
-        if let initial = pointerAtAppearance, hypot(initial.x - NSEvent.mouseLocation.x, initial.y - NSEvent.mouseLocation.y) < 2 {
-            waitForExit = true
-        }
-        pointerAtAppearance = nil
-        guard !waitForExit else { return }
-        flipTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled, hovering, !waitForExit else { return }
-            withAnimation(.easeInOut(duration: 0.48)) { flipped = true }
+    private func toggleFlip() {
+        hoveredRow = nil
+        returnTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.48)) { activeID = flipped ? nil : id }
+    }
+
+    private func pointerChanged(_ inside: Bool) {
+        returnTask?.cancel()
+        guard !inside, flipped else { return }
+        returnTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, flipped else { return }
+            withAnimation(.easeInOut(duration: 0.48)) { activeID = nil }
         }
     }
 
     var body: some View {
         VStack(spacing: 7) {
             ZStack {
-                Button(action: filter) {
+                Button(action: toggleFlip) {
                     ZStack {
                         Circle().fill(.quaternary)
                         Text(String(name.prefix(1))).font(.title2.bold())
@@ -7510,7 +7704,7 @@ private struct CastTile: View {
                             }
                         }
                     }
-                }.buttonStyle(.plain).accessibilityLabel("Filter library by \(name)")
+                }.buttonStyle(.plain).accessibilityLabel("Show options for \(name)")
                     .opacity(flipped ? 0 : 1).allowsHitTesting(!flipped).accessibilityHidden(flipped)
 
                 VStack(spacing: 0) {
@@ -7539,9 +7733,9 @@ private struct CastTile: View {
             .frame(width: 88, height: 88)
             .clipShape(Circle())
             .rotation3DEffect(.degrees(flipped ? 180 : 0), axis: (x: 0, y: 1, z: 0))
-            .onAppear { pointerAtAppearance = NSEvent.mouseLocation }
-            .onDisappear { flipTask?.cancel() }
-            .onHover(perform: handleHover)
+            .contentShape(Circle())
+            .onHover(perform: pointerChanged)
+            .onDisappear { returnTask?.cancel() }
             .contextMenu {
                 Link("Find on IMDb", destination: search("www.imdb.com", path: "/find/", key: "q"))
                 Link("Find on TMDB", destination: search("www.themoviedb.org", path: "/search/person", key: "query"))
@@ -7568,6 +7762,23 @@ private struct CastRowHover: ViewModifier {
                 if inside { hoveredRow = row }
                 else if hoveredRow == row { hoveredRow = nil }
             }
+    }
+}
+
+private struct ShelfEdgeMask: View {
+    let width: CGFloat
+
+    var body: some View {
+        GeometryReader { geometry in
+            let fade = min(width, geometry.size.width / 2)
+            HStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: fade)
+                Rectangle().fill(.black)
+                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: fade)
+            }
+        }
     }
 }
 
@@ -7603,21 +7814,8 @@ private struct FadedHorizontalScroll<Content: View>: View {
         .contentMargins(.horizontal, inset, for: .scrollContent)
         .overlay(alignment: .leading) { edge }
         .overlay(alignment: .trailing) { edge.scaleEffect(x: -1, y: 1) }
-        .mask { edgeMask }
+        .mask { ShelfEdgeMask(width: width) }
         .background { HorizontalShelfSwipeRegion().allowsHitTesting(false) }
-    }
-
-    private var edgeMask: some View {
-        GeometryReader { geometry in
-            let fade = min(width, geometry.size.width / 2)
-            HStack(spacing: 0) {
-                LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
-                    .frame(width: fade)
-                Rectangle().fill(.black)
-                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                    .frame(width: fade)
-            }
-        }
     }
 
     private var edge: some View {
@@ -7645,6 +7843,75 @@ private struct FadedHorizontalScroll<Content: View>: View {
     }
 }
 
+private enum EpisodeCache {
+    @MainActor static var seasons: [String: [Int: EpisodeDetails]] = [:]
+    @MainActor static let stills = NSCache<NSURL, NSImage>()
+
+    static func file(_ key: String, _ name: String) -> URL {
+        cache.appendingPathComponent("episode-ui-" + key).appendingPathComponent(name)
+    }
+
+    static func scores(_ file: URL) -> [AudienceScore] {
+        (try? JSONDecoder().decode([AudienceScore].self, from: Data(contentsOf: file))) ?? []
+    }
+
+    static func save(_ data: Data, to file: URL) {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: file, options: .atomic)
+    }
+
+    static func merge(_ new: [AudienceScore], at file: URL) -> [AudienceScore] {
+        let old = scores(file)
+        let merged = [AudienceScore.Source.trakt, .imdb, .tmdb].compactMap { source in
+            new.first { $0.source == source } ?? old.first { $0.source == source }
+        }
+        if !new.isEmpty, let data = try? JSONEncoder().encode(merged) { save(data, to: file) }
+        return merged
+    }
+}
+
+private struct EpisodeStill: View {
+    let key: String
+    let path: String
+    @State private var image: NSImage?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let file = EpisodeCache.file(key, "still-" + URL(fileURLWithPath: path).lastPathComponent)
+        let visible = image ?? EpisodeCache.stills.object(forKey: file as NSURL)
+        ZStack {
+            if let visible {
+                Image(nsImage: visible).resizable().scaledToFill().transition(.opacity)
+            }
+        }
+        .task(id: file) {
+            if let visible {
+                image = visible
+                return
+            }
+            guard let request = ArtworkRequests.request(path, size: "w300") else { return }
+            let cached = await Task.detached(priority: .userInitiated) { try? Data(contentsOf: file) }.value
+            guard !Task.isCancelled else { return }
+            let still: NSImage
+            if let cached, let decoded = NSImage(data: cached) {
+                still = decoded
+            } else {
+                guard let (data, response) = try? await ArtworkRequests.session.data(for: request),
+                      !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200,
+                      let decoded = NSImage(data: data) else { return }
+                EpisodeCache.save(data, to: file)
+                still = decoded
+            }
+            EpisodeCache.stills.setObject(still, forKey: file as NSURL)
+            if cached != nil {
+                image = still
+            } else {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) { image = still }
+            }
+        }
+    }
+}
+
 private struct EpisodeShelf: View {
     @ObservedObject var library: Library
     let episodes: [Film]
@@ -7652,11 +7919,15 @@ private struct EpisodeShelf: View {
     let selectedSeason: Int
     let details: [Int: EpisodeDetails]
     let loading: Bool
-    let selectedEpisodeID: String
+    let selectedEpisodeID: String?
+    let targetID: String
+    let skipWarning: String?
     let show: Film
     let showMatch: Match?
     @State private var seasonRatingOpen = false
-    @State private var seasonAudience: [AudienceScore] = []
+    @State private var expandedScoreID: String?
+    @State private var seasonAudience: (file: URL, scores: [AudienceScore])?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let seasonScore: AudienceScore?
     let showID: Int?
     let episodeScore: AudienceScore?
@@ -7680,6 +7951,7 @@ private struct EpisodeShelf: View {
 
     var body: some View {
         let current = episodes.filter { ($0.season ?? 1) == selectedSeason }
+        let file = EpisodeCache.file(current.first?.key ?? show.key, "season-\(showID ?? 0)-\(selectedSeason).json")
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 Menu {
@@ -7707,7 +7979,7 @@ private struct EpisodeShelf: View {
                 .menuIndicator(.hidden)
                 .tint(nil)
                 .fixedSize()
-                let visibleScores = seasonAudience.isEmpty ? [seasonScore].compactMap { $0 } : seasonAudience
+                let visibleScores = seasonAudience?.file == file ? seasonAudience?.scores ?? [] : [seasonScore].compactMap { $0 }
                 if !visibleScores.isEmpty {
                     HStack(spacing: 9) {
                         ForEach(visibleScores, id: \.source) { AudienceRatingBadge(score: $0) }
@@ -7734,12 +8006,19 @@ private struct EpisodeShelf: View {
                 if loading { MavloLoader(size: 18) }
             }.padding(.horizontal, 40)
 
-            FadedHorizontalScroll(inset: 40, initialID: current.first { $0.id == selectedEpisodeID }?.id ?? current.first?.id) {
+            FadedHorizontalScroll(inset: 40, initialID: current.first { $0.id == targetID }?.id ?? current.first?.id) {
                 LazyHStack(alignment: .top, spacing: 18) {
                     ForEach(current) { ep in
                         EpisodeTile(library: library, episode: ep, details: details[ep.episode ?? 0],
-                                    selected: ep.id == selectedEpisodeID,
-                                    score: ep.id == selectedEpisodeID ? episodeScore : nil, showID: showID,
+                                    allowFallback: !loading, selected: ep.id == selectedEpisodeID,
+                                    skipWarning: ep.id == selectedEpisodeID ? skipWarning : nil,
+                                    score: ep.id == targetID ? episodeScore : nil, showID: showID,
+                                    expandedEpisodeScores: Binding(
+                                        get: { expandedScoreID == ep.id },
+                                        set: { open in
+                                            if open { expandedScoreID = ep.id }
+                                            else if expandedScoreID == ep.id { expandedScoreID = nil }
+                                        }),
                                     showMatch: showMatch, select: select, delete: delete)
                             .id(ep.id)
                     }
@@ -7748,12 +8027,25 @@ private struct EpisodeShelf: View {
                 .padding(.vertical, 2)
             }
             .id(selectedSeason)
+            .onChange(of: selectedSeason) { expandedScoreID = nil }
+            .onChange(of: selectedEpisodeID) { expandedScoreID = nil }
         }
-        .task(id: "\(showID ?? 0)-\(selectedSeason)-\(details.count)") {
-            seasonAudience = []
+        .task(id: "\(file.path)-\(details.count)") {
+            let cached = EpisodeCache.scores(file)
+            if !cached.isEmpty { seasonAudience = (file, cached) }
             let loaded = await allSeasonRatings(episode: current.first)
-            if !Task.isCancelled { seasonAudience = loaded }
+            guard !Task.isCancelled, !loaded.isEmpty else { return }
+            let merged = EpisodeCache.merge(loaded, at: file)
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { seasonAudience = (file, merged) }
         }
+    }
+}
+
+private struct SelectedCardFrame: PreferenceKey {
+    static let defaultValue = CGRect.zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let frame = nextValue()
+        if !frame.isEmpty { value = frame }
     }
 }
 
@@ -7762,13 +8054,20 @@ private struct EpisodeTile: View {
     @ObservedObject var library: Library
     let episode: Film
     let details: EpisodeDetails?
+    let allowFallback: Bool
     let selected: Bool
+    let skipWarning: String?
     let score: AudienceScore?
     let showID: Int?
-    @State private var fetchedScore: AudienceScore?
-    @State private var expandedEpisodeScores = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var scoreFile: URL {
+        EpisodeCache.file(episode.key, "ratings-\(showID ?? episode.remoteTMDBID ?? 0)-\(episode.season ?? 1)-\(episode.episode ?? 0).json")
+    }
+    @State private var loadedScores: (file: URL, scores: [AudienceScore])?
+    private var episodeAudience: [AudienceScore] { loadedScores?.file == scoreFile ? loadedScores?.scores ?? [] : [] }
+    private var fetchedScore: AudienceScore? { episodeAudience.first { $0.source != .tmdb } }
+    @Binding var expandedEpisodeScores: Bool
     @State private var episodeRatingOpen = false
-    @State private var episodeAudience: [AudienceScore] = []
     let showMatch: Match?
     let select: (Film) -> Void
     let delete: (Film) -> Void
@@ -7776,7 +8075,6 @@ private struct EpisodeTile: View {
     private var progress: Double { library.progress[episode.id] ?? 0 }
 
     private func openEpisodeRating() {
-        select(episode)
         episodeRatingOpen = true
     }
 
@@ -7790,7 +8088,10 @@ private struct EpisodeTile: View {
         if let value = details?.vote_average, value > 0 {
             values.append(AudienceScore(source: .tmdb, value: value))
         }
-        return values
+        guard !Task.isCancelled else { return values }
+        let merged = EpisodeCache.merge(values, at: scoreFile)
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { loadedScores = (scoreFile, merged) }
+        return merged
     }
 
     @ViewBuilder private var actions: some View {
@@ -7815,18 +8116,26 @@ private struct EpisodeTile: View {
             Button("Reveal in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([episode.url]) }
         }
         Divider()
-        Button(role: .destructive) { delete(episode) } label: {
+        Button(role: .destructive) {
+            if !episode.isRemote, !reduceMotion {
+                let renderer = ImageRenderer(content: episodeCard.overlay(alignment: .bottom) { episodeTitleAndSummary })
+                renderer.scale = 2
+                TrashAnchor.prepare(episode.id, image: renderer.cgImage)
+            }
+            delete(episode)
+        } label: {
             Label(episode.isRemote ? "Hide from Library…" : "Move Episode to Trash…", systemImage: "trash")
         }
     }
 
     private var artwork: some View {
-        Art(film: episode, remote: nil, wide: true)
+        Color.white.opacity(0.055)
             .overlay {
-                if let still = details?.still_path, let request = ArtworkRequests.request(still, size: "w300") {
-                    AsyncImage(request: request) { phase in
-                        if let image = phase.image { image.resizable().scaledToFill() }
-                    }
+                if let still = details?.still_path, !still.isEmpty {
+                    EpisodeStill(key: episode.key, path: still)
+                        .id(episode.key + ":" + still)
+                } else if details != nil || allowFallback {
+                    Art(film: episode, remote: nil, wide: true)
                 }
             }
     }
@@ -7903,7 +8212,7 @@ private struct EpisodeTile: View {
                     .shadow(color: .black.opacity(0.8), radius: 3)
                     .allowsHitTesting(false)
                 Spacer(minLength: 0)
-                episodeRatingSlot
+                episodeRatingSlot.frame(minWidth: 58, alignment: .trailing)
             }
             .frame(minHeight: 34)
 
@@ -7926,9 +8235,9 @@ private struct EpisodeTile: View {
         if watched {
             let value = library.personalRating(for: episode)
             Button { openEpisodeRating() } label: {
-                PersonalRatingLabel(value: value)
-                    .padding(.horizontal, value > 0 ? 10 : 0)
-                    .frame(minWidth: value > 0 ? 52 : 34, minHeight: 34)
+                PersonalRatingLabel(value: value, size: .episode)
+                    .padding(.horizontal, value > 0 ? 9 : 0)
+                    .frame(minWidth: value > 0 ? 56 : 34, minHeight: value > 0 ? 30 : 34)
                     .glassEffect(.regular.interactive(), in: Capsule())
             }
             .buttonStyle(.plain)
@@ -7936,7 +8245,7 @@ private struct EpisodeTile: View {
             .popover(isPresented: $episodeRatingOpen) {
                 RatingPopover(library: library, film: episode, match: showMatch,
                               isPresented: $episodeRatingOpen, audience: episodeAudience)
-                    .task { episodeAudience = await allEpisodeRatings() }
+                    .task { _ = await allEpisodeRatings() }
             }
         } else if let audience = score ?? fetchedScore {
             // The collapsed label sets the row's width. The panel grows above it.
@@ -7998,54 +8307,102 @@ private struct EpisodeTile: View {
         .accessibilityValue(watched ? "Watched" : "Unwatched")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityHint(selected ? "Play this episode" : "Select this episode")
+        .overlay(alignment: .top) {
+            if selected {
+                // Keep playback in the still, above even a three-line synopsis and progress bar.
+                VStack(spacing: 5) {
+                    Button {
+                        library.play(episode, restart: watched)
+                    } label: {
+                        Image(systemName: watched ? "arrow.counterclockwise" : "play.fill")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 54, height: 54)
+                            .contentShape(Circle())
+                            .glassEffect(.clear.interactive(), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel((watched ? "Rewatch " : progress > 0 ? "Resume " : "Play ") + episode.label)
+                    if let skipWarning, !expandedEpisodeScores {
+                        Text(skipWarning)
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 7)
+                            .frame(height: 18)
+                            .background(.black.opacity(0.46), in: Capsule())
+                            .allowsHitTesting(false)
+                    }
+                }
+                .padding(.top, 47)
+                .transition(.opacity)
+            }
+        }
         .overlay(alignment: .topLeading) {
+            Text("E\(episode.episode ?? 0)").font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10).frame(height: 30)
+                .glassEffect(.regular.tint(.black.opacity(0.35)), in: Capsule())
+                .padding(9).allowsHitTesting(false)
+        }
+        .overlay(alignment: .topTrailing) {
             HStack(spacing: 7) {
-                Text("E\(episode.episode ?? 0)").font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10).frame(height: 30)
-                    .glassEffect(.regular.tint(.black.opacity(0.35)), in: Capsule())
                 if watched {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(.black)
                         .frame(width: 30, height: 30)
                         .glassEffect(.regular.tint(.white.opacity(0.72)), in: Circle())
+                        .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 } else if let runtime = details?.runtime, runtime > 0 {
                     Text("\(runtime)m")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary)
                         .padding(2).frame(width: 30, height: 30)
                         .glassEffect(.regular, in: Circle())
+                        .allowsHitTesting(false)
                         .accessibilityLabel("\(runtime) minutes")
                 }
+                Menu { actions } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Circle())
+                        .glassEffect(.regular.interactive(), in: Circle())
+                }
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
+                .buttonStyle(.plain)
+                .tint(nil)
+                .accessibilityLabel("Actions for \(episode.label)")
+                .help(watched ? "Watched · Episode options" : "Episode options")
             }
-            .padding(9).allowsHitTesting(false)
-        }
-        .overlay(alignment: .topTrailing) {
-            Menu { actions } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white).frame(width: 30, height: 30)
-                    .contentShape(Circle())
-
-            }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .frame(width: 30, height: 30)
-            .glassEffect(.regular.interactive(), in: Circle())
-            .accessibilityLabel("Actions for \(episode.label)")
-            .help(watched ? "Watched · Episode options" : "Episode options")
             .padding(9)
         }
+        .background(TrashAnchor(id: episode.id).frame(width: 308, height: 243))
         .overlay(alignment: .bottom) { episodeTitleAndSummary }
+        .background {
+            if selected {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: SelectedCardFrame.self, value: proxy.frame(in: .named("episodeDetail")))
+                }
+            }
+        }
         .task(id: "\(episode.id)-\(showID ?? 0)-\(watched)") {
-            fetchedScore = nil
+            let file = scoreFile
+            let cached = EpisodeCache.scores(file)
+            if !cached.isEmpty { loadedScores = (file, cached) }
             guard !watched, let id = showID ?? episode.remoteTMDBID, let number = episode.episode else { return }
             let result = await RatingLookup.audienceScores(showID: id, season: episode.season ?? 1,
                                                           episode: number, includeSeason: false)
-            if !Task.isCancelled { fetchedScore = result.episode }
+            guard !Task.isCancelled, let primary = result.episode else { return }
+            let merged = EpisodeCache.merge([primary], at: file)
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { loadedScores = (file, merged) }
         }
         .contextMenu { actions }
     }

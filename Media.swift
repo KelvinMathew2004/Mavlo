@@ -4,8 +4,12 @@ import CryptoKit
 let defaults = UserDefaults.standard
 
 func bundledToolPath(_ name: String) -> String {
+    let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/\(name)").path
+    if Bundle.main.url(forResource: "manifest", withExtension: "json", subdirectory: "DependencyNotices") != nil {
+        return bundled
+    }
     let candidates = [
-        Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/\(name)").path,
+        bundled,
         "/opt/homebrew/bin/\(name)",
         "/usr/local/bin/\(name)"
     ]
@@ -1336,6 +1340,41 @@ actor Artwork {
         let result = SeriesSummary(counts: counts, runtimeSeconds: runtime)
         try? JSONEncoder().encode(result).write(to: file, options: .atomic)
         return result
+    }
+
+    func tvCredits(showID: Int, season: Int, episode: Int?, file: URL, token: String) async -> [CastMember] {
+        struct Credits: Decodable {
+            struct Crew: Decodable {
+                let name: String
+                let job: String?
+                let profile_path: String?
+            }
+            let cast: [CastMember]?
+            let guest_stars: [CastMember]?
+            let crew: [Crew]?
+        }
+        if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([CastMember].self, from: data),
+           !saved.isEmpty { return saved }
+        let suffix = episode.map { "/episode/\($0)" } ?? ""
+        guard showID > 0, !token.isEmpty,
+              let url = URL(string: "https://api.themoviedb.org/3/tv/\(showID)/season/\(season)\(suffix)/credits") else { return [] }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let credits = try? JSONDecoder().decode(Credits.self, from: data),
+              !Task.isCancelled else { return [] }
+        var people = (credits.cast ?? []) + (credits.guest_stars ?? [])
+        guard !people.isEmpty else { return [] }
+        for member in credits.crew ?? [] {
+            guard let job = member.job, ["Director", "Writer", "Screenplay", "Teleplay", "Story", "Showrunner"].contains(job) else { continue }
+            people.append(CastMember(name: member.name, character: job, profile_path: member.profile_path))
+        }
+        if let encoded = try? JSONEncoder().encode(people) {
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? encoded.write(to: file, options: .atomic)
+        }
+        return people
     }
 
     func seasonEpisodes(showID: Int, season: Int, token: String) async -> [Int: EpisodeDetails] {

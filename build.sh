@@ -38,11 +38,14 @@ if [ "$identity" = "-" ]; then
 else
     codesign --force --options runtime --timestamp --sign "$identity" "$app/Helpers/mavlo-direct-stream"
 fi
-xcrun actool Mavlo.icon Ratings.xcassets --compile "$app/Resources" --app-icon Mavlo --platform macosx --minimum-deployment-target 27.0 --target-device mac --output-partial-info-plist "$stage/icon.plist"
+xcrun actool "$PWD/Mavlo.icon" "$PWD/Ratings.xcassets" --compile "$app/Resources" --app-icon Mavlo --platform macosx --minimum-deployment-target 27.0 --target-device mac --output-partial-info-plist "$stage/icon.plist"
+xcrun -sdk macosx metal -c ShelfEdge.metal -o "$stage/ShelfEdge.air"
+xcrun -sdk macosx metallib "$stage/ShelfEdge.air" -o "$app/Resources/default.metallib"
 clang -fobjc-arc -DGL_SILENCE_DEPRECATION -I"$source_dir/include" -c MovieView.m -o "$stage/MovieView.o"
-swiftc -swift-version 5 -enable-bare-slash-regex -module-cache-path "$CLANG_MODULE_CACHE_PATH" -parse-as-library *.swift \
-    -import-objc-header MovieView.h "$stage/MovieView.o" -framework OpenGL -L"$source_dir/build" -lmpv \
+swiftc -j 5 -swift-version 5 -enable-bare-slash-regex -module-cache-path "$CLANG_MODULE_CACHE_PATH" -parse-as-library *.swift \
+    -import-objc-header MovieView.h "$stage/MovieView.o" -framework OpenGL -framework MetalFX -L"$source_dir/build" -lmpv \
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks -o "$app/MacOS/Mavlo"
+cp LICENSE LICENSE-Mavlo.txt "$app/Resources/"
 cp -R ambient "$app/Resources/"
 cat > "$app/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -96,9 +99,8 @@ from pathlib import Path
 
 repo = Path(sys.argv[1])
 app_contents = Path(sys.argv[2])
-ent = {
-    "com.apple.security.cs.allow-jit": True,
-    "com.apple.security.cs.allow-unsigned-executable-memory": True,
+# Loose development builds link unsigned Homebrew dependencies.
+ent = {} if os.environ.get("MAVLO_STANDALONE") == "1" else {
     "com.apple.security.cs.disable-library-validation": True,
 }
 profiles = sorted(glob.glob(str(repo / "*.provisionprofile")))

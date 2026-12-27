@@ -25,7 +25,7 @@ xcrun clang -fobjc-arc -DGL_SILENCE_DEPRECATION -I"$mpv_dir/include" -c MovieVie
 # Compile the real application clients without launching the application.
 swiftc -swift-version 5 -enable-bare-slash-regex -parse-as-library -D MAVLO_SERVER_COMPATIBILITY_TESTS \
     -module-cache-path "${CLANG_MODULE_CACHE_PATH:-$tmp/modules}" ./*.swift Tests/ServerCompatibilityTests.swift \
-    -import-objc-header MovieView.h "$tmp/MovieView.o" -framework OpenGL -L"$mpv_dir/build" -lmpv \
+    -import-objc-header MovieView.h "$tmp/MovieView.o" -framework OpenGL -framework MetalFX -L"$mpv_dir/build" -lmpv \
     -Xlinker -rpath -Xlinker "$mpv_dir/build" -o "$tmp/checks"
 
 python3 Tests/ServerCompatibilityFixture.py "$tmp/endpoint" &

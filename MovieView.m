@@ -25,25 +25,7 @@ static void *lookupGLProc(void *ctx, const char *name) {
     return dlsym(RTLD_DEFAULT, name);
 }
 
-// Runtime protocols for Apple Silicon MetalFX (loaded dynamically via dlopen so no extra linker flags are needed).
-@protocol DefuseMTLFXSpatialScalerDescriptor <NSObject>
-@property (nonatomic) NSUInteger inputWidth;
-@property (nonatomic) NSUInteger inputHeight;
-@property (nonatomic) NSUInteger outputWidth;
-@property (nonatomic) NSUInteger outputHeight;
-@property (nonatomic) MTLPixelFormat colorTextureFormat;
-@property (nonatomic) MTLPixelFormat outputTextureFormat;
-@property (nonatomic) NSInteger colorProcessingMode;
-- (nullable id)newSpatialScalerWithDevice:(id<MTLDevice>)device;
-@end
-
-@protocol DefuseMTLFXSpatialScaler <NSObject>
-@property (nonatomic, retain, nullable) id<MTLTexture> colorTexture;
-@property (nonatomic, retain, nullable) id<MTLTexture> outputTexture;
-@property (nonatomic) NSUInteger inputContentWidth;
-@property (nonatomic) NSUInteger inputContentHeight;
-- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
-@end
+#import <MetalFX/MetalFX.h>
 
 @interface MovieView ()
 - (void)scheduleRender;
@@ -358,7 +340,7 @@ static NSString *const kMetalShadersSource =
     BOOL metalFXEnabled;
     int videoSourceWidth;
     int videoSourceHeight;
-    id<DefuseMTLFXSpatialScaler> spatialScaler;
+    id<MTLFXSpatialScaler> spatialScaler;
     id<MTLTexture> metalFXOutTex;
     int metalFXInW;
     int metalFXInH;
@@ -721,10 +703,8 @@ static NSString *const kMetalShadersSource =
     ambientHistA = [self makeBlurTextureWidth:192 height:108];
     ambientHistB = [self makeBlurTextureWidth:192 height:108];
 
-    void *mfxHandle = dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY);
-    if (mfxHandle && NSClassFromString(@"MTLFXSpatialScalerDescriptor") != Nil) {
-        metalFXAvailable = YES;
-    }
+    metalFXAvailable = [MTLFXSpatialScalerDescriptor supportsDevice:metalDevice];
+
 }
 
 - (void)setMetalFXEnabled:(BOOL)enabled sourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight {
@@ -753,20 +733,15 @@ static NSString *const kMetalShadersSource =
         return YES;
     }
 
-    Class descCls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
-    if (!descCls) return NO;
-
-    id<DefuseMTLFXSpatialScalerDescriptor> desc = [[descCls alloc] init];
+    MTLFXSpatialScalerDescriptor *desc = [MTLFXSpatialScalerDescriptor new];
     desc.inputWidth = (NSUInteger)inW;
     desc.inputHeight = (NSUInteger)inH;
     desc.outputWidth = (NSUInteger)outW;
     desc.outputHeight = (NSUInteger)outH;
     desc.colorTextureFormat = MTLPixelFormatRGBA16Float;
     desc.outputTextureFormat = MTLPixelFormatRGBA16Float;
-    // 2 = MTLFXSpatialScalerColorProcessingModeHDR, 0 = MTLFXSpatialScalerColorProcessingModePerceptual
-    desc.colorProcessingMode = isHDR ? 2 : 0;
-
-    id scalerObj = [desc newSpatialScalerWithDevice:metalDevice];
+    desc.colorProcessingMode = isHDR ? MTLFXSpatialScalerColorProcessingModeHDR : MTLFXSpatialScalerColorProcessingModePerceptual;
+    id<MTLFXSpatialScaler> scalerObj = [desc newSpatialScalerWithDevice:metalDevice];
     if (!scalerObj) {
         spatialScaler = nil;
         metalFXOutTex = nil;
@@ -786,7 +761,7 @@ static NSString *const kMetalShadersSource =
         return NO;
     }
 
-    spatialScaler = (id<DefuseMTLFXSpatialScaler>)scalerObj;
+    spatialScaler = scalerObj;
     metalFXOutTex = outTex;
     metalFXInW = inW;
     metalFXInH = inH;

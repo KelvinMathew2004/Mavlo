@@ -3896,6 +3896,7 @@ actor TraktHistorySync {
         var rating: Int?
         var updatedAt: TimeInterval
         var watchedAt: TimeInterval? = nil
+        var ratedAt: TimeInterval? = nil
     }
 
     struct Snapshot: Sendable {
@@ -4039,8 +4040,9 @@ actor TraktHistorySync {
             cur.watched = true
             cur.watchedAt = max(cur.watchedAt ?? 0, incoming.watchedAt ?? incoming.updatedAt)
         }
-        if let r = incoming.rating, (cur.rating == nil || incoming.updatedAt >= cur.updatedAt) {
+        if let r = incoming.rating, (cur.rating == nil || (incoming.ratedAt ?? 0) >= (cur.ratedAt ?? 0)) {
             cur.rating = r
+            cur.ratedAt = incoming.ratedAt
         }
         cur.updatedAt = max(cur.updatedAt, incoming.updatedAt)
         return cur
@@ -4162,14 +4164,14 @@ actor TraktHistorySync {
         for item in movieRatings {
             guard let r = item.rating, r > 0 else { continue }
             let ts = Self.parseDate(item.rated_at)
-            recordMovie(item.movie, entry: Entry(progress: nil, watched: false, rating: r, updatedAt: ts))
+            recordMovie(item.movie, entry: Entry(progress: nil, watched: false, rating: r, updatedAt: ts, ratedAt: ts))
         }
 
         for item in epRatings {
             guard let r = item.rating, r > 0, let ep = item.episode else { continue }
             let ts = Self.parseDate(item.rated_at)
             recordEpisode(show: item.show, season: ep.season, episode: ep.number,
-                          entry: Entry(progress: nil, watched: false, rating: r, updatedAt: ts))
+                          entry: Entry(progress: nil, watched: false, rating: r, updatedAt: ts, ratedAt: ts))
         }
 
         return snap.isEmpty && !snap.moviesComplete && !snap.episodesComplete ? nil : snap

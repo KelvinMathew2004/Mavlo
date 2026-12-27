@@ -34,6 +34,8 @@ def verify_linkage(app):
             if not match:
                 continue
             reference = match[1]
+            if "/PrivateFrameworks/" in reference:
+                raise ValueError(f"{binary.name} links a private framework: {reference}")
             if reference.startswith(SYSTEM_PREFIXES):
                 continue
             if reference.startswith("@loader_path/"):

@@ -79,7 +79,7 @@ struct LibraryBackup: Codable {
         "hdrBrightness", "audioMode", "headphoneSpatialMode", "remoteStreamQuality",
         "audioLanguage", "language", "subPlacementMode", "subFontDesign", "subColorPreset",
         "trackpadHorizontalAction", "trackpadVerticalAction", "trackpadPinchAction",
-        "playbackDoubleClickAction", "libraryBackSwipe"
+        "playbackDoubleClickAction", "libraryBackSwipe", "mavloAccentChoice", "playbackHUDMode"
     ]
     private static let numbers: [String: ClosedRange<Double>] = [
         "size": 8...150, "ambientBrightness": 0...2, "ambientSpread": 0...2,
@@ -194,6 +194,37 @@ struct LibraryBackup: Codable {
                 return backupTime > currentTime || (backupTime == currentTime && existing[key] == nil)
             }
             return existing[key] == nil && (watch.field == "rating" || currentTime == 0)
+        }
+    }
+}
+
+extension LibraryBackup {
+    // Only global controls. Exclude accounts, profile data, media paths and history.
+    private static let preferenceKeys = flags.union(texts).union(numbers.keys)
+        .union(["playbackHUDLayout", "playbackShortcutOverrides"])
+    private static var preferenceFile: URL {
+        URL.applicationSupportDirectory.appending(path: "Mavlo/Preferences.json")
+    }
+
+    static func savePreferences(store: UserDefaults = .standard, file: URL? = nil) {
+        let url = file ?? preferenceFile
+        var values = [String: Value]()
+        for key in preferenceKeys {
+            if let raw = store.object(forKey: key), let value = Value(stored: raw), accepts(value, for: key) {
+                values[key] = value
+            }
+        }
+        guard !values.isEmpty, let data = try? JSONEncoder().encode(values) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func recoverPreferences(store: UserDefaults = .standard, file: URL? = nil) {
+        guard !preferenceKeys.contains(where: { store.object(forKey: $0) != nil }),
+              let data = try? Data(contentsOf: file ?? preferenceFile),
+              let values = try? JSONDecoder().decode([String: Value].self, from: data) else { return }
+        for (key, value) in values where preferenceKeys.contains(key) && accepts(value, for: key) {
+            store.set(value.stored, forKey: key)
         }
     }
 }

@@ -26,3 +26,7 @@ Optional TMDB, OMDb and Trakt integrations are available in Settings → Account
 Features in development may be ahead of the available release. Dolby and casting capabilities depend on the source and connected hardware.
 
 Powered by [mpv](https://github.com/mpv-player/mpv), [FFmpeg](https://ffmpeg.org/), [libass](https://github.com/libass/libass) and [libplacebo](https://code.videolan.org/videolan/libplacebo). This product uses the TMDB API but is not endorsed or certified by TMDB. Provider trademarks and logos belong to their respective owners.
+
+## License
+
+Original Mavlo code owned by Kelvin Mathew is available under [GPL-3.0-or-later](LICENSE). See [licensing notes](LICENSE-Mavlo.txt) for scope and third-party materials.

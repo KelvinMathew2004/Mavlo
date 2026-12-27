@@ -17,7 +17,7 @@ open Mavlo.app
 `build.sh` clones a [pinned mpv revision](https://github.com/mpv-player/mpv/tree/412645e6e2cec228d6f3360e0e88f1f6bcdeddb1), applies [`hdmi.patch`](hdmi.patch), and compiles `libmpv.2.dylib`.
 
 - **Local unsigned build:** `MAVLO_SIGNING_IDENTITY="-" bash build.sh`
-- **Build standalone `.dmg` (Developer ID + optional Notarization):**
+- **Build standalone `.dmg` (Developer ID + required notarization):**
 
 ```sh
 # One-time Apple Notary Service keychain setup:
@@ -29,6 +29,8 @@ MAVLO_NOTARY_PROFILE=mavlo-notary ./release_dmg.sh 1.0.0
 ```
 
 ---
+
+Signed releases are staged until signature, relocation, notarization, stapling and Gatekeeper checks pass. Use `MAVLO_RELEASE_IDENTITY=- bash release_dmg.sh 1.2.1` only for a local test image.
 
 ## Regression checks
 

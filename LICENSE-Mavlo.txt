@@ -1,0 +1,10 @@
+Mavlo 1.2.1
+Copyright 2026 Kelvin Mathew
+
+Original Mavlo source code owned by Kelvin Mathew is distributed under
+the GNU General Public License, version 3 or (at your option) any later
+version, without warranty. See LICENSE for the full terms.
+Third-party materials remain under their respective licenses.
+See DependencyNotices and DirectStreamNotices in the app resources.
+Source and build inputs for this release are available at
+https://github.com/KelvinMathew2004/Mavlo/releases/tag/v1.2.1

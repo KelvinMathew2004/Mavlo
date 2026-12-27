@@ -3,6 +3,28 @@ import Foundation
 @main
 struct LibraryBackupTests {
     static func main() throws {
+        let suite = "MavloBackupTests." + UUID().uuidString
+        let store = UserDefaults(suiteName: suite)!
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            store.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: file)
+        }
+        store.set("eng,spa", forKey: "audioLanguage")
+        store.set("native", forKey: "playbackHUDMode")
+        store.set(false, forKey: "autoPiPOnBackground")
+        store.set("secret", forKey: "apiKey")
+        LibraryBackup.savePreferences(store: store, file: file)
+        store.removePersistentDomain(forName: suite)
+        LibraryBackup.recoverPreferences(store: store, file: file)
+        precondition(store.string(forKey: "audioLanguage") == "eng,spa")
+        precondition(store.string(forKey: "playbackHUDMode") == "native")
+        precondition(store.object(forKey: "autoPiPOnBackground") as? Bool == false)
+        precondition(store.object(forKey: "apiKey") == nil)
+        store.set("auto", forKey: "audioLanguage")
+        LibraryBackup.recoverPreferences(store: store, file: file)
+        precondition(store.string(forKey: "audioLanguage") == "auto")
+
         let hash = String(repeating: "a", count: 64)
         let resume = "resume." + hash
         let time = "lastWatched." + hash

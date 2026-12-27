@@ -1427,10 +1427,15 @@ final class PiPController: NSObject {
         guard usingSystemAVPiP, active, let host = hostView?.pipLayerHost else { return }
         let candidates = visiblePiPWindows()
         let window: PiPWindow?
-        if let id = viewportWindowID {
-            window = candidates.first { $0.id == id }
-            // Once bound, never resize from a different application's floating window.
+        if let id = viewportWindowID, let bound = candidates.first(where: { $0.id == id }) {
+            window = bound
         } else {
+            // AVKit may replace its initial window. A stale ID also blocks render-size callbacks.
+            if let viewportResizeObserver {
+                NotificationCenter.default.removeObserver(viewportResizeObserver)
+                self.viewportResizeObserver = nil
+            }
+            viewportWindowID = nil
             let newWindows = candidates.filter { !windowsBeforePiP.contains($0.id) }
             let matching = newWindows.filter {
                 abs(log(Double($0.size.width / $0.size.height) / currentAspect)) < 0.35
@@ -11048,11 +11053,10 @@ struct Screening: View {
     @State private var lockedCueAt: Date = .distantPast
     @State private var lockedCueText = ""
     @State private var enteredViaAutoPiP = false
-    @State private var outOfViewSince: Date?
-    @State private var playbackWindowActiveSince: Date?
     @State private var fullScreenTransitioning = false
     @State private var playbackWindowIsFullScreen = false
-    @State private var suppressAutoPiPUntil: Date = .distantPast
+    @State private var autoPiPDismissed = false
+    @State private var backgroundSince: TimeInterval?
     @State private var autoPiPTask: Task<Void, Never>?
     @State private var translationConfig: TranslationSession.Configuration?
     @State private var pendingTranslationTarget = "en"
@@ -12036,11 +12040,12 @@ struct Screening: View {
             range: 0...100, trackHeight: 5, disabled: player.bitstream,
             accessibilityTitle: "Volume", accessibilityUnit: "%"
         )
+        .help(player.bitstream ? "Audio passthrough is active. Adjust volume on the receiver or choose PCM in Audio settings." : "Volume")
     }
 
     private var hudMuteButton: some View {
         Button { player.toggleMute() } label: {
-            hudSymbol(player.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            hudSymbol(player.bitstream ? "lock.fill" : (player.muted ? "speaker.slash.fill" : "speaker.wave.2.fill"))
                 .playbackTransportTarget()
         }
         .help(player.muted ? "Unmute" : "Mute")
@@ -12772,10 +12777,8 @@ struct Screening: View {
               !player.inDLNA,
               !player.pipTransitioning,
               !fullScreenTransitioning,
-              Date() >= suppressAutoPiPUntil,
               let win = player.mainWindow else {
-            outOfViewSince = nil
-            playbackWindowActiveSince = nil
+            backgroundSince = nil
             return
         }
 
@@ -12783,36 +12786,20 @@ struct Screening: View {
             && win.occlusionState.contains(.visible)
         let shouldEnterPiP = !NSApp.isActive || !windowInView
         let shouldReturnToWindow = NSApp.isActive && win.isKeyWindow && windowInView
-        if !player.inPiP {
-            playbackWindowActiveSince = nil
-            if !player.paused && shouldEnterPiP {
-                if let since = outOfViewSince {
-                    if Date().timeIntervalSince(since) >= 1.0 {
-                        outOfViewSince = nil
-                        enteredViaAutoPiP = true
-                        player.togglePiP()
-                    }
-                } else {
-                    outOfViewSince = Date()
-                }
-            } else {
-                outOfViewSince = nil
-            }
-        } else if enteredViaAutoPiP {
-            outOfViewSince = nil
-            if shouldReturnToWindow {
-                if let since = playbackWindowActiveSince {
-                    if Date().timeIntervalSince(since) >= 1.1 {
-                        enteredViaAutoPiP = false
-                        playbackWindowActiveSince = nil
-                        player.togglePiP()
-                    }
-                } else {
-                    playbackWindowActiveSince = Date()
-                }
-            } else {
-                playbackWindowActiveSince = nil
-            }
+        if !shouldEnterPiP { autoPiPDismissed = false }
+        if !player.inPiP && !player.paused && shouldEnterPiP && !autoPiPDismissed {
+            // Spaces can briefly report an occluded window on either side of fullscreen.
+            let now = ProcessInfo.processInfo.systemUptime
+            guard let since = backgroundSince else { backgroundSince = now; return }
+            guard now - since >= 0.45 else { return }
+            backgroundSince = nil
+            enteredViaAutoPiP = true
+            player.togglePiP()
+        } else {
+            backgroundSince = nil
+            guard player.inPiP && enteredViaAutoPiP && shouldReturnToWindow else { return }
+            enteredViaAutoPiP = false
+            player.togglePiP()
         }
     }
 
@@ -13491,7 +13478,7 @@ struct Screening: View {
                     }
                     .padding(24).padding(.top, 20)
                     if usesFloatingControls && player.ready {
-                        HStack(spacing: 24) {
+                        HStack(spacing: 36) {
                             hudSkipButton(.backTen, floating: true)
                             centerPlaybackButton
                             hudSkipButton(.forwardTen, floating: true)
@@ -13828,7 +13815,7 @@ struct Screening: View {
             if case .active(let point) = phase {
                 if let prev = lastCursor {
                     let moved = hypot(point.x - prev.x, point.y - prev.y)
-                    if moved > 4 { showHUD() }
+                    if moved > 4 || (!isHUDShown && moved > 0) { showHUD() }
                 }
                 lastCursor = point
             }
@@ -13840,9 +13827,7 @@ struct Screening: View {
         .onChange(of: player.inPiP) { _, active in
             if !active {
                 enteredViaAutoPiP = false
-                outOfViewSince = nil
-                playbackWindowActiveSince = nil
-                suppressAutoPiPUntil = Date().addingTimeInterval(2.5)
+                autoPiPDismissed = !NSApp.isActive || player.mainWindow?.occlusionState.contains(.visible) != true
             }
         }
         .onChange(of: player.subtitleText) { _, _ in
@@ -13899,32 +13884,32 @@ struct Screening: View {
         .onChange(of: volumeOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
         .onChange(of: ambientOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
         .onChange(of: chaptersOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { note in
+            guard let window = note.object as? NSWindow, window === (player.surface.window ?? player.mainWindow) else { return }
+            backgroundSince = nil
             fullScreenTransitioning = true
-            outOfViewSince = nil
-            suppressAutoPiPUntil = Date().addingTimeInterval(2.5)
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { note in
+            guard let window = note.object as? NSWindow, window === (player.surface.window ?? player.mainWindow) else { return }
+            backgroundSince = nil
             fullScreenTransitioning = true
-            outOfViewSince = nil
-            suppressAutoPiPUntil = Date().addingTimeInterval(2.5)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
             if let window = note.object as? NSWindow, window === (player.surface.window ?? player.mainWindow) {
                 playbackWindowIsFullScreen = true
             }
+            else { return }
+            backgroundSince = nil
             fullScreenTransitioning = false
-            outOfViewSince = nil
-            suppressAutoPiPUntil = Date().addingTimeInterval(1.5)
             player.updateDisplayEffects()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
             if let window = note.object as? NSWindow, window === (player.surface.window ?? player.mainWindow) {
                 playbackWindowIsFullScreen = false
             }
+            else { return }
+            backgroundSince = nil
             fullScreenTransitioning = false
-            outOfViewSince = nil
-            suppressAutoPiPUntil = Date().addingTimeInterval(1.5)
             player.updateDisplayEffects()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
@@ -13935,6 +13920,9 @@ struct Screening: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { _ in
             evaluateAutoPiP()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if note.object as? NSWindow === player.mainWindow { evaluateAutoPiP() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
             if note.object as? NSWindow === player.mainWindow {
@@ -13984,6 +13972,7 @@ struct Screening: View {
             }
             autoPiPTask?.cancel()
             autoPiPTask = nil
+            backgroundSince = nil
             hideTask?.cancel()
             countdownTask?.cancel()
             setCursorHidden(false)

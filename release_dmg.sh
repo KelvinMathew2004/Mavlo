@@ -9,10 +9,12 @@ DMG_OUT="$OUT_DIR/$DMG_NAME"
 SIGN_ID="${MAVLO_RELEASE_IDENTITY:-Developer ID Application}"
 
 if [ "$SIGN_ID" = "-" ]; then
+    DMG_OUT="$OUT_DIR/Mavlo-${VERSION}-LocalOnly.dmg"
     LIB_SIGN_FLAGS=(--force --sign "-")
     APP_SIGN_FLAGS=(--force --sign "-")
     echo "==> Building ad-hoc signed standalone DMG (no Apple Developer account used)."
 else
+    : "${MAVLO_NOTARY_PROFILE:?Signed releases require a notarytool keychain profile}"
     LIB_SIGN_FLAGS=(--force --options runtime --timestamp --sign "$SIGN_ID")
     APP_SIGN_FLAGS=(--force --options runtime --timestamp --sign "$SIGN_ID")
     if [ -f "$PWD/release.entitlements" ]; then
@@ -23,7 +25,7 @@ fi
 
 # 1. Build fresh Mavlo.app
 MPV_DIR=${MAVLO_MPV_DIR:-"$PWD/.build/mpv"}
-MAVLO_VERSION="$VERSION" MAVLO_SIGNING_IDENTITY="$SIGN_ID" bash build.sh
+MAVLO_STANDALONE=1 MAVLO_VERSION="$VERSION" MAVLO_SIGNING_IDENTITY="$SIGN_ID" bash build.sh
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -181,6 +183,8 @@ codesign --verify --deep --strict "$APP"
 echo "==> Signature check:"
 codesign -dv --verbose=2 "$APP" 2>&1 | grep -E "Identifier|Signature|Authority" || true
 
+python3 tools/verify_release_bundle.py "$APP"
+
 # 5. Create compressed drag-to-Applications DMG
 mkdir -p "$OUT_DIR"
 DMG_ROOT="$STAGE/dmg_root"
@@ -189,7 +193,8 @@ ditto --noextattr --norsrc "$APP" "$DMG_ROOT/Mavlo.app"
 codesign --verify --deep --strict "$DMG_ROOT/Mavlo.app"
 ln -s /Applications "$DMG_ROOT/Applications"
 
-rm -f "$DMG_OUT"
+FINAL_DMG="$DMG_OUT"
+DMG_OUT="$STAGE/$(basename "$FINAL_DMG")"
 hdiutil create -volname "Mavlo" -srcfolder "$DMG_ROOT" -ov -format UDZO -imagekey zlib-level=9 "$DMG_OUT"
 
 if [ "$SIGN_ID" != "-" ]; then
@@ -198,12 +203,16 @@ if [ "$SIGN_ID" != "-" ]; then
     codesign --verify --verbose=2 "$DMG_OUT"
 fi
 
-if [ -n "${MAVLO_NOTARY_PROFILE:-}" ] && [ "$SIGN_ID" != "-" ]; then
+if [ "$SIGN_ID" != "-" ]; then
     echo "==> Submitting DMG for Apple Notarization (profile: $MAVLO_NOTARY_PROFILE)..."
     xcrun notarytool submit "$DMG_OUT" --keychain-profile "$MAVLO_NOTARY_PROFILE" --wait
     xcrun stapler staple "$DMG_OUT"
     xcrun stapler validate "$DMG_OUT"
+    spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_OUT"
 fi
+hdiutil verify "$DMG_OUT"
+mv -f "$DMG_OUT" "$FINAL_DMG"
+DMG_OUT="$FINAL_DMG"
 
 echo ""
 echo "==> Ready: $DMG_OUT ($(du -h "$DMG_OUT" | cut -f1))"

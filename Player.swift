@@ -431,7 +431,7 @@ final class Library: ObservableObject {
                 if savedTS > 0 { defaults.set(savedTS, forKey: pKey("lastWatched.", film.key)) }
             }
         }
-        if defaults.integer(forKey: pKey("rating.", film.key)) == 0 {
+        if defaults.object(forKey: pKey("rating.", film.key)) == nil {
             let savedRating = defaults.integer(forKey: pKey("rating.", mid))
             if savedRating > 0 {
                 defaults.set(savedRating, forKey: pKey("rating.", film.key))
@@ -1637,9 +1637,11 @@ final class Library: ObservableObject {
             }
         }
 
-        if let r = entry.rating, r > 0 {
+        // A later playback timestamp must never revive an earlier rating.
+        let editedAt = max(resetAt, defaults.double(forKey: pKey("ratingEditedAt.", film.key)))
+        if let r = entry.rating, r > 0, editedAt == 0 || (entry.ratedAt ?? 0) > editedAt {
             let localRating = defaults.integer(forKey: pKey("rating.", film.key))
-            if localRating == 0 || entry.updatedAt > localTS + 5.0 {
+            if localRating == 0 || (entry.ratedAt ?? 0) > max(editedAt, localTS) {
                 defaults.set(r, forKey: pKey("rating.", film.key))
                 if selected == film { rating = r }
             }
@@ -1822,13 +1824,14 @@ final class Library: ObservableObject {
         let fm = FileManager.default
 
         for key in keySet {
-            for prefix in ["resume.", "duration.", "rating.", "watched.", "lastWatched.", "cloudUpdated.",
+            for prefix in ["resume.", "duration.", "rating.", "ratingEditedAt.", "watched.", "lastWatched.", "cloudUpdated.",
                            "audio.", "sub.", "subdelay.", "subdelaymap.", "subsynced.", "audiodelay.",
                            "subMode.", "subSize.", "subPosScreen.", "subPosPicture.", "subBackdrop.", "bookmarks."] {
                 defaults.removeObject(forKey: prefix + key)
             }
             try? fm.removeItem(at: cache.appendingPathComponent(key + ".jpg"))
             try? fm.removeItem(at: cache.appendingPathComponent(key + "-ratings.json"))
+            try? fm.removeItem(at: cache.appendingPathComponent("episode-ui-" + key))
             for ver in ["bars9-", "bars8-", "bars7-", "bars6-"] {
                 try? fm.removeItem(at: cache.appendingPathComponent("\(ver)\(key).json"))
             }
@@ -1917,7 +1920,8 @@ final class Library: ObservableObject {
         return "The file “\(target.lastPathComponent)” will move to your Mac’s Trash."
     }
 
-    func deleteFilms(_ targets: [Film]) {
+    func deleteFilms(_ targets: [Film], onTrash: (Set<String>) -> Void = { _ in }) {
+        var moved = Set<String>()
         guard !targets.isEmpty else { return }
         let fm = FileManager.default
         var trashed = [Film]()
@@ -1933,6 +1937,7 @@ final class Library: ObservableObject {
             if targetURL.isFileURL && fm.fileExists(atPath: targetURL.path) {
                 do {
                     try fm.trashItem(at: targetURL, resultingItemURL: nil)
+                    moved.insert(film.id)
                     trashed.append(film)
                 } catch {
                     message = "Could not move \"\(film.title)\" to Trash: \(error.localizedDescription)"
@@ -1942,6 +1947,7 @@ final class Library: ObservableObject {
             }
         }
 
+        if !moved.isEmpty { onTrash(moved) }
         defaults.set(hidden.sorted(), forKey: "hiddenServerTitles")
         films.removeAll { hidden.contains($0.id) }
         if let selected, hidden.contains(selected.id) { select(films.first) }
@@ -1957,6 +1963,12 @@ final class Library: ObservableObject {
     func resetProgress(for film: Film) {
         defaults.set(Date().timeIntervalSinceReferenceDate, forKey: pKey("watchResetAt.", film.key))
         trakt.cancelPendingCompletion(for: film)
+        let wasRated = personalRating(for: film) > 0
+        defaults.removeObject(forKey: pKey("rating.", film.key))
+        mirrorStateByMediaID(film, progress: nil, watched: nil, lastWatched: nil, rating: 0)
+        if selected == film { rating = 0 }
+        if completionRating?.id == film.id { completionRating = nil }
+        if !isGuestProfile { trakt.removeWatchHistory(for: film, match: info[film.id], clearRating: wasRated) }
         progress[film.id] = 0
         defaults.removeObject(forKey: pKey("resume.", film.key))
         defaults.removeObject(forKey: pKey("watched.", film.key))
@@ -2171,18 +2183,26 @@ final class Library: ObservableObject {
     }
 
     func rate(_ film: Film, _ value: Int) {
-        rating = value
-        if value <= 0 {
-            defaults.removeObject(forKey: pKey("rating.", film.key))
-            pushCloudState(for: film)
-            return
-        }
+        guard (0...10).contains(value) else { return }
+        let addWatch = value > 0 && !isWatched(film)
+        let now = Date().timeIntervalSinceReferenceDate
+        objectWillChange.send()
+        if selected == film { rating = value }
+        // Explicit zero distinguishes a clear from a file with no saved preference.
         defaults.set(value, forKey: pKey("rating.", film.key))
+        defaults.set(now, forKey: pKey("ratingEditedAt.", film.key))
         mirrorStateByMediaID(film, progress: nil, watched: nil, lastWatched: nil, rating: value)
-        if !isGuestProfile, trakt.connected {
-            if !isWatched(film) {
-                defaults.set(true, forKey: pKey("watched.", film.key))
-                trakt.send(film, info[film.id], event: "stop", progress: 100)
+        if addWatch {
+            progress[film.id] = 100
+            defaults.set(100.0, forKey: pKey("resume.", film.key))
+            defaults.set(true, forKey: pKey("watched.", film.key))
+            defaults.set(now, forKey: pKey("lastWatched.", film.key))
+            mirrorStateByMediaID(film, progress: 100, watched: true, lastWatched: now)
+            queueServerWatch(film, event: .watched, progress: 100)
+        }
+        if !isGuestProfile, !isPrivate(film), trakt.connected {
+            if addWatch && !trakt.hasPendingCompletion(for: film) {
+                trakt.send(film, info[film.id], event: "unknownWatch")
             }
             trakt.send(film, info[film.id], event: "rating", rating: value)
         }

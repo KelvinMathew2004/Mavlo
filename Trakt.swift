@@ -608,6 +608,55 @@ final class Trakt: ObservableObject {
         }
     }
 
+    func removeWatchHistory(for film: Film, match: Match?, clearRating: Bool = false) {
+        guard activeProfileID != "guest", connected, !client.isEmpty else { return }
+        guard let tmdbID = match?.id ?? (film.episode == nil ? film.remoteTMDBID : nil), tmdbID > 0 else {
+            watchStatus = "Unwatched in Mavlo. Trakt needs a metadata match."
+            return
+        }
+
+        var item: JSON = ["ids": ["tmdb": tmdbID]]
+        let body: JSON
+        if let episode = film.episode {
+            guard let season = film.season, season >= 0, episode > 0 else {
+                watchStatus = "Unwatched in Mavlo. Trakt needs a season and episode number."
+                return
+            }
+            item["seasons"] = [["number": season, "episodes": [["number": episode]]]]
+            body = ["shows": [item]]
+        } else {
+            body = ["movies": [item]]
+        }
+
+        let session = sessionID
+        let identifier = client
+        let previous = pending
+        watchStatus = "Unwatched in Mavlo. Updating Trakt…"
+        pending = Task {
+            await previous?.value
+            guard sessionID == session, client == identifier, connected, !Task.isCancelled else { return }
+            do {
+                let response = try await postPlayback("sync/history/remove", body: body, session: session,
+                                                      identifier: identifier, completion: false)
+                guard sessionID == session, client == identifier, !Task.isCancelled else { return }
+                if let missing = response["not_found"] as? JSON,
+                   missing.values.contains(where: { ($0 as? [Any])?.isEmpty == false }) {
+                    throw APIError(message: "Trakt couldn’t match this title.")
+                }
+                forgetConfirmedWatch(for: film.key)
+                if clearRating {
+                    _ = try await postPlayback("sync/ratings/remove", body: body, session: session,
+                                               identifier: identifier, completion: false)
+                    guard sessionID == session, client == identifier, !Task.isCancelled else { return }
+                }
+                watchStatus = "Unwatched on Trakt · " + film.label
+            } catch {
+                guard sessionID == session, client == identifier, !Task.isCancelled else { return }
+                watchStatus = "Unwatched in Mavlo. Trakt update failed. " + error.localizedDescription
+            }
+        }
+    }
+
     func sendSeriesRating(showID: Int, season: Int?, rating: Int) {
         guard activeProfileID != "guest", connected, !client.isEmpty, showID > 0, (season ?? 0) >= 0 else { return }
         let session = sessionID
@@ -641,6 +690,25 @@ final class Trakt: ObservableObject {
         }
     }
 
+    static func ratingRequest(item: JSON, season: Int?, episode: Int?, rating: Int?) -> (path: String, body: JSON) {
+        // nil records an undated play, zero removes only the rating.
+        var fields: JSON = [:]
+        if let rating {
+            if rating > 0 { fields["rating"] = rating }
+        } else {
+            fields["watched_at"] = "1970-01-01T00:00:00.000Z"
+        }
+        var title = item
+        let path = rating == nil ? "sync/history" : (rating == 0 ? "sync/ratings/remove" : "sync/ratings")
+        if let episode {
+            fields["number"] = episode
+            title["seasons"] = [["number": season ?? 1, "episodes": [fields]]]
+            return (path, ["shows": [title]])
+        }
+        title.merge(fields) { _, new in new }
+        return (path, ["movies": [title]])
+    }
+
     func send(_ film: Film, _ match: Match?, event: String, progress: Double = 0, rating: Int? = nil) {
         guard activeProfileID != "guest" else { return }
         let completion = rating == nil && event == "stop" && progress.isFinite && progress >= 100
@@ -662,22 +730,19 @@ final class Trakt: ObservableObject {
             if let id = match?.id ?? (film.episode == nil ? film.remoteTMDBID : nil), id > 0 {
                 item["ids"] = ["tmdb": id]
             }
-            var body: JSON = ["movie": item, "progress": clampedProgress]
-            if let season = film.season, let number = film.episode {
-                let episode: JSON = ["number": number, "season": season]
-                body = ["show": item, "episode": episode, "progress": clampedProgress]
-                if let rating {
-                    item["seasons"] = [["number": season, "episodes": [["number": number, "rating": rating]]]]
-                    body = ["shows": [item]]
+            let body: JSON
+            let endpoint: String
+            if rating != nil || event == "unknownWatch" {
+                (endpoint, body) = Self.ratingRequest(item: item, season: film.season, episode: film.episode, rating: rating)
+            } else {
+                endpoint = TraktPlaybackPolicy.endpoint(event: event, progress: progress)
+                if let season = film.season, let number = film.episode {
+                    body = ["show": item, "episode": ["number": number, "season": season], "progress": clampedProgress]
+                } else {
+                    body = ["movie": item, "progress": clampedProgress]
                 }
-            } else if let rating {
-                item["rating"] = rating
-                body = ["movies": [item]]
             }
             do {
-                let endpoint = rating == nil
-                    ? TraktPlaybackPolicy.endpoint(event: event, progress: progress)
-                    : "sync/ratings"
                 let response = try await postPlayback(endpoint, body: body, session: session,
                                                       identifier: identifier, completion: completion)
                 guard sessionID == session, client == identifier, !Task.isCancelled else { return }
@@ -685,12 +750,17 @@ final class Trakt: ObservableObject {
                    missing.values.contains(where: { ($0 as? [Any])?.isEmpty == false }) {
                     throw APIError(message: "Trakt couldn’t match this title. Check its metadata match.")
                 }
-                status = rating == nil
-                    ? "Trakt · " + (response["action"] as? String ?? event)
-                    : "Rating synced to Trakt"
+                if event == "unknownWatch" {
+                    watchStatus = "Watched on Trakt · Unknown date"
+                } else if let rating {
+                    status = rating == 0 ? "Rating removed from Trakt" : "Rating synced to Trakt"
+                } else {
+                    status = "Trakt · " + (response["action"] as? String ?? event)
+                }
             } catch {
                 guard sessionID == session, client == identifier, !Task.isCancelled else { return }
-                status = error.localizedDescription
+                if event == "unknownWatch" { watchStatus = error.localizedDescription }
+                else { status = error.localizedDescription }
             }
         }
     }

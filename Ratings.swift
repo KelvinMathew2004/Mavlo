@@ -82,6 +82,11 @@ enum RatingLookup {
     private struct TraktRating: Decodable {
         let rating: Double?
         let votes: Int?
+
+        var votedScore: Double? {
+            guard let rating, (0.01...10).contains(rating), (votes ?? 0) > 0 else { return nil }
+            return rating
+        }
     }
 
     private struct IMDbEpisodeScore: Decodable {
@@ -124,11 +129,18 @@ enum RatingLookup {
                   showKey.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else { return nil }
             let path = "https://api.trakt.tv/shows/\(showKey)/seasons/\(season)"
             let endpoint = number.map { path + "/episodes/\($0)/ratings" } ?? path + "/ratings"
-            return await cachedLookup("audience-trakt-\(showID)-\(season)-\(number ?? 0)-\(capabilities)") {
-                guard let result = await get(TraktRating.self, endpoint,
-                    headers: ["trakt-api-key": client, "trakt-api-version": "2"]),
-                    let value = result.rating, (0.01...10).contains(value), (result.votes ?? 0) > 0 else { return nil }
+            let headers = ["trakt-api-key": client, "trakt-api-version": "2"]
+            let direct: AudienceScore? = await cachedLookup("audience-trakt-\(showID)-\(season)-\(number ?? 0)-\(capabilities)") {
+                guard let value = await get(TraktRating.self, endpoint, headers: headers)?.votedScore else { return nil }
                 return AudienceScore(source: .trakt, value: value)
+            }
+            guard number == nil, direct == nil, allSources, !Task.isCancelled else { return direct }
+            // Fetch all episode votes in one request, independently of locally available files.
+            return await cachedLookup("trakt-season-average-\(showID)-\(season)") {
+                guard let episodes = await get([TraktRating].self, path + "?extended=full", headers: headers) else { return nil }
+                let values = episodes.compactMap(\.votedScore)
+                guard !values.isEmpty else { return nil }
+                return AudienceScore(source: .trakt, value: values.reduce(0, +) / Double(values.count), isEpisodeAverage: true)
             }
         }
 
