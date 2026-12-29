@@ -4535,7 +4535,7 @@ final class Playback: ObservableObject {
     let film: Film
     let isAudioSyncTest: Bool
     let match: Match?
-    let nextEpisode: Film?
+    @Published var nextEpisode: Film?
     let bluRayTitle: BluRayTitle?
     private let offset: Double
     private let resumeRewindSeconds: Double
@@ -4554,7 +4554,6 @@ final class Playback: ObservableObject {
     private var lookaheadCuesKey: String = ""
     private var cachedLookaheadPlans: [CueLookaheadPlan] = []
     private let spatialAudio = SpatialAudioEngine()
-    private let dacController = AudiophileDACController()
     private let hdmiChannelLayout = HDMIAutoChannelLayout()
     private let gameController = GameControllerBridge()
     let airPlay = AirPlayVideoEngine()
@@ -4617,7 +4616,6 @@ final class Playback: ObservableObject {
     private var dynamicHDRTask: Task<Void, Never>?
     private var nativeHDRTask: Task<Void, Never>?
     private var nativeHDRToken: UInt64 = 0
-    private var dacTask: Task<Void, Never>?
     private var loudnessTask: Task<Void, Never>?
     private var sofaDownloadTask: Task<Void, Never>?
     private var airPlaySubTask: Task<Void, Never>?
@@ -4646,6 +4644,7 @@ final class Playback: ObservableObject {
     private var creditsDetectionTask: Task<Void, Never>?
     private var creditsDetectionStarted = false
     private var creditsAutoplayScheduled = false
+    private var skippedMovieCredits = Set<Double>()
     @Published private var creditsCompletedSent = false
     private var nearEndCompletionObserved = false
     private var lastEDRCheckAt = Date.distantPast
@@ -5537,6 +5536,11 @@ final class Playback: ObservableObject {
         }
     }
 
+    func switchToStandardAudio() {
+        defaults.set("pcm", forKey: "audioMode")
+        handleLiveAudioRouteChange()
+    }
+
     /// Silently re-adapts live playback under the hood when the user switches between
     /// HDMI Dolby Atmos soundbar/AVR, AirPods, wired headphones/IEMs, Mac speakers, or a USB DAC.
     private func handleLiveAudioRouteChange() {
@@ -5556,6 +5560,7 @@ final class Playback: ObservableObject {
             // to Built-In Speakers for UI sounds. Never abandon an active, still-connected exclusive device
             // to chase that OS bounce; only switch if it was unplugged or the user chose headphones/another device.
             if let activeDev = resolvedAudioDevice,
+               !(storedAudioMode == "pcm" && bitstream),
                (bitstream || shouldUseExclusiveDAC(device: activeDev, bitstream: bitstream)),
                let nextDev = route.device,
                nextDev.uid != activeDev.uid,
@@ -5847,8 +5852,6 @@ final class Playback: ObservableObject {
     /// Reports bit-perfect Exclusive Integer / DoP status managed natively by libmpv's `coreaudio_exclusive`
     /// without double-hogging the USB/Thunderbolt DAC.
     private func updateAudiophileDAC() {
-        dacTask?.cancel()
-        dacController.release()
         guard shouldUseExclusiveDAC(device: resolvedAudioDevice, bitstream: bitstream),
               !spatialAudioActive, !finished else {
             if !dacStatus.isEmpty {
@@ -6440,7 +6443,6 @@ final class Playback: ObservableObject {
             spatialCandidate = nil
             spatialAudio.stop()
             spatialAudioMode = .none
-            dacController.release()
             dacStatus = ""
             updateSpeakerTracking()
             updateNativeAppleHDREngine()
@@ -6489,7 +6491,6 @@ final class Playback: ObservableObject {
         spatialCandidate = nil
         spatialAudio.stop()
         spatialAudioMode = .none
-        dacController.release()
         dacStatus = ""
         updateSpeakerTracking()
         updateNativeAppleHDREngine()
@@ -6551,7 +6552,6 @@ final class Playback: ObservableObject {
         spatialCandidate = nil
         spatialAudio.stop()
         spatialAudioMode = .none
-        dacController.release()
         dacStatus = ""
         updateSpeakerTracking()
         updateNativeAppleHDREngine()
@@ -7721,6 +7721,7 @@ final class Playback: ObservableObject {
     }
 
     func playNextEpisode(_ next: Film) {
+        guard next.id == nextEpisode?.id else { return }
         onPlayNext?(next)
     }
 
@@ -10168,6 +10169,33 @@ final class Playback: ObservableObject {
         showSyncStatus("Marked as watched")
     }
 
+    private func skipMovieCreditsIfNeeded(sinceSeek: Double) {
+        guard film.episode == nil, creditsCompletedSent, !paused, !finished, sinceSeek >= 2,
+              defaults.bool(forKey: "autoSkipMovieCredits") else { return }
+        let chapters = chapterMarks.map { (time: $0.time, title: $0.title) }
+        let localStarts = chapters.filter {
+            TraktPlaybackPolicy.chapterStartsCredits($0.title) &&
+            !PlaybackEndEstimate.chapterHasBonusScene($0.title) &&
+            TraktPlaybackPolicy.validCreditsStart($0.time, duration: duration)
+        }.map(\.time)
+        // Prefer this cut's chapters over remote timing. Visual detection alone
+        // can mistake a closing title card for the end of the movie.
+        let starts = localStarts.isEmpty ? segments.filter { $0.kind == .credits }.map(\.start) : localStarts
+        guard let start = starts.filter({ $0 <= time }).max(), time - start < 8,
+              !skippedMovieCredits.contains(start),
+              !chapters.contains(where: { $0.time > start && $0.time <= time }),
+              let target = PlaybackEndEstimate.movieSkipTarget(start: start, duration: duration,
+                  chapters: chapters, mid: match?.has_mid_credits, post: match?.has_post_credits),
+              target > time + 1.5 else { return }
+        if target == duration {
+            guard !chapters.contains(where: { $0.time > start && $0.time < duration }),
+                  !segments.contains(where: { $0.kind == .credits && $0.start <= start && $0.end > start && $0.end < duration - 1.5 })
+            else { return }
+        }
+        skippedMovieCredits.insert(start)
+        seek(to: target)
+    }
+
     private func evaluatePlaybackCompletion() {
         guard !isAudioSyncTest else { return }
         let starts = playbackCreditsStarts
@@ -10185,6 +10213,7 @@ final class Playback: ObservableObject {
             report("credits", 100)
             triggerStingerBannerIfAvailable()
         }
+        skipMovieCreditsIfNeeded(sinceSeek: sinceSeek)
         // Visual evidence may mark the title watched early. Preserve the existing
         // tagged boundary for episode autoplay so a montage cannot cut playback short.
         if creditsCompletedSent, !creditsAutoplayScheduled, episodeAutoplayEnabled,
@@ -10219,7 +10248,6 @@ final class Playback: ObservableObject {
         nativeHDRToken &+= 1
         nativeHDRTask?.cancel()
         nativeHDRTask = nil
-        dacTask?.cancel()
         airPlay.stop()
         inAirPlayVideo = false
         airPlayModeLabel = ""
@@ -10228,7 +10256,6 @@ final class Playback: ObservableObject {
         spatialCandidate = nil
         spatialAudio.stop()
         spatialAudioMode = .none
-        dacController.release()
         dacStatus = ""
         speakerTask?.cancel()
         surface.setSpeakerTrackingEnabled(false)
@@ -11113,11 +11140,11 @@ struct Screening: View {
 
     private func scheduleAutoHide() {
         hideTask?.cancel()
-        guard !persistentControls, !customizeHUDOpen, !player.paused, drag == nil, !controlsHovered, !popoverHovered else { return }
+        guard !persistentControls, !customizeHUDOpen, !player.paused, drag == nil, !controlsHovered, !popoverHovered, !volumeOpen else { return }
         hideTask = Task {
             try? await Task.sleep(for: .milliseconds(2500))
             guard !Task.isCancelled else { return }
-            if !persistentControls && !customizeHUDOpen && !player.paused && drag == nil && !controlsHovered && !popoverHovered {
+            if !persistentControls && !customizeHUDOpen && !player.paused && drag == nil && !controlsHovered && !popoverHovered && !volumeOpen {
                 dismissPopovers()
                 withAnimation(.smooth(duration: 0.28)) { hudVisible = false }
                 setCursorHidden(true)
@@ -11151,11 +11178,6 @@ struct Screening: View {
     private func endsAtClock(_ remaining: Double) -> String {
         let wallSec = remaining / max(0.25, player.speed)
         return Self.endsAtFormatter.string(from: Date().addingTimeInterval(wallSec))
-    }
-
-    private func chapterTitle(at seconds: Double) -> String? {
-        guard !player.chapterMarks.isEmpty else { return nil }
-        return player.chapterMarks.last(where: { $0.time <= seconds + 0.5 })?.title
     }
 
     private func clock(_ value: Double) -> String {
@@ -12053,38 +12075,80 @@ struct Screening: View {
         .disabled(player.bitstream)
     }
 
+    private var volumePopover: some View {
+        Group {
+            if player.bitstream {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Volume is controlled externally", systemImage: "lock.fill")
+                        .font(.headline)
+                    Text("Audio passthrough is active. Adjust volume on \(player.currentAudioDeviceName.isEmpty ? "your receiver" : player.currentAudioDeviceName), or switch to Standard / Spatial to control it in Mavlo.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Use Standard / Spatial") {
+                        volumeOpen = false
+                        player.switchToStandardAudio()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Text("Changes your default sound output and may switch devices.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(width: 246, alignment: .leading)
+            } else {
+                HStack(spacing: 8) {
+                    hudMuteButton
+                    hudVolumeSlider
+                }
+                .frame(width: 210)
+            }
+        }
+        .padding(14)
+        .onHover { hovering in
+            popoverHovered = hovering
+            if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
+        }
+    }
+
+    private func toggleVolumePopover() {
+        let willOpen = !volumeOpen
+        dismissPopovers()
+        volumeOpen = willOpen
+    }
+
     @ViewBuilder
     private func transportItem(_ item: PlaybackHUDItem, inlineVolume: Bool) -> some View {
         switch item {
         case .volume:
-            if inlineVolume {
-                HStack(spacing: 4) {
-                    hudMuteButton
-                    hudVolumeSlider.frame(width: 84)
-                }
-                .frame(width: PlaybackHUDLayout.inlineVolumeWidth)
-            } else {
-                Button {
-                    let willOpen = !volumeOpen
-                    dismissPopovers()
-                    volumeOpen = willOpen
-                } label: {
-                    hudSymbol(player.muted ? "speaker.slash.fill" : item.symbol).playbackTransportTarget()
-                }
-                .accessibilityLabel(item.label).help(item.label)
-                .popover(isPresented: $volumeOpen) {
-                    HStack(spacing: 8) {
+            Group {
+                if inlineVolume {
+                    HStack(spacing: 4) {
                         hudMuteButton
-                        hudVolumeSlider
+                        hudVolumeSlider.frame(width: 84)
                     }
-                    .padding(12)
-                    .frame(width: 210)
-                    .onHover { hovering in
-                        popoverHovered = hovering
-                        if hovering { hideTask?.cancel() } else { scheduleAutoHide() }
+                    .frame(width: PlaybackHUDLayout.inlineVolumeWidth)
+                    .allowsHitTesting(!player.bitstream)
+                    .accessibilityHidden(player.bitstream)
+                    .overlay {
+                        if player.bitstream {
+                            Button(action: toggleVolumePopover) {
+                                Color.clear.contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Volume locked. Show sound output options")
+                            .help("Audio passthrough is active. Click for sound output options.")
+                        }
                     }
+                } else {
+                    Button(action: toggleVolumePopover) {
+                        hudSymbol(player.bitstream ? "lock.fill" : (player.muted ? "speaker.slash.fill" : item.symbol))
+                            .playbackTransportTarget()
+                    }
+                    .accessibilityLabel(player.bitstream ? "Volume locked. Show sound output options" : item.label)
+                    .help(player.bitstream ? "Show sound output options" : item.label)
                 }
             }
+            .popover(isPresented: $volumeOpen) { volumePopover }
+
         case .audio: audioPopoverButton
         case .subtitles: subtitlePopoverButton
         case .picture: ambientPopoverButton
@@ -12305,11 +12369,9 @@ struct Screening: View {
     }
 
     private func computeSubtitleBottom(containerHeight: CGFloat, videoFrame: CGRect, estimatedHeight: CGFloat) -> CGFloat {
-        let picture = subPlacementMode == "picture"
-        let bottom = picture ? max(0, containerHeight - videoFrame.maxY) : 0
-        let available = max(0, (picture ? videoFrame.height : containerHeight) - estimatedHeight - 16)
-        let base = bottom + 8 + available * CGFloat(activeSubPosition / 100)
-        return min(max(0, containerHeight - estimatedHeight - 8), isHUDShown ? max(base, 126) : base)
+        SubtitlePlacement.bottom(screenHeight: containerHeight, picture: videoFrame,
+                                 height: estimatedHeight, percent: activeSubPosition,
+                                 inPicture: subPlacementMode == "picture", hudVisible: isHUDShown)
     }
 
     private func estimateSubtitleSize(text: String, maxWidth: CGFloat) -> CGSize {
@@ -13878,6 +13940,7 @@ struct Screening: View {
             player.updateAmbient(brightness: ambientBrightness, spread: val)
         }
         .onChange(of: autoplayNextEpisode) { _, _ in updateNextCountdown() }
+        .onChange(of: player.nextEpisode?.id) { _, _ in updateNextCountdown() }
         .onChange(of: player.showNextEpisodePill) { _, _ in updateNextCountdown() }
         .onChange(of: audioOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }
         .onChange(of: subOpen) { _, open in if !open { popoverHovered = false; scheduleAutoHide() } }

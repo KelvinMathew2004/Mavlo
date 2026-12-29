@@ -65,3 +65,26 @@ enum TraktPlaybackPolicy {
         action == "scrobble"
     }
 }
+
+// A failed live start may be retried only by progress from the same playback.
+struct TraktLiveRetry {
+    private var key: String?
+    private var due = Date.distantFuture
+    private var delay: TimeInterval = 5
+    private(set) var generation = UUID()
+
+    mutating func reset() { self = Self() }
+
+    mutating func failed(_ media: String, generation request: UUID, now: Date = Date()) {
+        guard generation == request else { return }
+        key = media
+        due = now.addingTimeInterval(delay)
+        delay = min(60, delay * 2)
+    }
+
+    mutating func take(_ media: String, now: Date = Date()) -> Bool {
+        guard key == media, now >= due else { return false }
+        key = nil
+        return true
+    }
+}

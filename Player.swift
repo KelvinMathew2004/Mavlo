@@ -265,7 +265,13 @@ final class Library: ObservableObject {
         homeLayout = updated
     }
 
-    @Published private(set) var upNextQueue = [Film]()
+    @Published private(set) var upNextQueue = [Film]() {
+        didSet {
+            guard let playback else { return }
+            let next = nextPlaybackItem(after: playback.film)
+            if playback.nextEpisode?.id != next?.id { playback.nextEpisode = next }
+        }
+    }
     @Published var queueRepeat: QueueRepeat = .off
     @Published private(set) var savedPlaylists = PlaybackPlaylists.load(
         defaults.string(forKey: "activeProfileID") ?? "default", from: defaults
@@ -292,6 +298,7 @@ final class Library: ObservableObject {
         } else {
             privateFolders.insert(path)
             defaults.set(Array(privateFolders).sorted(), forKey: "privateFolders")
+            LibrarySetup.save()
             panicLockPrivateFolders()
         }
     }
@@ -428,7 +435,11 @@ final class Library: ObservableObject {
                 progress[film.id] = savedProg
                 defaults.set(savedProg, forKey: pKey("resume.", film.key))
                 if savedWatched { defaults.set(true, forKey: pKey("watched.", film.key)) }
-                if savedTS > 0 { defaults.set(savedTS, forKey: pKey("lastWatched.", film.key)) }
+                if savedTS > 0 {
+                    defaults.set(savedTS, forKey: pKey("lastWatched.", film.key))
+                    defaults.set(defaults.array(forKey: pKey("traktWatchDates.", mid)),
+                                 forKey: pKey("traktWatchDates.", film.key))
+                }
             }
         }
         if defaults.object(forKey: pKey("rating.", film.key)) == nil {
@@ -457,7 +468,10 @@ final class Library: ObservableObject {
 
     private func restorePerProfilePreferences(for profileID: String) {
         if let bag = defaults.dictionary(forKey: "profPrefs." + profileID) {
-            for (k, v) in bag { defaults.set(v, forKey: k) }
+            for key in Self.perProfilePrefKeys {
+                if let value = bag[key] { defaults.set(value, forKey: key) }
+                else { defaults.removeObject(forKey: key) }
+            }
         }
         let qIDs = defaults.stringArray(forKey: "profQueue." + profileID) ?? []
         upNextQueue = qIDs.compactMap { id in films.first(where: { $0.id == id && permittedInQueue($0) }) }
@@ -496,6 +510,7 @@ final class Library: ObservableObject {
         smartFilters = SmartLibraryFilters.load(profileID: id, from: defaults)
         homeLayout = HomeLayout.load(profileID: id, from: defaults)
         defaults.set(id, forKey: "activeProfileID")
+        LibrarySetup.save()
         restorePerProfilePreferences(for: id)
         WatchStatsStore.shared.switchProfile(to: id)
         trakt.setProfile(id)
@@ -549,7 +564,7 @@ final class Library: ObservableObject {
         guard panel.runModal() == .OK, let srcURL = panel.url,
               let img = NSImage(contentsOf: srcURL) else { return }
 
-        // Render a crisp 160x160 center-cropped square PNG inside Caches/Mavlo/Avatars
+        // Render a crisp 160x160 center-cropped square PNG in Application Support
         let dim: CGFloat = 160
         let target = NSImage(size: NSSize(width: dim, height: dim))
         target.lockFocus()
@@ -754,6 +769,11 @@ final class Library: ObservableObject {
             return offlineFilm(entry.title) != nil
         }
         return !film.url.isFileURL || FileManager.default.isReadableFile(atPath: film.url.path)
+    }
+
+    private func nextPlaybackItem(after film: Film) -> Film? {
+        upNextQueue.first(where: { $0.id != film.id && playableInQueue($0) })
+            ?? nextEpisode(after: film)
     }
 
     func enqueueNext(_ film: Film) {
@@ -1058,7 +1078,7 @@ final class Library: ObservableObject {
     private var bookmarks = defaults.dictionary(forKey: "libraryBookmarks") as? [String: Data] ?? [:]
     private var active = [String: URL]()
     private var scanner: Task<Void, Never>?
-    private var barPreloader: Task<Void, Never>?
+    private var previewPreloader: Task<Void, Never>?
     private let folderWatcher = FolderWatcher()
     private var lastScan = Date.distantPast
     @Published private var traktSnapshot: TraktHistorySync.Snapshot?
@@ -1114,6 +1134,7 @@ final class Library: ObservableObject {
         privateFolders.formUnion(backup.privateFolders.filter(LibraryBackup.isLocalPath))
         defaults.set(Array(privateFolders).sorted(), forKey: "privateFolders")
         defaults.set(roots, forKey: "roots")
+        LibrarySetup.save()
         for source in backup.sources {
             guard let kind = MediaServer.Kind(rawValue: source.kind) else { continue }
             if kind.isCloudFolder {
@@ -1253,7 +1274,7 @@ final class Library: ObservableObject {
         let film = Film(remoteURL: invite.mediaURL, title: initial.state.title, sourceName: viaSharePlay ? "Original Movie SharePlay" : "Movie Share")
         guard isAllowedForActiveProfile(film) else { throw MovieStreamGuest.ConnectionError.unavailable }
         if viaSharePlay { playback?.close() }
-        barPreloader?.cancel()
+        previewPreloader?.cancel()
         let player = Playback(film: film, offset: 0, subtitle: nil) { [weak self] event, _ in
             guard let self, ["end", "stop", "error", "cancel"].contains(event) else { return }
             self.playback = nil
@@ -1443,7 +1464,49 @@ final class Library: ObservableObject {
         defaults.set(record.updatedAt, forKey: "cloudUpdated." + film.key)
     }
 
+    @Published private(set) var preferenceSyncStatus = ""
+    private var syncingPreferences = false
+    private var repeatPreferenceSync = false
+
+    private var canSyncPreferences: Bool {
+        activeProfileID == "default" && (defaults.object(forKey: "enableCloudSync") as? Bool ?? true)
+    }
+
+    func syncPreferences() async {
+        guard canSyncPreferences else { return }
+        if syncingPreferences { repeatPreferenceSync = true; return }
+        syncingPreferences = true
+        defer { syncingPreferences = false }
+        repeat {
+            repeatPreferenceSync = false
+            let before = CloudPreferences.snapshot(defaults)
+            let prior = defaults.data(forKey: CloudPreferences.journalKey)
+            do {
+                let merged = try await CloudSyncManager.shared.exchangePreferences(before, prior: prior)
+                guard canSyncPreferences else { return }
+                // A user edit made during coordinated iCloud I/O takes priority.
+                let current = CloudPreferences.snapshot(defaults)
+                var changed = false
+                for (key, revision) in merged where current[key] == before[key] && current[key] != revision.value {
+                    if let value = revision.value { defaults.set(value.stored, forKey: key) }
+                    else { defaults.removeObject(forKey: key) }
+                    changed = true
+                }
+                if current != before { repeatPreferenceSync = true }
+                if prior.flatMap({ try? JSONDecoder().decode(CloudPreferences.Journal.self, from: $0) }) != merged {
+                    defaults.set(try JSONEncoder().encode(merged), forKey: CloudPreferences.journalKey)
+                }
+                if changed { LibraryBackup.savePreferences() }
+                preferenceSyncStatus = ""
+            } catch {
+                preferenceSyncStatus = "Preferences are local until iCloud Drive is available."
+                return
+            }
+        } while repeatPreferenceSync && canSyncPreferences
+    }
+
     func syncCloudNow() {
+        Task { await syncPreferences() }
         guard activeProfileID == "default" else { return }
         let currentFilms = films
         Task { await syncFromCloud(library: currentFilms) }
@@ -1580,6 +1643,46 @@ final class Library: ObservableObject {
         }
     }
 
+    // Keep the pre-sync date for shelf ordering while resume sync uses the merged date.
+    private func storedHomeHistory(_ key: String) -> HomeWatchHistory {
+        let date = defaults.double(forKey: pKey("lastWatched.", key))
+        if date > 0, let pair = defaults.array(forKey: pKey("traktWatchDates.", key)) as? [Double],
+           pair.count == 2, pair[1] == date {
+            return HomeWatchHistory(local: pair[0], trakt: date)
+        }
+        return HomeWatchHistory(local: date)
+    }
+
+    func homeHistory(for film: Film) -> HomeWatchHistory {
+        var history = storedHomeHistory(film.key)
+        if history.local <= 0, !isGuestProfile, !isPrivate(film), trakt.connected,
+           !hasIndependentProgress(film), let snap = traktSnapshot,
+           let entry = lookupTraktEntry(for: film, in: snap),
+           entry.updatedAt > defaults.double(forKey: pKey("watchResetAt.", film.key)) {
+            history.trakt = max(history.trakt, entry.updatedAt)
+        }
+        return history
+    }
+
+    func seriesHomeHistory(_ film: Film, episodes: [Film]) -> HomeWatchHistory {
+        var history = HomeWatchHistory()
+        for episode in episodes { history.include(homeHistory(for: episode)) }
+        guard let id = seriesID(film), let counts = seriesSummaries[id]?.counts else { return history }
+        let present = Set(episodes.map { "S\($0.season ?? 1)E\($0.episode ?? 0)" })
+        let snap = !isGuestProfile && !isPrivate(film) && trakt.connected ? traktSnapshot : nil
+        let title = TraktHistorySync.Snapshot.normalizeTitle(info[film.id]?.name ?? film.title)
+        for (season, count) in counts where count > 0 {
+            for number in 1...count {
+                let key = "S\(season)E\(number)"
+                guard !present.contains(key) else { continue }
+                history.include(storedHomeHistory("tmdb.tv.\(id).\(key)"))
+                let entry = snap?.byEpisodeKey["\(id):\(key)"] ?? snap?.byEpisodeTitleKey[title + ":" + key]
+                history.trakt = max(history.trakt, entry?.updatedAt ?? 0)
+            }
+        }
+        return history
+    }
+
     private func applyTraktSnapshot(_ snap: TraktHistorySync.Snapshot, to film: Film) {
         guard !isPrivate(film), isAllowedForActiveProfile(film), playback?.film.id != film.id else { return }
         let entry = lookupTraktEntry(for: film, in: snap)
@@ -1619,20 +1722,25 @@ final class Library: ObservableObject {
         if !hasIndependentProgress(film), !hasPendingWatchState(film), !trakt.hasPendingCompletion(for: film), shouldAdoptProgress,
            entry.updatedAt >= resetAt,
            continuityDate <= 0 || entry.updatedAt > continuityDate || repairsEarlyClear {
+            func saveWatchDate() {
+                guard entry.updatedAt > localTS else { return }
+                let dates = [storedHomeHistory(film.key).local, entry.updatedAt]
+                defaults.set(dates, forKey: pKey("traktWatchDates.", film.key))
+                if let mid = mediaIdentityKey(for: film) {
+                    defaults.set(dates, forKey: pKey("traktWatchDates.", mid))
+                }
+                defaults.set(entry.updatedAt, forKey: pKey("lastWatched.", film.key))
+            }
             if let p = entry.progress, !entry.watched, p > 0.5 && p < 95.0 {
                 progress[film.id] = p
                 defaults.set(p, forKey: pKey("resume.", film.key))
-                if entry.updatedAt > 0 {
-                    defaults.set(max(localTS, entry.updatedAt), forKey: pKey("lastWatched.", film.key))
-                }
+                saveWatchDate()
             } else if entry.watched {
                 progress[film.id] = 100.0
                 defaults.set(100.0, forKey: pKey("resume.", film.key))
                 defaults.set(true, forKey: pKey("watched.", film.key))
                 mirrorStateByMediaID(film, progress: 100, watched: true, lastWatched: max(localTS, entry.updatedAt))
-                if entry.updatedAt > 0 {
-                    defaults.set(max(localTS, entry.updatedAt), forKey: pKey("lastWatched.", film.key))
-                }
+                saveWatchDate()
                 if repairsEarlyClear { pushCloudState(for: film) }
             }
         }
@@ -1667,18 +1775,63 @@ final class Library: ObservableObject {
         }
     }
 
-    private func revealScannedLibrary(_ scanned: [Film]) {
+    private var preferredCopies = [String: Film]()
+
+    private func bestCopies(_ candidates: [Film]) async -> [Film] {
+        let identities = candidates.map { film in
+            MovieEditionIdentity(key: film.id, title: film.title, year: film.year,
+                tmdbID: info[film.id]?.id ?? Artwork.manualMatchID(for: film) ?? film.remoteTMDBID)
+        }
+        let episodeIDsForGrouping = Set(candidates.filter { $0.episode != nil }.map(\.id))
+        let groups = MovieEditionIdentity.groups(for: identities.filter { item in
+            episodeIDsForGrouping.contains(item.key) == false
+        }).merging(MovieEditionIdentity.groups(for: identities.filter { episodeIDsForGrouping.contains($0.key) })) { a, _ in a }
+        let buckets = Dictionary(grouping: candidates) { film in
+            let media = film.episode.map { "tv|\(film.season ?? 1)|\($0)" } ?? "movie"
+            return "\(media)|\(groups[film.id] ?? film.id)|\(isPrivate(film))|\(editionName(for: film)?.lowercased() ?? "")"
+        }
+        var aliases = [String: Film]()
+        for copies in buckets.values where copies.count > 1 {
+            var best: (film: Film, rank: CopyQuality)?
+            for film in copies.sorted(by: { $0.id < $1.id }) {
+                guard !Task.isCancelled else { return [] }
+                let name = film.url.lastPathComponent
+                var width = CopyQuality.estimatedWidth(name)
+                var bytes = 0
+                if !film.isRemote {
+                    bytes = (try? film.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    if let crop = await Letterbox.shared.cached(for: film) { width = crop.width }
+                    else if let video = await Letterbox.shared.probeVideoInfo(film.url) { width = video.width }
+                }
+                let rank = CopyQuality(available: playableInQueue(film), width: width,
+                    remux: name.localizedCaseInsensitiveContains("remux"), bytes: bytes, local: !film.isRemote)
+                if best == nil || rank > best!.rank { best = (film, rank) }
+            }
+            if let best {
+                for copy in copies where copy.id != best.film.id { aliases[copy.id] = best.film }
+            }
+        }
+        guard !Task.isCancelled else { return [] }
+        preferredCopies = aliases
+        return candidates.filter { aliases[$0.id] == nil }
+    }
+
+    private func revealScannedLibrary(_ scanned: [Film]) async {
+        if !pendingTrash.isEmpty { rescanAfterTrash = true; return }
         let hidden = Set(defaults.stringArray(forKey: "hiddenServerTitles") ?? [])
         let legacyHiddenURLs = hidden.filter { $0.contains("://") }
         let legacyHiddenKeys = Set(legacyHiddenURLs.map(ServerCatalogueTitle.hash))
         let legacyHiddenResources = Set(legacyHiddenURLs.map { ServerCatalogue.endpointKey(kind: "stream", address: $0) })
         var seen = Set<String>()
-        let library = scanned.filter { film in
+        let candidates = scanned.filter { film in
             (!film.isRemote || (!hidden.contains(film.id) && !legacyHiddenKeys.contains(film.key)
                 && !legacyHiddenResources.contains(ServerCatalogue.endpointKey(kind: "stream", address: film.url.absoluteString))))
                 && seen.insert(film.id).inserted
         }
-        let previousID = selected?.id
+        let library = await bestCopies(candidates)
+        guard !Task.isCancelled else { return }
+        if !pendingTrash.isEmpty { rescanAfterTrash = true; return }
+        let previousID = selected.flatMap { preferredCopies[$0.id]?.id ?? $0.id }
         let previousOfflineIDs = Set(films.filter(\.isCataloguePlaceholder).map(\.id))
         films = library
         if previousOfflineIDs != Set(library.filter(\.isCataloguePlaceholder).map(\.id)) { generation += 1 }
@@ -1692,7 +1845,11 @@ final class Library: ObservableObject {
         initialScanDone = true
     }
 
+    private var pendingTrash = Set<String>()
+    private var rescanAfterTrash = false
+
     func scan() {
+        if !pendingTrash.isEmpty { rescanAfterTrash = true; return }
         lastScan = Date()
         refreshHardwareSummary()
         scanner?.cancel()
@@ -1713,6 +1870,10 @@ final class Library: ObservableObject {
                 if FileManager.default.isReadableFile(atPath: url.path) {
                     remember(url)
                     if url.path != path, bookmarks[url.path] != nil {
+                        if privateFolders.remove(path) != nil {
+                            privateFolders.insert(url.path)
+                            defaults.set(Array(privateFolders).sorted(), forKey: "privateFolders")
+                        }
                         locations = locations.map { $0 == path ? url.path : $0 }
                         bookmarks.removeValue(forKey: path)
                         active[url.path] = active.removeValue(forKey: path)
@@ -1724,6 +1885,7 @@ final class Library: ObservableObject {
         roots = Array(Set(locations)).sorted()
         defaults.set(roots, forKey: "roots")
         defaults.set(bookmarks, forKey: "libraryBookmarks")
+        LibrarySetup.save()
         let activePaths = privateFoldersUnlocked ? paths : paths.filter { !privateFolders.contains($0) }
         folderWatcher.watch(paths: activePaths) { [weak self] in
             Task { @MainActor [weak self] in
@@ -1758,7 +1920,7 @@ final class Library: ObservableObject {
                 guard !Task.isCancelled else { return }
                 info.merge(Dictionary(matches, uniquingKeysWith: { first, _ in first })) { current, _ in current }
                 unreachableServerIDs = Set(cached.filter { !$0.value.isEmpty }.keys)
-                revealScannedLibrary(local + placeholders)
+                await revealScannedLibrary(local + placeholders)
             }
 
             for server in configuredServers {
@@ -1800,7 +1962,7 @@ final class Library: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             unreachableServerIDs = unreachable
-            revealScannedLibrary(local + remote)
+            await revealScannedLibrary(local + remote)
             for server in configuredServers where server.supportsWatchSync {
                 flushServerWatch(server)
             }
@@ -1812,7 +1974,7 @@ final class Library: ObservableObject {
             await syncFromTrakt(library: library)
             cleanupRemovedMedia(keeping: local + remote, scannedPaths: paths)
             SpotlightIndexer.index(films: library.filter { !isPrivate($0) }, info: info)
-            precomputeLetterbox()
+            prewarmLibraryPreviews()
         }
     }
 
@@ -1824,7 +1986,7 @@ final class Library: ObservableObject {
         let fm = FileManager.default
 
         for key in keySet {
-            for prefix in ["resume.", "duration.", "rating.", "ratingEditedAt.", "watched.", "lastWatched.", "cloudUpdated.",
+            for prefix in ["resume.", "duration.", "rating.", "ratingEditedAt.", "watched.", "lastWatched.", "traktWatchDates.", "cloudUpdated.",
                            "audio.", "sub.", "subdelay.", "subdelaymap.", "subsynced.", "audiodelay.",
                            "subMode.", "subSize.", "subPosScreen.", "subPosPicture.", "subBackdrop.", "bookmarks."] {
                 defaults.removeObject(forKey: prefix + key)
@@ -1920,7 +2082,7 @@ final class Library: ObservableObject {
         return "The file “\(target.lastPathComponent)” will move to your Mac’s Trash."
     }
 
-    func deleteFilms(_ targets: [Film], onTrash: (Set<String>) -> Void = { _ in }) {
+    func deleteFilms(_ targets: [Film], onTrash: (Set<String>) -> TimeInterval = { _ in 0 }) {
         var moved = Set<String>()
         guard !targets.isEmpty else { return }
         let fm = FileManager.default
@@ -1947,12 +2109,32 @@ final class Library: ObservableObject {
             }
         }
 
-        if !moved.isEmpty { onTrash(moved) }
+
         defaults.set(hidden.sorted(), forKey: "hiddenServerTitles")
         films.removeAll { hidden.contains($0.id) }
         if let selected, hidden.contains(selected.id) { select(films.first) }
         guard !trashed.isEmpty else { return }
         let removedIDs = Set(trashed.map(\.id))
+        let delay = moved.isEmpty ? 0 : onTrash(moved)
+        if delay > 0 {
+            pendingTrash.formUnion(removedIDs)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self, trashed] in
+                withAnimation(.smooth(duration: 0.32)) {
+                    finishTrash(trashed, removedIDs: removedIDs)
+                }
+                pendingTrash.subtract(removedIDs)
+                if pendingTrash.isEmpty && rescanAfterTrash {
+                    rescanAfterTrash = false
+                    scan()
+                }
+            }
+        } else {
+            finishTrash(trashed, removedIDs: removedIDs)
+        }
+    }
+
+    private func finishTrash(_ trashed: [Film], removedIDs: Set<String>) {
+        if preferredCopies.values.contains(where: { removedIDs.contains($0.id) }) { scan() }
         purgeData(for: trashed.map(\.key), filmIDs: Array(removedIDs))
         films.removeAll { removedIDs.contains($0.id) }
         if let current = selected, removedIDs.contains(current.id) {
@@ -1973,10 +2155,12 @@ final class Library: ObservableObject {
         defaults.removeObject(forKey: pKey("resume.", film.key))
         defaults.removeObject(forKey: pKey("watched.", film.key))
         defaults.removeObject(forKey: pKey("lastWatched.", film.key))
+        defaults.removeObject(forKey: pKey("traktWatchDates.", film.key))
         if !hasIndependentProgress(film), let mid = mediaIdentityKey(for: film) {
             defaults.removeObject(forKey: pKey("resume.", mid))
             defaults.removeObject(forKey: pKey("watched.", mid))
             defaults.removeObject(forKey: pKey("lastWatched.", mid))
+            defaults.removeObject(forKey: pKey("traktWatchDates.", mid))
         }
         queueServerWatch(film, event: .reset, progress: 0)
         pushCloudState(for: film)
@@ -2119,14 +2303,12 @@ final class Library: ObservableObject {
         }
     }
 
-    /// Pre-calculates black-bar crops AND tiny (~400 KB) scrubbing preview strips in the background
-    /// while on the Home screen so playback starts cropped with instant hover previews from second 0.
-    func precomputeLetterbox() {
-        barPreloader?.cancel()
+    func prewarmLibraryPreviews() {
+        previewPreloader?.cancel()
         guard !playing else { return }
         let queue = films.filter { !$0.isRemote }
         guard !queue.isEmpty else { return }
-        barPreloader = Task(priority: .background) { [weak self] in
+        previewPreloader = Task(priority: .background) { [weak self] in
             let prioritized: [Film]
             if let current = self?.selected {
                 prioritized = [current] + queue.filter { $0 != current }
@@ -2249,7 +2431,7 @@ final class Library: ObservableObject {
 
     func play(_ requested: Film, restart: Bool = false, subtitle: URL? = nil, bluRayTitle: BluRayTitle? = nil) {
         guard !playing else { return }
-        let film = currentServerFilm(requested)
+        let film = currentServerFilm(preferredCopies[requested.id] ?? requested)
         guard isAllowedForActiveProfile(film), privateFoldersUnlocked || !isPrivate(film) else {
             message = "This title is restricted for the current viewer."
             return
@@ -2265,7 +2447,7 @@ final class Library: ObservableObject {
             return
         }
         if film.episode == nil { markIndependentMovieVersions() }
-        barPreloader?.cancel()
+        previewPreloader?.cancel()
         refreshHardwareSummary()
         message = ""
         select(film)
@@ -2281,8 +2463,7 @@ final class Library: ObservableObject {
         let lastTS = lastWatchedDate(for: film)
         let resumeRewind: Double = (!restart && offset > 0 && offset < 95 && lastTS > 0
             && (Date().timeIntervalSinceReferenceDate - lastTS) >= 120) ? 3.0 : 0.0
-        let upNext = upNextQueue.first(where: { $0.id != film.id && playableInQueue($0) })
-            ?? nextEpisode(after: film)
+        let upNext = nextPlaybackItem(after: film)
         var creditsCompleted = false
         var lastServerCheckpoint = Date.distantPast
         var lastCloudCheckpoint = Date.distantPast
@@ -2346,6 +2527,9 @@ final class Library: ObservableObject {
                     if event == "progress" { WatchStatsStore.shared.recordPlaybackSeconds(3.0) }
                     else if event == "pause" || event == "stop" { WatchStatsStore.shared.flush() }
                 }
+                if event == "progress", !isGuestProfile, playback?.paused == false {
+                    trakt.retryLiveStart(film, info[film.id], progress: effectiveValue)
+                }
                 if event == "progress", Date().timeIntervalSince(lastCloudCheckpoint) >= 30 {
                     lastCloudCheckpoint = Date()
                     pushCloudState(for: film)
@@ -2384,7 +2568,7 @@ final class Library: ObservableObject {
                             return
                         }
                         guard film.episode != nil, defaults.bool(forKey: "autoplayNextEpisode") else {
-                            self.precomputeLetterbox()
+                            self.prewarmLibraryPreviews()
                             return
                         }
                         if self.queueRepeat == .all, wasQueued, !self.upNextQueue.contains(where: self.playableInQueue) {
@@ -2398,11 +2582,11 @@ final class Library: ObservableObject {
                                                   currentEpisode: film.episode, nextEpisode: next.episode) {
                             self.play(next)
                         } else {
-                            self.precomputeLetterbox()
+                            self.prewarmLibraryPreviews()
                         }
                     }
                 } else {
-                    precomputeLetterbox()
+                    prewarmLibraryPreviews()
                 }
             }
         }

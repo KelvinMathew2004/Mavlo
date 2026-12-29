@@ -7,6 +7,7 @@ struct CinemaPreset: Codable, Equatable {
     var blackoutOtherScreens = true
     var nativeHDR = true
     var upscale = false
+    var displayName: String?
 
     static func recommended(_ mode: TheaterPictureMode) -> Self {
         CinemaPreset(mode: mode, blackoutOtherScreens: mode != .laptop, nativeHDR: !mode.forcesSDR)

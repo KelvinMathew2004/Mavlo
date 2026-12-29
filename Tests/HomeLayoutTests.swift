@@ -3,6 +3,30 @@ import Foundation
 @main
 struct HomeLayoutTests {
     static func main() throws {
+        var history = HomeWatchHistory(trakt: 300)
+        history.include(HomeWatchHistory(trakt: 400))
+        precondition(history.date == 400)
+        history.include(HomeWatchHistory(local: 100))
+        history.include(HomeWatchHistory(local: 200, trakt: 500))
+        precondition(history.date == 200)
+
+        var taste = HomeInterests()
+        taste.record(genres: ["Mystery"], director: "A", related: [42], isShow: false, rating: 9, ageDays: 2)
+        taste.record(genres: ["Comedy"], director: nil, related: [], isShow: true, rating: 2, ageDays: 20)
+        func score(_ genre: String, show: Bool = false, listed: Bool = false) -> Double {
+            taste.score(genres: [genre], director: nil, id: 42, isShow: show, watchlisted: listed,
+                        votes: 7, ageDays: 60)
+        }
+        precondition(score("Mystery") > score("Drama") && score("Drama") > score("Comedy"))
+        precondition(score("Drama") > score("Drama", show: true))
+        precondition(score("Drama", listed: true) > score("Drama"))
+        let ranks = [
+            HomeStartRank(finished: true, score: 100, added: .now, id: "seen"),
+            HomeStartRank(finished: false, score: 1, added: .now, id: "other"),
+            HomeStartRank(finished: false, score: 10, added: .distantPast, id: "pick")
+        ]
+        precondition(ranks.sorted { $0.precedes($1) }.map(\.id) == ["pick", "other", "seen"])
+
         var layout = HomeLayout()
         precondition(!layout.usesCustomSections && layout.showsFeaturedTitle)
         precondition(layout.order == HomeSection.allCases)

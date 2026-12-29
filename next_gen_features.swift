@@ -926,92 +926,6 @@ enum DockLiquidIcon {
     }
 }
 
-// MARK: - 8. Automatic ColorSync / ICC Display Gamut Extraction
-
-enum DisplayGamutProbe {
-    enum DetectedGamut: String, Sendable {
-        case bt709 = "bt.709"
-        case dciP3 = "dci-p3"
-        case displayP3 = "display-p3"
-        case bt2020 = "bt.2020"
-    }
-
-    private static func readBE32(_ data: Data, at offset: Int) -> UInt32 {
-        (UInt32(data[offset]) << 24)
-            | (UInt32(data[offset + 1]) << 16)
-            | (UInt32(data[offset + 2]) << 8)
-            | UInt32(data[offset + 3])
-    }
-
-    private static func readS15Fixed16(_ data: Data, at offset: Int) -> Double {
-        Double(Int32(bitPattern: readBE32(data, at: offset))) / 65536.0
-    }
-
-    private static func parseXYZTag(_ data: Data, tagOffset: Int) -> (x: Double, y: Double)? {
-        guard tagOffset >= 0, tagOffset + 20 <= data.count else { return nil }
-        guard String(data: data[tagOffset..<(tagOffset + 4)], encoding: .ascii) == "XYZ " else { return nil }
-        let X = readS15Fixed16(data, at: tagOffset + 8)
-        let Y = readS15Fixed16(data, at: tagOffset + 12)
-        let Z = readS15Fixed16(data, at: tagOffset + 16)
-        let sum = X + Y + Z
-        guard sum > 0.001, X >= 0, Y >= 0, Z >= 0 else { return nil }
-        return (X / sum, Y / sum)
-    }
-
-    private static func triangleArea(_ a: (Double, Double), _ b: (Double, Double), _ c: (Double, Double)) -> Double {
-        abs((a.0 * (b.1 - c.1) + b.0 * (c.1 - a.1) + c.0 * (a.1 - b.1)) * 0.5)
-    }
-
-    @MainActor
-    static func targetPrimaries(for screen: NSScreen?, isExternal: Bool, fallbackWideGamut: Bool) -> String {
-        guard let cg = screen?.colorSpace?.cgColorSpace,
-              let icc = cg.copyICCData() as Data?,
-              icc.count >= 132 else {
-            if isExternal { return fallbackWideGamut ? "dci-p3" : "bt.709" }
-            return fallbackWideGamut ? "display-p3" : "bt.709"
-        }
-
-        let tagCount = min(256, Int(readBE32(icc, at: 128)))
-        var rXY: (Double, Double)?
-        var gXY: (Double, Double)?
-        var bXY: (Double, Double)?
-
-        for i in 0..<tagCount {
-            let entryOff = 132 + i * 12
-            guard entryOff + 12 <= icc.count else { break }
-            let sig = String(data: icc[entryOff..<(entryOff + 4)], encoding: .ascii) ?? ""
-            let off = Int(readBE32(icc, at: entryOff + 4))
-            switch sig {
-            case "rXYZ": rXY = parseXYZTag(icc, tagOffset: off)
-            case "gXYZ": gXY = parseXYZTag(icc, tagOffset: off)
-            case "bXYZ": bXY = parseXYZTag(icc, tagOffset: off)
-            default: break
-            }
-        }
-
-        guard let r = rXY, let g = gXY, let b = bXY else {
-            if isExternal { return fallbackWideGamut ? "dci-p3" : "bt.709" }
-            return fallbackWideGamut ? "display-p3" : "bt.709"
-        }
-
-        let area = triangleArea(r, g, b)
-        let srgbArea = 0.1121
-        let p3Area = 0.1510
-        let bt2020Area = 0.2119
-
-        if area >= bt2020Area * 0.88 {
-            return DetectedGamut.bt2020.rawValue
-        }
-        if area >= p3Area * 0.90 && g.1 >= 0.65 && r.0 >= 0.65 {
-            return isExternal ? DetectedGamut.dciP3.rawValue : DetectedGamut.displayP3.rawValue
-        }
-        if area <= srgbArea * 1.12 {
-            return DetectedGamut.bt709.rawValue
-        }
-        return isExternal ? DetectedGamut.dciP3.rawValue : DetectedGamut.displayP3.rawValue
-    }
-}
-
 // MARK: - 9. Zero-Idle LAN Media Server & NAS Auto-Discovery (Bonjour / NWBrowser)
 
 struct DiscoveredLANServer: Identifiable, Hashable, Sendable {
@@ -1264,7 +1178,7 @@ struct ViewerProfile: Identifiable, Codable, Hashable, Sendable {
     }
 
     static var avatarsDirectory: URL {
-        let dir = cache.appendingPathComponent("Avatars", isDirectory: true)
+        let dir = LibrarySetup.directory.appendingPathComponent("Avatars", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -1291,12 +1205,29 @@ struct ViewerProfile: Identifiable, Codable, Hashable, Sendable {
         }
         if !list.contains(where: { $0.id == "default" }) { list.insert(.primary, at: 0) }
         if !list.contains(where: { $0.id == "guest" }) { list.append(.guest) }
+        let legacy = cache.appendingPathComponent("Avatars").standardizedFileURL
+        var migrated = false
+        for index in list.indices {
+            guard let path = list[index].avatarImagePath else { continue }
+            let source = URL(fileURLWithPath: path).standardizedFileURL
+            guard source.deletingLastPathComponent().path == legacy.path else { continue }
+            let destination = avatarsDirectory.appendingPathComponent(source.lastPathComponent)
+            if !FileManager.default.fileExists(atPath: destination.path) {
+                try? FileManager.default.copyItem(at: source, to: destination)
+            }
+            if FileManager.default.fileExists(atPath: destination.path) {
+                list[index].avatarImagePath = destination.path
+                migrated = true
+            }
+        }
+        if migrated { saveAll(list) }
         return list
     }
 
     static func saveAll(_ profiles: [ViewerProfile]) {
         if let data = try? JSONEncoder().encode(profiles) {
             defaults.set(data, forKey: "viewerProfiles")
+            LibrarySetup.save()
         }
     }
 }
@@ -3881,6 +3812,8 @@ final class WatchStatsStore {
 struct SMPTECalibrationView: View {
     @Environment(\.mavloAccent) private var accent
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.displayScale) private var displayScale
+    private let outline = RoundedRectangle(cornerRadius: 12, style: .continuous)
     @State private var pattern = "pluge"
 
     var body: some View {
@@ -3899,7 +3832,8 @@ struct SMPTECalibrationView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 280)
+                .fixedSize()
+                .padding(.trailing, 6)
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
 
@@ -3913,8 +3847,27 @@ struct SMPTECalibrationView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.14), lineWidth: 1))
+            .clipShape(outline)
+            .overlay {
+                if pattern == "overscan" {
+                    outline.strokeBorder(.orange, lineWidth: 1 / displayScale)
+                    outline.strokeBorder(.orange, lineWidth: 3)
+                        .mask {
+                            VStack(spacing: 0) {
+                                ForEach(0..<2) { row in
+                                    if row == 1 { Spacer() }
+                                    HStack {
+                                        Rectangle().frame(width: 32, height: 32)
+                                        Spacer()
+                                        Rectangle().frame(width: 32, height: 32)
+                                    }
+                                }
+                            }
+                        }
+                } else {
+                    outline.strokeBorder(.white.opacity(0.14), lineWidth: 1)
+                }
+            }
 
             Text(guideText)
                 .font(.caption)
@@ -4025,8 +3978,6 @@ struct SMPTECalibrationView: View {
                            height: min(geo.size.width, geo.size.height) * 0.62)
                     .position(x: geo.size.width / 2, y: geo.size.height / 2)
 
-                Rectangle()
-                    .stroke(.orange, lineWidth: 2)
                 Rectangle()
                     .inset(by: 16)
                     .stroke(.white.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [6, 6]))

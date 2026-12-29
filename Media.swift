@@ -114,7 +114,7 @@ struct Film: Identifiable, Hashable, Sendable {
         let episode = ep.flatMap { Int($0.2) }
         let date = raw.matches(of: /\b(?:19|20)\d\d\b/).first { $0.range.lowerBound != raw.startIndex }
         let year = date.map { String($0.0) } ?? ""
-        let quality = raw.firstMatch(of: /(?i)\b(?:2160p|1080p|720p|480p|bluray|blu-ray|bdmv|remux|web-dl|webrip|hdtv|x265|x264)\b/)
+        let quality = raw.firstMatch(of: /(?i)\b(?:4320p|8k|2160p|4k|uhd|1080[pi]|720p|576p|480p|bluray|blu-ray|bdmv|remux|web-dl|webrip|hdtv|x265|x264)\b/)
         let end = [ep?.range.lowerBound, date?.range.lowerBound, quality?.range.lowerBound].compactMap { $0 }.min() ?? raw.endIndex
         let clean = raw[..<end].trimmingCharacters(in: CharacterSet(charactersIn: " -(["))
         return (clean.isEmpty ? raw : clean, year, season, episode)

@@ -3,6 +3,19 @@ import Foundation
 @main
 struct TraktPlaybackPolicyTests {
     static func main() {
+        var retry = TraktLiveRetry()
+        let now = Date(), generation = retry.generation
+        retry.failed("movie", generation: generation, now: now)
+        precondition(!retry.take("movie", now: now.addingTimeInterval(4)))
+        precondition(!retry.take("other", now: now.addingTimeInterval(5)))
+        precondition(retry.take("movie", now: now.addingTimeInterval(5)))
+        precondition(!retry.take("movie", now: now.addingTimeInterval(6)))
+        retry.failed("movie", generation: generation, now: now.addingTimeInterval(6))
+        precondition(!retry.take("movie", now: now.addingTimeInterval(15)))
+        precondition(retry.take("movie", now: now.addingTimeInterval(16)))
+        retry.reset()
+        retry.failed("movie", generation: generation, now: now)
+        precondition(!retry.take("movie", now: .distantFuture))
         precondition(TraktPlaybackPolicy.restoredClient(current: nil, legacy: [nil, "  legacy-id\n"]) == "legacy-id")
         precondition(TraktPlaybackPolicy.restoredClient(current: "", legacy: ["legacy-id"]) == nil)
         precondition(TraktPlaybackPolicy.restoredClient(current: "existing", legacy: ["legacy-id"]) == nil)

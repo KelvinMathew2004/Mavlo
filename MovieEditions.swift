@@ -102,3 +102,28 @@ struct TVMatchIdentity {
         return serverID != nil || show.serverID != nil || year.isEmpty || show.year.isEmpty || year == show.year
     }
 }
+
+struct CopyQuality: Comparable {
+    let available: Bool
+    let width: Int
+    let remux: Bool
+    let bytes: Int
+    let local: Bool
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        if lhs.available != rhs.available { return !lhs.available }
+        if lhs.width != rhs.width { return lhs.width < rhs.width }
+        if lhs.remux != rhs.remux { return !lhs.remux }
+        if lhs.local != rhs.local { return !lhs.local }
+        return lhs.bytes < rhs.bytes
+    }
+
+    static func estimatedWidth(_ name: String) -> Int {
+        let tokens = Set(name.lowercased().split { !$0.isLetter && !$0.isNumber })
+        for (tags, width) in [(["4320p","8k"],7680), (["2160p","4k","uhd"],3840),
+                              (["1080p","1080i"],1920), (["720p"],1280), (["480p","576p"],720)] {
+            if tags.contains(where: { tokens.contains(Substring($0)) }) { return width }
+        }
+        return 0
+    }
+}

@@ -553,172 +553,6 @@ actor DynamicHDRAnalyzer {
     }
 }
 
-// MARK: - 5. Dedicated Audiophile USB / Thunderbolt DAC Integer + Hog Mode Controller
-
-final class AudiophileDACController: @unchecked Sendable {
-    struct EngagementResult: Sendable {
-        let engaged: Bool
-        let integerMode: Bool
-        let bitDepth: Int
-        let sampleRate: Double
-        var summary: String {
-            guard engaged else { return "" }
-            let rate = String(format: "%.1f kHz", sampleRate / 1000.0).replacingOccurrences(of: ".0 ", with: " ")
-            return integerMode ? "Integer Hog · \(bitDepth)-bit / \(rate)" : "Hog · \(bitDepth)-bit / \(rate)"
-        }
-    }
-
-    private let lock = NSLock()
-    private var hoggedDevice: AudioDeviceID = 0
-    private var modifiedStream: AudioStreamID = 0
-    private var originalFormat: AudioStreamBasicDescription?
-
-    func engage(deviceID: AudioDeviceID, preferredSampleRate: Double) -> EngagementResult {
-        release()
-        guard deviceID != 0 else { return EngagementResult(engaged: false, integerMode: false, bitDepth: 0, sampleRate: 0) }
-
-        let targetRate = preferredSampleRate >= 44100 ? preferredSampleRate : 48000.0
-
-        var streamsAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyStreams,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var streamsSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(deviceID, &streamsAddr, 0, nil, &streamsSize) == noErr,
-              streamsSize > 0 else {
-            return EngagementResult(engaged: false, integerMode: false, bitDepth: 0, sampleRate: 0)
-        }
-        let count = Int(streamsSize) / MemoryLayout<AudioStreamID>.size
-        var streams = [AudioStreamID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(deviceID, &streamsAddr, 0, nil, &streamsSize, &streams) == noErr,
-              let primaryStream = streams.first else {
-            return EngagementResult(engaged: false, integerMode: false, bitDepth: 0, sampleRate: 0)
-        }
-
-        var availAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioStreamPropertyAvailablePhysicalFormats,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var availSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(primaryStream, &availAddr, 0, nil, &availSize) == noErr,
-              availSize > 0 else {
-            return EngagementResult(engaged: false, integerMode: false, bitDepth: 0, sampleRate: 0)
-        }
-        let fmtCount = Int(availSize) / MemoryLayout<AudioStreamRangedDescription>.size
-        var formats = [AudioStreamRangedDescription](repeating: AudioStreamRangedDescription(), count: fmtCount)
-        guard AudioObjectGetPropertyData(primaryStream, &availAddr, 0, nil, &availSize, &formats) == noErr else {
-            return EngagementResult(engaged: false, integerMode: false, bitDepth: 0, sampleRate: 0)
-        }
-
-        let integerFormats = formats.filter { desc in
-            let f = desc.mFormat
-            guard f.mFormatID == kAudioFormatLinearPCM else { return false }
-            let isNonMixable = (f.mFormatFlags & kAudioFormatFlagIsNonMixable) != 0
-            let isSignedInt = (f.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
-            let isFloat = (f.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-            return isNonMixable && isSignedInt && !isFloat
-        }
-
-        let bestMatch = integerFormats
-            .filter { abs($0.mFormat.mSampleRate - targetRate) < 1.0 || ($0.mSampleRateRange.mMinimum <= targetRate && $0.mSampleRateRange.mMaximum >= targetRate) }
-            .max(by: { $0.mFormat.mBitsPerChannel < $1.mFormat.mBitsPerChannel })
-
-        guard var chosenASBD = bestMatch?.mFormat else {
-            return EngagementResult(engaged: false, integerMode: false, bitDepth: 0, sampleRate: 0)
-        }
-        chosenASBD.mSampleRate = targetRate
-
-        var hogAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyHogMode,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var myPID: pid_t = getpid()
-        let hogStatus = AudioObjectSetPropertyData(
-            deviceID, &hogAddr, 0, nil,
-            UInt32(MemoryLayout<pid_t>.size), &myPID
-        )
-        guard hogStatus == noErr else {
-            return EngagementResult(engaged: false, integerMode: false, bitDepth: 0, sampleRate: 0)
-        }
-
-        var physAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioStreamPropertyPhysicalFormat,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var savedFmt = AudioStreamBasicDescription()
-        var savedSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        let hadSaved = AudioObjectGetPropertyData(primaryStream, &physAddr, 0, nil, &savedSize, &savedFmt) == noErr
-
-        let setStatus = AudioObjectSetPropertyData(
-            primaryStream, &physAddr, 0, nil,
-            UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &chosenASBD
-        )
-
-        lock.lock()
-        hoggedDevice = deviceID
-        if setStatus == noErr {
-            modifiedStream = primaryStream
-            originalFormat = hadSaved ? savedFmt : nil
-        }
-        lock.unlock()
-
-        if setStatus != noErr {
-            release()
-            return EngagementResult(engaged: false, integerMode: false, bitDepth: 0, sampleRate: 0)
-        }
-
-        return EngagementResult(
-            engaged: true,
-            integerMode: true,
-            bitDepth: Int(chosenASBD.mBitsPerChannel),
-            sampleRate: targetRate
-        )
-    }
-
-    func release() {
-        lock.lock()
-        let dev = hoggedDevice
-        let stream = modifiedStream
-        let savedOriginal = originalFormat
-        hoggedDevice = 0
-        modifiedStream = 0
-        originalFormat = nil
-        lock.unlock()
-
-        if stream != 0, var orig = savedOriginal {
-            var physAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioStreamPropertyPhysicalFormat,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectSetPropertyData(
-                stream, &physAddr, 0, nil,
-                UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &orig
-            )
-        }
-        if dev != 0 {
-            var hogAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyHogMode,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var releasePID: pid_t = -1
-            AudioObjectSetPropertyData(
-                dev, &hogAddr, 0, nil,
-                UInt32(MemoryLayout<pid_t>.size), &releasePID
-            )
-        }
-    }
-
-    deinit {
-        release()
-    }
-}
-
 /// Automatically configures CoreAudio's preferred multichannel layout (`kAudioDevicePropertyPreferredChannelLayout`)
 /// on external HDMI/DisplayPort devices when playing 5.1 or 7.1 LPCM so macOS Audio MIDI Setup
 /// never silently collapses surround PCM to 2.0 stereo. Restores the original layout cleanly on stop.
@@ -1934,6 +1768,12 @@ actor CloudSyncManager {
         return value
     }()
 
+    func exchangePreferences(_ values: CloudPreferences.Snapshot, prior: Data?) throws -> CloudPreferences.Journal {
+        guard let root = iCloudDriveFile?.deletingLastPathComponent() else { throw CocoaError(.fileNoSuchFile) }
+        return try CloudPreferences.exchange(values, prior: prior, device: deviceID,
+                                             directory: root.appendingPathComponent("Preferences"))
+    }
+
     private var continuityDirectory: URL? {
         guard let legacy = iCloudDriveFile else { return nil }
         let directory = legacy.deletingLastPathComponent().appendingPathComponent("Continuity", isDirectory: true)
@@ -2988,7 +2828,7 @@ enum CinemaShaderCatalog {
         ]
         for raw in mirrors {
             guard let url = URL(string: raw) else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 15)
+            let req = URLRequest(url: url, timeoutInterval: 15)
             if let (data, resp) = try? await URLSession.shared.data(for: req),
                (resp as? HTTPURLResponse)?.statusCode == 200,
                data.count > 65_536 {
@@ -3894,6 +3734,7 @@ actor TraktHistorySync {
         var progress: Double?
         var watched: Bool
         var rating: Int?
+        // Playback and completion only. Ratings have their own timestamp.
         var updatedAt: TimeInterval
         var watchedAt: TimeInterval? = nil
         var ratedAt: TimeInterval? = nil
@@ -4164,14 +4005,14 @@ actor TraktHistorySync {
         for item in movieRatings {
             guard let r = item.rating, r > 0 else { continue }
             let ts = Self.parseDate(item.rated_at)
-            recordMovie(item.movie, entry: Entry(progress: nil, watched: false, rating: r, updatedAt: ts, ratedAt: ts))
+            recordMovie(item.movie, entry: Entry(progress: nil, watched: false, rating: r, updatedAt: 0, ratedAt: ts))
         }
 
         for item in epRatings {
             guard let r = item.rating, r > 0, let ep = item.episode else { continue }
             let ts = Self.parseDate(item.rated_at)
             recordEpisode(show: item.show, season: ep.season, episode: ep.number,
-                          entry: Entry(progress: nil, watched: false, rating: r, updatedAt: ts, ratedAt: ts))
+                          entry: Entry(progress: nil, watched: false, rating: r, updatedAt: 0, ratedAt: ts))
         }
 
         return snap.isEmpty && !snap.moviesComplete && !snap.episodesComplete ? nil : snap

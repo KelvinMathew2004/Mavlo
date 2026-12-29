@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 struct SubtitleStylePreset: Codable, Identifiable, Equatable {
@@ -61,5 +62,15 @@ enum PiPSubtitleSizing {
 
     static func pointSize(baseSize: CGFloat, scale: CGFloat, videoHeight: CGFloat) -> CGFloat {
         min(baseSize, max(CGFloat(SubtitlePresets.minimumSize), videoHeight * scale))
+    }
+}
+
+enum SubtitlePlacement {
+    static func bottom(screenHeight: CGFloat, picture: CGRect, height: CGFloat,
+                       percent: Double, inPicture: Bool, hudVisible: Bool = false) -> CGFloat {
+        let inset = inPicture ? max(0, screenHeight - picture.maxY) : 0
+        let travel = max(0, (inPicture ? picture.height : screenHeight) - height - 16)
+        let base = inset + 8 + travel * CGFloat(percent / 100)
+        return min(max(0, screenHeight - height - 8), hudVisible ? max(base, 126) : base)
     }
 }

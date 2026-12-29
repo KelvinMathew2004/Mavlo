@@ -209,7 +209,11 @@ struct APIError: LocalizedError {
 final class Trakt: ObservableObject {
     private static let callbackScheme = "mavlo"
     static let redirectURI = "\(callbackScheme)://oauth/trakt"
-    @Published var status = ""
+    private var liveRetry = TraktLiveRetry()
+    private var playbackStatusKey: String?
+    @Published var status = "" {
+        didSet { playbackStatusKey = nil }
+    }
     @Published var connecting = false
     @Published var connected = false
     @Published private(set) var watchStatus = ""
@@ -219,6 +223,7 @@ final class Trakt: ObservableObject {
     private var refreshTask: Task<String, Error>?
 
     private func invalidateSession() {
+        liveRetry.reset()
         sessionID = UUID()
         pending?.cancel()
         pending = nil
@@ -337,6 +342,7 @@ final class Trakt: ObservableObject {
                         throw APIError(message: "Trakt did not confirm the completed viewing.")
                     }
                     self.recordConfirmedWatch(for: record.mediaKey, at: record.watchedAt.timeIntervalSinceReferenceDate)
+                    if self.playbackStatusKey == record.mediaKey { self.status = "" }
                     self.completions.acknowledge(record.id)
                     self.persistCompletions()
                     let remaining = self.completions.pending(for: profile).count
@@ -476,7 +482,7 @@ final class Trakt: ObservableObject {
             nextCompletionRetry = .distantPast
             flushCompletions()
         } catch {
-            if sessionID == session { status = error.localizedDescription }
+            if sessionID == session { status = "Trakt sign-in failed. " + error.localizedDescription }
         }
     }
 
@@ -685,7 +691,7 @@ final class Trakt: ObservableObject {
                 status = rating > 0 ? "Rating synced to Trakt" : "Rating removed from Trakt"
             } catch {
                 guard sessionID == session, client == identifier, !Task.isCancelled else { return }
-                status = error.localizedDescription
+                status = (season == nil ? "Show rating" : "Season rating") + " update failed. " + error.localizedDescription
             }
         }
     }
@@ -709,7 +715,15 @@ final class Trakt: ObservableObject {
         return (path, ["movies": [title]])
     }
 
-    func send(_ film: Film, _ match: Match?, event: String, progress: Double = 0, rating: Int? = nil) {
+    func retryLiveStart(_ film: Film, _ match: Match?, progress: Double) {
+        guard connected, liveRetry.take(film.key) else { return }
+        send(film, match, event: "start", progress: progress, retrying: true)
+    }
+
+    func send(_ film: Film, _ match: Match?, event: String, progress: Double = 0, rating: Int? = nil,
+              retrying: Bool = false) {
+        if !retrying && rating == nil && event != "unknownWatch" { liveRetry.reset() }
+        let generation = liveRetry.generation
         guard activeProfileID != "guest" else { return }
         let completion = rating == nil && event == "stop" && progress.isFinite && progress >= 100
         if completion {
@@ -724,6 +738,7 @@ final class Trakt: ObservableObject {
         pending = Task {
             await previous?.value
             guard sessionID == session, client == identifier, connected, !Task.isCancelled else { return }
+            if retrying && liveRetry.generation != generation { return }
             var item: JSON = ["title": match?.title ?? match?.name ?? film.title]
             let date = film.episode == nil ? match?.release_date : match?.first_air_date
             if let year = Int(String((date ?? film.year).prefix(4))) { item["year"] = year }
@@ -756,11 +771,27 @@ final class Trakt: ObservableObject {
                     status = rating == 0 ? "Rating removed from Trakt" : "Rating synced to Trakt"
                 } else {
                     status = "Trakt · " + (response["action"] as? String ?? event)
+                    playbackStatusKey = film.key
                 }
             } catch {
                 guard sessionID == session, client == identifier, !Task.isCancelled else { return }
-                if event == "unknownWatch" { watchStatus = error.localizedDescription }
-                else { status = error.localizedDescription }
+                let detail = film.label + " · " + error.localizedDescription
+                if event == "unknownWatch" {
+                    watchStatus = "Watch history update failed · " + detail
+                } else if rating != nil {
+                    status = "Rating update failed · " + detail
+                } else {
+                    if event == "start", let network = error as? URLError,
+                       [.networkConnectionLost, .timedOut, .notConnectedToInternet, .cannotConnectToHost,
+                        .cannotFindHost, .dnsLookupFailed].contains(network.code) {
+                        guard liveRetry.generation == generation else { return }
+                        liveRetry.failed(film.key, generation: generation)
+                        status = "Live tracking interrupted. Retrying during playback · " + detail
+                    } else {
+                        status = "Live playback update failed · " + detail
+                    }
+                    playbackStatusKey = film.key
+                }
             }
         }
     }

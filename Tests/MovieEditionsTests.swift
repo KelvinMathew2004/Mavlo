@@ -3,6 +3,14 @@ import Foundation
 @main
 struct MovieEditionsTests {
     static func main() throws {
+        func rank(_ filename: String, online: Bool = true) -> CopyQuality {
+            CopyQuality(available: online, width: CopyQuality.estimatedWidth(filename),
+                        remux: filename.contains("REMUX"), bytes: 0, local: true)
+        }
+        precondition(rank("Arrival.2160p.mkv") > rank("Arrival.1080p.REMUX.mkv"))
+        precondition(rank("Show.S01E01.4K.mkv") > rank("Show.S01E01.720p.mkv"))
+        precondition(rank("Film.UHD.mkv", online: false) < rank("Film.1080p.mkv"))
+        precondition(rank("Film.1080p.REMUX.mkv") > rank("Film.1080p.mkv"))
         let theatrical = String(repeating: "a", count: 64)
         let directors = String(repeating: "b", count: 64)
         let remake = String(repeating: "c", count: 64)

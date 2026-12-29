@@ -3,12 +3,66 @@ import SwiftUI
 
 struct TheaterSetupSection: View {
     @State private var presenting = false
+    @AppStorage(CinemaPresetStore.storageKey) private var savedPresets = Data()
+    @State private var connected: [String: String] = [:]
+
+    private func updateDisplays() {
+        var names = [String: String]()
+        var store = CinemaPresetStore(data: savedPresets)
+        var changed = false
+        for screen in NSScreen.screens {
+            let output = DisplaySync.resolveOutput(for: screen)
+            guard let key = CinemaDisplayIdentity.key(for: output.displayID) else { continue }
+            names[key] = output.displayName
+            if var preset = store.preset(for: key), preset.displayName != output.displayName {
+                preset.displayName = output.displayName
+                store.save(preset, for: key)
+                changed = true
+            }
+        }
+        connected = names
+        if changed {
+            savedPresets = store.data
+            LibrarySetup.save()
+        }
+    }
 
     var body: some View {
         Section("Home Theater") {
             Button("Set Up Home Theater…", systemImage: "tv.and.mediabox") { presenting = true }
         }
         .sheet(isPresented: $presenting) { TheaterSetupView() }
+        .onAppear { updateDisplays() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            updateDisplays()
+        }
+
+        let presets = CinemaPresetStore(data: savedPresets).presets
+        if !presets.isEmpty {
+            Section("Saved Home Theater Setups") {
+                ForEach(presets.keys.sorted(), id: \.self) { key in
+                    if let preset = presets[key] {
+                        DisclosureGroup {
+                            LabeledContent("Match Movie Frame Rate", value: preset.matchFrameRate ? "On" : "Off")
+                            LabeledContent("Motion Smoothing", value: preset.motionSmoothing ? "On" : "Off")
+                            LabeledContent("Dim Other Screens", value: preset.blackoutOtherScreens ? "On" : "Off")
+                            LabeledContent("Native HDR", value: preset.nativeHDR && !preset.mode.forcesSDR ? "On" : "Off")
+                            LabeledContent("Upscale HD Video", value: preset.upscale ? "On" : "Off")
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(connected[key] ?? preset.displayName ?? "Display " + String(key.prefix(6)))
+                                    Text(preset.mode.title).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(connected[key] == nil ? "Disconnected" : "Connected")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -85,6 +139,7 @@ struct TheaterSetupView: View {
                             var store = CinemaPresetStore(data: savedPresets)
                             store.remove(for: key)
                             savedPresets = store.data
+                            LibrarySetup.save()
                             loadPicture()
                         }
                     }
@@ -118,8 +173,10 @@ struct TheaterSetupView: View {
                     var store = CinemaPresetStore(data: savedPresets)
                     store.save(CinemaPreset(mode: mode, matchFrameRate: settingMatch,
                                            motionSmoothing: settingSmoothing, blackoutOtherScreens: settingBlackout,
-                                           nativeHDR: settingNativeHDR, upscale: settingUpscale), for: key)
+                                           nativeHDR: settingNativeHDR, upscale: settingUpscale,
+                                           displayName: display?.displayName), for: key)
                     savedPresets = store.data
+                    LibrarySetup.save()
                     if let audio {
                         UserDefaults.standard.set(audio.uid, forKey: "preferredAudioDevice")
                         // Automatic selects encoded output only for an advertised capable HDMI route.

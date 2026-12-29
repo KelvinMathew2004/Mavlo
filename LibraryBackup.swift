@@ -70,10 +70,11 @@ struct LibraryBackup: Codable {
     private static let flags: Set<String> = [
         "matchRefreshRate", "motionSmoothing", "enableNativeAppleHDR", "enableGpuNext",
         "enableCinemaUpscaling", "enableIVTC", "blackoutOtherScreens", "enableSkipSegments",
-        "autoSkipIntro", "autoplayNextEpisode", "autoSkipCredits", "autoPiPOnBackground",
+        "autoSkipIntro", "autoplayNextEpisode", "autoSkipCredits", "autoSkipMovieCredits", "autoPiPOnBackground",
         "autoFetchMissingSubs", "autoTranslateMissingSubs", "keepBlackBars", "disableAmbient", "disableAutoSyncSubs",
         "enableSpatialAudio", "enableDACIntegerMode", "enableLoudnessNorm", "subBackdrop",
-        "cleanSDHSubs", "hideSubs", "smartForcedSubs"
+        "cleanSDHSubs", "hideSubs", "smartForcedSubs", "keepPlaybackControlsVisible",
+        "winterSnowEnabled", "rateOpenLetterboxd", "rateOpenIMDb"
     ]
     private static let texts: Set<String> = [
         "hdrBrightness", "audioMode", "headphoneSpatialMode", "remoteStreamQuality",

@@ -30,7 +30,7 @@ MAVLO_STANDALONE=1 MAVLO_VERSION="$VERSION" MAVLO_SIGNING_IDENTITY="$SIGN_ID" ba
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 APP="$STAGE/Mavlo.app"
-ditto --noextattr --norsrc Mavlo.app "$APP"
+ditto --noextattr --norsrc "$(readlink Mavlo.app)" "$APP"
 
 # 2. Bundle ffmpeg & ffprobe so end users need zero Homebrew dependencies
 mkdir -p "$APP/Contents/Helpers"

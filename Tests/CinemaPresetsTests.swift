@@ -33,6 +33,13 @@ import Foundation
         precondition(restored.preset(for: "projector-uuid") == nil)
         precondition(CinemaPresetStore(data: Data("invalid".utf8)).presets.isEmpty)
         precondition(prefs.bool(forKey: "motionSmoothing"))
+        let legacy = Data(#"{"presets":{"display":{"matchFrameRate":true,"motionSmoothing":false,"nativeHDR":false,"mode":"projectorBright","blackoutOtherScreens":true,"upscale":false}}}"#.utf8)
+        var oldStore = CinemaPresetStore(data: legacy)
+        precondition(oldStore.preset(for: "display") == bright)
+        var named = bright
+        named.displayName = "EPSON PJ"
+        oldStore.save(named, for: "display")
+        precondition(CinemaPresetStore(data: oldStore.data).preset(for: "display") == named)
         print("Cinema preset checks passed")
     }
 }

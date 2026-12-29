@@ -3,6 +3,15 @@ import Foundation
 @main
 struct SubtitlePresetsTests {
     static func main() throws {
+        let letterbox = CGRect(x: 0, y: 70, width: 960, height: 400)
+        func bottom(_ percent: Double, picture: Bool, hud: Bool = false) -> CGFloat {
+            SubtitlePlacement.bottom(screenHeight: 540, picture: letterbox, height: 40,
+                                     percent: percent, inPicture: picture, hudVisible: hud)
+        }
+        precondition(bottom(0, picture: false) == 8 && bottom(0, picture: true) == 78)
+        precondition(bottom(50, picture: false) == bottom(50, picture: true))
+        precondition(bottom(100, picture: false) == 492 && bottom(100, picture: true) == 422)
+        precondition(bottom(0, picture: true, hud: true) == 126)
         let suite = "MavloSubtitleTests." + UUID().uuidString
         let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }

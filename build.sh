@@ -12,17 +12,23 @@ if ! git -C "$source_dir" apply --reverse --check "$PWD/hdmi.patch" 2>/dev/null;
     git -C "$source_dir" apply "$PWD/hdmi.patch"
 fi
 export CLANG_MODULE_CACHE_PATH="$TMPDIR/MavloModules"
+bash tools/build-lua.sh "$PWD/.build"
+lua_options=(-Dlua=lua5.2 "-Dpkg_config_path=$PWD/.build")
 if [ ! -f "$source_dir/build/build.ninja" ]; then
-    meson setup "$source_dir/build" "$source_dir" -Dlibmpv=true -Dlua=luajit -Dtests=false
-fi
-if [ ! -e "$source_dir/build/libmpv.2.dylib" ]; then
-    meson configure "$source_dir/build" -Dlibmpv=true
+    meson setup "$source_dir/build" "$source_dir" -Dlibmpv=true "${lua_options[@]}" -Dtests=false
+else
+    meson setup --reconfigure "$source_dir/build" "$source_dir" -Dlibmpv=true "${lua_options[@]}"
 fi
 ninja -C "$source_dir/build" -j6 libmpv.2.dylib
+if otool -L "$source_dir/build/libmpv.2.dylib" | grep -qi luajit; then
+    echo "Refusing to package LuaJIT in a hardened app" >&2
+    exit 1
+fi
 stage=$(mktemp -d)
 app="$stage/Mavlo.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"
 mkdir -p "$app/Frameworks"
+cp .build/lua-5.2.4/doc/readme.html "$app/Resources/Lua-LICENSE.html"
 cp "$source_dir/build/libmpv.2.dylib" "$app/Frameworks/"
 if [ -d assets/avatars ]; then mkdir -p "$app/Resources/Avatars" && cp -f assets/avatars/*.png "$app/Resources/Avatars/" 2>/dev/null || true; fi
 if [ -f Logo.png ]; then cp -f Logo.png "$app/Resources/Logo.png"; fi
@@ -134,8 +140,21 @@ if [ "$identity" = "-" ]; then
 else
     codesign --force --options runtime --timestamp --entitlements "$PWD/release.entitlements" --sign "$identity" "$stage/Mavlo.app"
 fi
-if [ -d Mavlo.app ]; then
+# File Provider can attach FinderInfo to .app bundles even in pinned folders.
+# Keep each checkout's signed output local and preserve the project launch path.
+output="$HOME/Library/Developer/Mavlo/$(printf '%s' "$PWD" | shasum -a 256 | cut -c1-16)"
+mkdir -p "$output"
+new=$(mktemp -d "$output/build.XXXXXXXX")
+ditto --noextattr --norsrc "$stage/Mavlo.app" "$new/Mavlo.app"
+codesign --verify --deep --strict "$new/Mavlo.app"
+if [ -e "$output/Mavlo.app" ]; then
+    mv "$output/Mavlo.app" "$stage/previous-local.app"
+fi
+mv "$new/Mavlo.app" "$output/Mavlo.app"
+rmdir "$new"
+if [ -L Mavlo.app ]; then
+    unlink Mavlo.app
+elif [ -d Mavlo.app ]; then
     mv Mavlo.app "$stage/previous.app"
 fi
-ditto --noextattr --norsrc "$stage/Mavlo.app" Mavlo.app
-codesign --verify --deep --strict Mavlo.app
+ln -s "$output/Mavlo.app" Mavlo.app

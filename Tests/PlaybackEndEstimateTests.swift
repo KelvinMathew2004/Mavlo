@@ -32,6 +32,24 @@ struct PlaybackEndEstimateTests {
         precondition(local(post: true) == nil)
         precondition(local(labels: ["End Credits", "Bonus Scene"]) == nil)
         precondition(local(labels: ["End Credits", "After the Credits"]) == nil)
+        func target(_ chapters: [(Double, String)], mid: Bool? = false, post: Bool? = false,
+                    start: Double = 6600) -> Double? {
+            PlaybackEndEstimate.movieSkipTarget(start: start, duration: 7200, chapters: chapters,
+                                                mid: mid, post: post)
+        }
+        let midScene = (6800.0, "Mid-credits scene")
+        let postScene = (7100.0, "Post-credits scene")
+        precondition(target([]) == 7200)
+        precondition(target([], mid: nil, post: nil) == nil)
+        precondition(target([], post: true) == nil)
+        precondition(target([postScene], mid: true, post: true) == nil)
+        precondition(target([postScene], post: true) == 7100)
+        precondition(target([midScene], mid: true) == 6800)
+        precondition(target([postScene, midScene], mid: true, post: true) == 6800)
+        precondition(target([postScene, midScene], mid: true, post: true, start: 6900) == 7100)
+        precondition(target([midScene], mid: true, start: 6800) == nil)
+        precondition(target([(6900, "Credits scene")]) == 6900)
+        precondition(target([], start: 1500) == nil)
         for enabled in [true, false] {
             for current in [nil, 1] {
                 for next in [nil, 2] {
