@@ -3,6 +3,19 @@ set -eu
 cd "$(dirname "$0")"
 source_dir=${MAVLO_MPV_DIR:-"$PWD/.build/mpv"}
 identity=${MAVLO_SIGNING_IDENTITY:--}
+sparkle=()
+sign_flags=(--force --sign "$identity")
+if [ "$identity" != "-" ]; then
+    sign_flags+=(--options runtime --timestamp)
+fi
+if [ -n "${MAVLO_BUILD_NUMBER:-}" ]; then
+    if [[ ! "$MAVLO_BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+        echo "MAVLO_BUILD_NUMBER must be a positive integer" >&2
+        exit 2
+    fi
+    sparkle_path=$(bash setup_sparkle.sh --framework-path)
+    sparkle=(-D MAVLO_SPARKLE -F "$sparkle_path" -framework Sparkle)
+fi
 if [ ! -d "$source_dir" ]; then
     mkdir -p "$(dirname "$source_dir")"
     git clone --filter=blob:none https://github.com/mpv-player/mpv.git "$source_dir"
@@ -46,12 +59,14 @@ if [ "$identity" = "-" ]; then
 else
     codesign --force --options runtime --timestamp --sign "$identity" "$app/Helpers/mavlo-direct-stream"
 fi
-xcrun actool "$PWD/Mavlo.icon" "$PWD/Ratings.xcassets" --compile "$app/Resources" --app-icon Mavlo --platform macosx --minimum-deployment-target 27.0 --target-device mac --output-partial-info-plist "$stage/icon.plist"
+xcrun actool "$PWD/Mavlo.icon" "$PWD/Ratings.xcassets" "$PWD/Appearance.xcassets" \
+    --compile "$app/Resources" --app-icon Mavlo --accent-color AccentColor \
+    --platform macosx --minimum-deployment-target 27.0 --target-device mac --output-partial-info-plist "$stage/icon.plist"
 xcrun -sdk macosx metal -c ShelfEdge.metal -o "$stage/ShelfEdge.air"
 xcrun -sdk macosx metallib "$stage/ShelfEdge.air" -o "$app/Resources/default.metallib"
 clang -fobjc-arc -DGL_SILENCE_DEPRECATION -I"$source_dir/include" -c MovieView.m -o "$stage/MovieView.o"
 swiftc -j 5 -swift-version 5 -enable-bare-slash-regex -module-cache-path "$CLANG_MODULE_CACHE_PATH" -parse-as-library *.swift \
-    -import-objc-header MovieView.h "$stage/MovieView.o" -framework OpenGL -framework MetalFX -L"$source_dir/build" -lmpv \
+    ${sparkle[@]+"${sparkle[@]}"} -import-objc-header MovieView.h "$stage/MovieView.o" -framework OpenGL -framework MetalFX -L"$source_dir/build" -lmpv \
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks -o "$app/MacOS/Mavlo"
 cp LICENSE LICENSE-Mavlo.txt "$app/Resources/"
 cp -R ambient "$app/Resources/"
@@ -100,6 +115,34 @@ cat > "$app/Info.plist" <<'PLIST'
 PLIST
 /usr/libexec/PlistBuddy -c "Merge $stage/icon.plist" "$app/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${MAVLO_VERSION:-1.0.0}" "$app/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${MAVLO_VERSION:-1.0.0}" "$app/Info.plist"
+if [ -n "${MAVLO_BUILD_NUMBER:-}" ]; then
+    framework="$app/Frameworks/Sparkle.framework"
+    ditto --noextattr --norsrc "$sparkle_path/Sparkle.framework" "$framework"
+    rm -rf "$framework/Versions/B/XPCServices" "$framework/XPCServices"
+    codesign "${sign_flags[@]}" "$framework/Versions/B/Autoupdate"
+    codesign "${sign_flags[@]}" "$framework/Versions/B/Updater.app"
+    codesign "${sign_flags[@]}" "$framework"
+    cp "$sparkle_path/LICENSE" "$app/Resources/Sparkle-LICENSE.txt"
+    python3 - "$app/Info.plist" "$MAVLO_BUILD_NUMBER" <<'SPARKLE_PLIST'
+import base64
+import plistlib
+import sys
+from pathlib import Path
+
+plist, number = Path(sys.argv[1]), sys.argv[2]
+public_key = Path("sparkle-public-key.txt").read_text().strip()
+if len(base64.b64decode(public_key, validate=True)) != 32:
+    sys.exit("Invalid Sparkle public key")
+info = plistlib.loads(plist.read_bytes())
+info.update(CFBundleVersion=number, LSMinimumSystemVersion="27.0",
+            SUFeedURL="https://raw.githubusercontent.com/KelvinMathew2004/Mavlo/main/appcast.xml",
+            SUPublicEDKey=public_key, SUEnableAutomaticChecks=True,
+            SUAutomaticallyUpdate=False, SUAllowsAutomaticUpdates=False,
+            SUAllowsPackageUpdates=False, SUVerifyUpdateBeforeExtraction=True,
+            SURequireSignedFeed=True, SURequireFeedBundleIdentifier=True)
+plist.write_bytes(plistlib.dumps(info))
+SPARKLE_PLIST
+fi
 # Auto-detect provisioning profile & generate matching release.entitlements
 python3 - "$PWD" "$app" <<'ENT_PY'
 import glob, os, plistlib, shutil, subprocess, sys

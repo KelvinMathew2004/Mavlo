@@ -19,6 +19,9 @@ def verify_linkage(app):
     direct_stream = contents / "Helpers/mavlo-direct-stream"
     if direct_stream.is_file():
         roots.append(direct_stream)
+    sparkle = framework_dir / "Sparkle.framework/Versions/B"
+    if sparkle.is_dir():
+        roots.extend([sparkle / "Autoupdate", sparkle / "Updater.app/Contents/MacOS/Updater"])
     pending = [(binary, binary) for binary in roots]
     checked = set()
     while pending:
@@ -28,7 +31,7 @@ def verify_linkage(app):
         checked.add((binary, executable))
         if not binary.is_file():
             raise ValueError(f"Missing binary: {binary.relative_to(contents)}")
-        output = subprocess.check_output(["/usr/bin/otool", "-L", str(binary)], text=True)
+        output = subprocess.check_output(["/usr/bin/otool", "-arch", "arm64", "-L", str(binary)], text=True)
         for line in output.splitlines()[1:]:
             match = re.match(r"^\s+(.+) \(compatibility version ", line)
             if not match:
@@ -42,6 +45,15 @@ def verify_linkage(app):
                 target = binary.parent / reference.removeprefix("@loader_path/")
             elif reference.startswith("@executable_path/"):
                 target = executable.parent / reference.removeprefix("@executable_path/")
+            elif reference == "@rpath/Sparkle.framework/Versions/B/Sparkle":
+                target = sparkle / "Sparkle"
+                if binary == target:
+                    continue
+                load_commands = subprocess.check_output(
+                    ["/usr/bin/otool", "-arch", "arm64", "-l", str(executable)], text=True)
+                if not re.search(r"cmd LC_RPATH\s+cmdsize \d+\s+path @executable_path/\.\./Frameworks ",
+                                 load_commands):
+                    raise ValueError(f"{binary.name} is missing Sparkle's framework runpath")
             elif reference == f"@rpath/{binary.name}" and binary.parent == framework_dir:
                 continue  # A dylib's own install name.
             else:

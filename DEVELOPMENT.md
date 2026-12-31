@@ -114,6 +114,20 @@ python3 tools/verify_release_bundle.py "/Volumes/Mavlo/Mavlo.app"
 
 The standalone DMG build generates `Contents/Resources/DependencyNotices/manifest.json` inside Mavlo.app. It records the bundled libraries and helpers, installed version or commit, original binary SHA-256, upstream source links, available installed license notices, and the mpv HDMI patch. Packages marked `review_required` need additional notice review before distribution. The current local helper build enables GPL components and version 3 licensing. The release review tracks the project license, corresponding sources and build inputs, and permissions for bundled assets. [FFmpeg licensing guidance](https://ffmpeg.org/legal.html)
 
+### Sparkle releases
+
+Mavlo uses Sparkle 2.11.1 for update-enabled builds. The public EdDSA key is in `sparkle-public-key.txt`. Run `bash setup_sparkle.sh` on the publishing Mac to initialize or locate the `mavlo` Keychain entry. On another Mac, import the existing release key through Sparkle's `generate_keys` before publishing. Keep any private-key backup outside the checkout.
+
+Prepare a notarized installer, notarized Sparkle ZIP, and signed appcast locally:
+
+```sh
+MAVLO_NOTARY_PROFILE=mavlo-notary bash release.sh 1.4.1 141 "Release notes"
+```
+
+Use a build number higher than the last one published. To publish, supply `dist/Mavlo-<version>-Source.tar.gz` with the corresponding source and build inputs, including a `./Mavlo-<version>.tar.gz` git archive of the commit being released. Run the command above with `--publish` before the version on a clean `main` with GitHub CLI access. It verifies the draft uploads, publishes the release, and then pushes the signed `appcast.xml` to `main`. Older Mavlo installs use the Apple Silicon DMG on the same release to move to the first Sparkle-enabled version.
+
+Full Sparkle ZIPs from published builds stay in `.releases/history/` for delta generation. Keep recent archives there or copy them from GitHub Releases when moving to another Mac. The first Sparkle release needs only a full archive. Later releases include up to three deltas when Sparkle finds compatible bases and the patches are smaller. GitHub's raw endpoint serves the appcast. GitHub Releases serves the ZIP and deltas.
+
 ## Companion development
 
 The [Companion development prototype](Companion/README.md) contains an experimental SwiftUI and AVKit player for Apple TV, iPad, and iPhone.

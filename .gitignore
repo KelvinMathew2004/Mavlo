@@ -16,3 +16,5 @@ dist/
 /AUDIT.md
 /ROADMAP.md
 /Companion/PROVIDER_EXTENSIONS.md
+
+/.releases/

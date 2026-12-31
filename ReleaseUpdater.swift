@@ -4,8 +4,10 @@ import SwiftUI
 @MainActor
 final class ReleaseUpdater: ObservableObject {
     static let automaticKey = "automaticallyCheckForUpdates"
+    static var automaticChecksEnabled: Bool {
+        UserDefaults.standard.object(forKey: automaticKey) as? Bool ?? true
+    }
     private let lastCheckedKey = "lastGitHubUpdateCheck"
-    private let lastOfferedKey = "lastGitHubUpdateOffered"
 
     @Published private(set) var status = ""
     @Published private(set) var available: SignedRelease?
@@ -19,14 +21,13 @@ final class ReleaseUpdater: ObservableObject {
     }
 
     func checkIfDue() async {
-        guard UserDefaults.standard.bool(forKey: Self.automaticKey) else { return }
+        guard Self.automaticChecksEnabled else { return }
         let elapsed = Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: lastCheckedKey)
         guard elapsed >= 24 * 3600 || elapsed < 0 else { return }
         await check(automatic: true)
     }
 
-    func acknowledgeOffer() {
-        if let automaticOffer { UserDefaults.standard.set(automaticOffer, forKey: lastOfferedKey) }
+    func dismissAutomaticOffer() {
         automaticOffer = nil
     }
 
@@ -51,9 +52,8 @@ final class ReleaseUpdater: ObservableObject {
             let update = try SignedRelease.latest(from: data, installedVersion: installedVersion)
             available = update
             status = update.map { "Mavlo \($0.version) is available." } ?? "You’re on the latest stable release."
-            if automatic, UserDefaults.standard.bool(forKey: Self.automaticKey),
-               let update, UserDefaults.standard.string(forKey: lastOfferedKey) != update.version {
-                automaticOffer = update.version
+            if automatic, Self.automaticChecksEnabled {
+                automaticOffer = update?.version
             }
         } catch {
             status = (error as? SignedRelease.ManifestError)?.errorDescription ?? "Couldn’t check GitHub for updates. Try again later."
@@ -125,14 +125,26 @@ final class ReleaseUpdater: ObservableObject {
     }
 }
 
+struct SoftwareUpdateAppIcon: View {
+    var body: some View {
+        Image(nsImage: NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath))
+            .resizable()
+            .scaledToFit()
+            .frame(width: 32, height: 32)
+            .accessibilityHidden(true)
+    }
+}
+
 struct ReleaseUpdateView: View {
     @ObservedObject var updater: ReleaseUpdater
     @Environment(\.dismiss) private var dismiss
-    @AppStorage(ReleaseUpdater.automaticKey) private var automaticallyCheck = false
+    @Environment(\.mavloAccent) private var accent
+    @AppStorage(ReleaseUpdater.automaticKey) private var automaticallyCheck = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
+                SoftwareUpdateAppIcon()
                 Text("Software Updates").font(.title2.bold())
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -165,6 +177,7 @@ struct ReleaseUpdateView: View {
                     Button("Check Now") { Task { await updater.check() } }
                         .disabled(updater.checking || updater.downloading)
                     Link("View GitHub Releases", destination: SignedRelease.releasesURL)
+                        .foregroundStyle(accent.color)
                 }
             }
             .formStyle(.grouped)
@@ -173,7 +186,7 @@ struct ReleaseUpdateView: View {
         .frame(width: 490, height: 370)
         .onChange(of: automaticallyCheck) { _, enabled in
             if enabled { Task { await updater.checkIfDue() } }
-            else { updater.acknowledgeOffer() }
+            else { updater.dismissAutomaticOffer() }
         }
     }
 }

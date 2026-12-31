@@ -130,6 +130,10 @@ while queue:
     for dep in otool_deps(target):
         if dep.startswith(SYS_PREFIXES):
             continue
+        if dep == "@rpath/Sparkle.framework/Versions/B/Sparkle":
+            if not (frameworks / dep.removeprefix("@rpath/")).is_file():
+                raise RuntimeError("Missing embedded Sparkle framework")
+            continue
         base = os.path.basename(dep)
         if not is_exe and base == target.name:
             continue
@@ -206,7 +210,7 @@ fi
 
 if [ "$SIGN_ID" != "-" ]; then
     echo "==> Submitting DMG for Apple Notarization (profile: $MAVLO_NOTARY_PROFILE)..."
-    xcrun notarytool submit "$DMG_OUT" --keychain-profile "$MAVLO_NOTARY_PROFILE" --wait
+    xcrun notarytool submit "$DMG_OUT" --keychain-profile "$MAVLO_NOTARY_PROFILE" --no-s3-acceleration --wait
     xcrun stapler staple "$DMG_OUT"
     xcrun stapler validate "$DMG_OUT"
     spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_OUT"

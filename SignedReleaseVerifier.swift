@@ -44,7 +44,8 @@ enum SignedReleaseVerifier {
 
     static func verifySignature(_ file: URL, requirement: String, deep: Bool = false) -> Bool {
         if deep, !run("/usr/bin/codesign", ["--verify", "--deep", "--strict", file.path]) { return false }
-        return run("/usr/bin/codesign", ["--verify", "--strict", "-R", requirement, file.path])
+        // A leading "=" tells codesign to parse literal requirement text.
+        return run("/usr/bin/codesign", ["--verify", "--strict", "-R", "=" + requirement, file.path])
     }
 
     private static func acceptedByGatekeeper(_ app: URL) -> Bool {

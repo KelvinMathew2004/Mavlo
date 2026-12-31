@@ -5641,6 +5641,9 @@ struct Preferences: View {
     @AppStorage("mavloAccentChoice") private var accentChoice: AccentChoice = .amber
     @ObservedObject var library: Library
     @ObservedObject var trakt: Trakt
+#if MAVLO_SPARKLE
+    @ObservedObject var appUpdater: AppUpdater
+#endif
     @Environment(\.dismiss) var dismiss
     @AppStorage("hdrBrightness") var hdrBrightness = "auto"
     @AppStorage("matchRefreshRate") var matchRefreshRate = true
@@ -6836,6 +6839,14 @@ struct Preferences: View {
             Tab("Controls", systemImage: "keyboard") {
                 PlaybackShortcutsSettings()
             }
+#if MAVLO_SPARKLE
+            Tab("Updates", systemImage: "arrow.down.circle") {
+                Form {
+                    UpdatesSettingsSection(updater: appUpdater)
+                }
+                .formStyle(.grouped)
+            }
+#endif
         }
         .frame(width: 530, height: 500)
         .tint(accent.color)
@@ -6988,8 +6999,13 @@ struct Mavlo: App {
     }
     @NSApplicationDelegateAdaptor(MavloAppDelegate.self) private var appDelegate
     @StateObject private var library = Library()
+#if MAVLO_SPARKLE
+    @StateObject private var appUpdater = AppUpdater()
+#else
     @StateObject private var releaseUpdater = ReleaseUpdater()
     @State private var updatesOpen = false
+    @State private var updateOfferOpen = false
+#endif
     @State private var splashVisible = true
     @AppStorage("offeredFirstLaunchTheaterSetup") private var offeredTheaterSetup = false
     @State private var theaterOfferOpen = false
@@ -7015,13 +7031,14 @@ struct Mavlo: App {
         library.openDropped(urls: panel.urls)
     }
 
+#if !MAVLO_SPARKLE
     private func presentAutomaticUpdateIfPossible() {
-        guard scenePhase == .active, !library.playing, !updatesOpen,
-              UserDefaults.standard.bool(forKey: ReleaseUpdater.automaticKey),
+        guard scenePhase == .active, !library.playing, !updatesOpen, !updateOfferOpen,
+              ReleaseUpdater.automaticChecksEnabled,
               releaseUpdater.automaticOffer != nil else { return }
-        releaseUpdater.acknowledgeOffer()
-        updatesOpen = true
+        updateOfferOpen = true
     }
+#endif
 
     var body: some Scene {
         WindowGroup {
@@ -7058,16 +7075,21 @@ struct Mavlo: App {
             .background(WindowTitleHider().allowsHitTesting(false))
             .task {
                 MavloAppDelegate.sharedLibrary = library
+#if MAVLO_SPARKLE
+                appUpdater.isPlaying = { [weak library] in library?.playing == true }
+#endif
                 library.listenForDirectMovieShares()
                 try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
                 if !library.initialScanDone { library.scan() }
             }
+#if !MAVLO_SPARKLE
             .task {
                 while !Task.isCancelled {
                     await releaseUpdater.checkIfDue()
                     try? await Task.sleep(for: .seconds(3600))
                 }
             }
+#endif
             .task {
                 while !Task.isCancelled {
                     await library.syncTraktAutomatically()
@@ -7085,14 +7107,18 @@ struct Mavlo: App {
                 if phase == .active {
                     library.rescanIfNeeded()
                     Task { await library.syncTraktAutomatically() }
+#if !MAVLO_SPARKLE
                     Task { await releaseUpdater.checkIfDue() }
                     presentAutomaticUpdateIfPossible()
+#endif
                 }
             }
+#if !MAVLO_SPARKLE
             .onChange(of: releaseUpdater.automaticOffer) { _, _ in presentAutomaticUpdateIfPossible() }
             .onChange(of: library.playing) { _, playing in
                 if !playing { presentAutomaticUpdateIfPossible() }
             }
+#endif
             .alert("Set Up Home Theater?", isPresented: $theaterOfferOpen) {
                 Button("Set Up") { theaterSetupOpen = true }
                 Button("Later", role: .cancel) { }
@@ -7114,9 +7140,21 @@ struct Mavlo: App {
             } message: {
                 Text("Enter seconds, minutes:seconds, or hours:minutes:seconds.")
             }
+#if !MAVLO_SPARKLE
+            .alert("Update Available", isPresented: $updateOfferOpen, presenting: releaseUpdater.automaticOffer) { _ in
+                Button("View Update…") {
+                    releaseUpdater.dismissAutomaticOffer()
+                    updatesOpen = true
+                }
+                Button("Later", role: .cancel) { releaseUpdater.dismissAutomaticOffer() }
+            } message: { version in
+                Text("Mavlo \(version) is ready to download.")
+            }
             .sheet(isPresented: $updatesOpen) {
                 ReleaseUpdateView(updater: releaseUpdater)
+                    .modifier(MavloAccentScope(film: nil, backdrop: nil))
             }
+#endif
             .onContinueUserActivity(CSSearchableItemActionType) { activity in
                 if let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String { library.openFromSpotlight(id: id) }
             }
@@ -7181,10 +7219,15 @@ struct Mavlo: App {
                 }
             }
             CommandGroup(after: .appInfo) {
+#if MAVLO_SPARKLE
+                Button("Check for Updates…", action: appUpdater.checkForUpdates)
+                    .disabled(!appUpdater.canCheckForUpdates)
+#else
                 Button("Check for Updates…") {
                     updatesOpen = true
                     Task { await releaseUpdater.check() }
                 }
+#endif
             }
             CommandGroup(replacing: .newItem) {
                 Button("Open Files…") { openPlaybackFiles() }.keyboardShortcut("o", modifiers: .command)
@@ -7199,8 +7242,13 @@ struct Mavlo: App {
             }
         }
         Settings {
+#if MAVLO_SPARKLE
+            Preferences(library: library, trakt: library.trakt, appUpdater: appUpdater)
+                .modifier(MavloAccentScope(film: nil, backdrop: nil))
+#else
             Preferences(library: library, trakt: library.trakt)
                 .modifier(MavloAccentScope(film: nil, backdrop: nil))
+#endif
         }
     }
 

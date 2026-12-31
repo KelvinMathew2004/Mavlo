@@ -46,6 +46,8 @@ import Foundation
         let expected = SignedRelease(version: "1.10.0", url: newer!.url, filename: assetName, size: 3,
                                      sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         try SignedReleaseVerifier.verifyBytes(file, release: expected)
+        let appleTool = URL(fileURLWithPath: "/usr/bin/true")
+        precondition(SignedReleaseVerifier.verifySignature(appleTool, requirement: "anchor apple"))
         precondition(!SignedReleaseVerifier.verifySignature(file, requirement: SignedRelease.developerRequirement))
         try Data("abd".utf8).write(to: file)
         do {

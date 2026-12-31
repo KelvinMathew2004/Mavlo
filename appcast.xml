@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>Mavlo</title>
+    <link>https://github.com/KelvinMathew2004/Mavlo/releases</link>
+    <description>Mavlo software updates</description>
+    <language>en</language>
+    <sparkle:bundleIdentifier>com.kelvinmathew.mavlo</sparkle:bundleIdentifier>
+  </channel>
+</rss><!-- sparkle-signatures:
+edSignature: FV389FPdkxy/g6ABIfswxxsSnFwqKat5z/QZwUOHK0eQN30fb9dSaZi8STgRs5TYQKNqnbjOkKu0BaIH/R+UAQ==
+length: 665
+-->
