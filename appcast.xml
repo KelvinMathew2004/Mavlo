@@ -1,14 +1,30 @@
-<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<!-- sparkle-sign-warning:
 IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
---><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
-  <channel>
-    <title>Mavlo</title>
-    <link>https://github.com/KelvinMathew2004/Mavlo/releases</link>
-    <description>Mavlo software updates</description>
-    <language>en</language>
-    <sparkle:bundleIdentifier>com.kelvinmathew.mavlo</sparkle:bundleIdentifier>
-  </channel>
-</rss><!-- sparkle-signatures:
-edSignature: FV389FPdkxy/g6ABIfswxxsSnFwqKat5z/QZwUOHK0eQN30fb9dSaZi8STgRs5TYQKNqnbjOkKu0BaIH/R+UAQ==
-length: 665
+-->
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Mavlo</title>
+        <link>https://github.com/KelvinMathew2004/Mavlo/releases</link>
+        <description>Mavlo software updates</description>
+        <language>en</language>
+        <sparkle:bundleIdentifier>com.kelvinmathew.mavlo</sparkle:bundleIdentifier>
+        <item>
+            <title>1.4.1</title>
+            <pubDate>Thu, 31 Dec 2026 09:43:28 -0600</pubDate>
+            <link>https://github.com/KelvinMathew2004/Mavlo/releases/tag/v1.4.1</link>
+            <sparkle:version>141</sparkle:version>
+            <sparkle:shortVersionString>1.4.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[Mavlo 1.4.1 introduces signed Sparkle updates. Find the Mavlo logo and update controls under Settings → Updates. Automatic checks are on by default and you can choose to install or defer an update. Settings uses Amber by default and in Multicolor mode, with your selected fixed accent respected.
+
+For the first upgrade from Mavlo 1.4.0 or earlier, download the Apple Silicon DMG below, quit Mavlo, then drag the new app into Applications.
+]]></description>
+            <enclosure url="https://github.com/KelvinMathew2004/Mavlo/releases/download/v1.4.1/Mavlo-1.4.1.zip" length="50537612" type="application/octet-stream" sparkle:edSignature="J3G/roFqMiycZ5DPMN9XtJzoeJiMpBvTCBhljeBeSmxavzd9RNnhsDr4KMHP5Kqw495XJpYU7i3xe8YlqL2cDg=="/>
+        </item>
+    </channel>
+</rss>
+<!-- sparkle-signatures:
+edSignature: RR+BOUVFLv3MoRHRCCYzXV1+YffQn1MRMR4au3ey8uB8e1pM1UaqnkxFXHaaHDHCYMEh/s+/C5BbMg5I7w8rCw==
+length: 1904
 -->
