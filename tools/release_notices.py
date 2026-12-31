@@ -82,7 +82,7 @@ def package_metadata(root, name, version):
     }
 
 
-def write_notices(app, artifacts, mpv_root, patch):
+def write_notices(app, artifacts, mpv_root, patch, *extra_patches):
     root = app / "Contents/Resources/DependencyNotices"
     root.mkdir(parents=True, exist_ok=True)
     packages = {}
@@ -138,6 +138,15 @@ def write_notices(app, artifacts, mpv_root, patch):
                 target = destination / patch.name
                 shutil.copyfile(patch, target)
                 package["source_patch"] = str(target.relative_to(root))
+                if extra_patches:
+                    package["additional_source_patches"] = []
+                    for extra_patch in extra_patches:
+                        target = destination / extra_patch.name
+                        shutil.copyfile(extra_patch, target)
+                        package["additional_source_patches"].append({
+                            "path": str(target.relative_to(root)),
+                            "sha256": sha256(extra_patch),
+                        })
         if not package["notices"] or not package["source"] or not package["version"]:
             package["review_required"] = True
 

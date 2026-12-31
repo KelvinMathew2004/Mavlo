@@ -66,11 +66,11 @@ CHECK
 swiftc LiveLetterbox.swift Tests/LiveLetterboxTests.swift -o "$work/live-letterbox"
 "$work/live-letterbox"
 "$ffmpeg" -v error -f lavfi -i 'testsrc2=size=640x360:rate=24:duration=24' \
-    -vf "drawbox=y=0:w=iw:h=46:c=black:t=fill:enable='lt(t,12)',drawbox=y=314:w=iw:h=46:c=black:t=fill:enable='lt(t,12)'" \
+    -vf "drawbox=y=0:w=iw:h=46:c=black:t=fill:enable='lt(t,12)',drawbox=y=314:w=iw:h=46:c=black:t=fill:enable='lt(t,12)',drawbox=x=0:w=80:h=ih:c=black:t=fill:enable='gte(t,20)',drawbox=x=560:w=80:h=ih:c=black:t=fill:enable='gte(t,20)'" \
     -c:v libx264 -g 24 -keyint_min 24 -sc_threshold 0 "$work/variable-crop.mkv"
 "$ffmpeg" -v error -skip_frame nokey -i "$work/variable-crop.mkv" \
     -vf 'cropdetect=limit=0.094:round=2:skip=0:reset=1,metadata=mode=print:file=-' -f null - > "$work/crop-metadata"
-swiftc LiveLetterbox.swift MovieCropTimeline.swift Tests/MovieCropTimelineTests.swift -o "$work/crop-timeline"
+swiftc LiveLetterbox.swift MovieCropTimeline.swift MovieSceneCropMap.swift MovieCacheRetention.swift Tests/MovieCropTimelineTests.swift -o "$work/crop-timeline"
 "$work/crop-timeline" "$work/variable-crop.mkv" "$work/crop-metadata"
 
 swiftc MovieTrashTarget.swift Tests/MovieTrashTargetTests.swift -o "$work/movie-trash"

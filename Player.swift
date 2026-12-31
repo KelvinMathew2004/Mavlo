@@ -202,7 +202,12 @@ final class Library: ObservableObject {
     @Published var selected: Film?
     @Published var info = [String: Match]() { didSet { cachedMovieVersionGroups = nil } }
     @Published var progress = [String: Double]()
-    @Published var playback: Playback?
+    @Published private var seriesRewatches = SeriesRewatch.load(
+        profileID: defaults.string(forKey: "activeProfileID") ?? "default", from: defaults
+    )
+    @Published var playback: Playback? {
+        didSet { if playback != nil { selectedCropPreloader?.cancel() } }
+    }
     @Published var completionRating: Film?
     var playing: Bool { playback != nil }
     @Published private(set) var preparingAudioSyncTest = false
@@ -504,6 +509,7 @@ final class Library: ObservableObject {
         playedQueue.removeAll()
         queueRepeat = .off
         activeProfileID = id
+        seriesRewatches = SeriesRewatch.load(profileID: id, from: defaults)
         savedPlaylists = PlaybackPlaylists.load(id, from: defaults)
         cloudConflicts = []
         collections = LibraryCollections.load(profileID: id, from: defaults)
@@ -597,6 +603,8 @@ final class Library: ObservableObject {
         defaults.removeObject(forKey: LibraryCollections.preferenceKey(profileID: id))
         defaults.removeObject(forKey: SmartLibraryFilters.preferenceKey(profileID: id))
         defaults.removeObject(forKey: HomeLayout.preferenceKey(profileID: id))
+        defaults.removeObject(forKey: SeriesRewatch.preferenceKey(profileID: id))
+        defaults.removeObject(forKey: SeriesRewatch.legacyPreferenceKey(profileID: id))
         defaults.removeObject(forKey: PlaybackPlaylists.preferenceKey(id))
         ViewerProfile.saveAll(profiles)
         if activeProfileID == id { switchProfile(to: "default") }
@@ -613,11 +621,188 @@ final class Library: ObservableObject {
         return offlineFilm(entry.title) != nil
     }
 
+    private func rewatchSeriesKey(_ film: Film) -> String {
+        film.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func episodes(for show: Film, in source: [Film]? = nil) -> [Film] {
+        let key = rewatchSeriesKey(show)
+        return (source ?? films).filter {
+            $0.episode != nil && rewatchSeriesKey($0) == key && permittedInQueue($0)
+        }.sorted { rewatchEpisode($0) < rewatchEpisode($1) }
+    }
+
+    private func rewatchEpisode(_ film: Film) -> SeriesRewatch.Episode {
+        .init(season: film.season ?? 1, number: film.episode ?? 0)
+    }
+
+    private func availableRewatchEpisodes(_ episodes: [Film]) -> [Film] {
+        episodes.filter { availableEpisode($0) && playableInQueue($0) }
+    }
+
+    private func storedSeriesRewatch(_ film: Film) -> SeriesRewatch? {
+        guard film.episode != nil else { return nil }
+        return seriesRewatches[rewatchSeriesKey(film)]
+    }
+
+    private func seriesRewatch(_ film: Film, available: [Film]? = nil) -> SeriesRewatch? {
+        guard let pass = storedSeriesRewatch(film),
+              !pass.isComplete(for: (available ?? availableRewatchEpisodes(episodes(for: film))).map(rewatchEpisode))
+        else { return nil }
+        return pass
+    }
+
+    func isRewatchingSeries(_ film: Film) -> Bool { seriesRewatch(film) != nil }
+
+    func episodeRewatchProgress(_ film: Film) -> Double? {
+        let available = availableRewatchEpisodes(episodes(for: film))
+        guard let pass = seriesRewatch(film, available: available),
+              pass.scoped(available.map(rewatchEpisode)).contains(rewatchEpisode(film)) else { return nil }
+        let passProgress = pass.progress(for: rewatchEpisode(film))
+        return passProgress == 100 && hasPausedResume(film) ? nil : passProgress
+    }
+
+    private func saveSeriesRewatch(_ pass: SeriesRewatch?, for film: Film) {
+        seriesRewatches[rewatchSeriesKey(film)] = pass
+        persistSeriesRewatches()
+    }
+
+    private func persistSeriesRewatches() {
+        guard !isGuestProfile, let data = try? JSONEncoder().encode(seriesRewatches) else { return }
+        defaults.set(data, forKey: SeriesRewatch.preferenceKey(profileID: activeProfileID))
+    }
+
+    func endSeriesRewatch(_ film: Film) {
+        guard storedSeriesRewatch(film) != nil else { return }
+        saveSeriesRewatch(nil, for: film)
+    }
+
+    private func discardFinishedRewatches(in updatedLibrary: [Film], previous: [Film]) {
+        guard !seriesRewatches.isEmpty else { return }
+        let known = Set((updatedLibrary + previous).filter { $0.episode != nil }.map(rewatchSeriesKey))
+        var active = seriesRewatches
+        for (key, pass) in seriesRewatches where known.contains(key) {
+            let available = availableRewatchEpisodes(updatedLibrary.filter { rewatchSeriesKey($0) == key })
+            if pass.isComplete(for: available.map(rewatchEpisode)) { active.removeValue(forKey: key) }
+        }
+        guard active.count != seriesRewatches.count else { return }
+        seriesRewatches = active
+        persistSeriesRewatches()
+    }
+
+    private func rewatchTarget(_ pass: SeriesRewatch, in episodes: [Film], excluding current: Film? = nil) -> Film? {
+        guard let episode = pass.next(available: episodes.map(rewatchEpisode), excluding: current.map(rewatchEpisode)) else { return nil }
+        return episodes.first { rewatchEpisode($0) == episode }
+    }
+
+    func hasPausedResume(_ film: Film) -> Bool {
+        EpisodeSelection.hasPausedResume(progress[film.id] ?? 0)
+    }
+
+    private func resumeActivityDate(for film: Film) -> Double {
+        max(lastWatchedDate(for: film), defaults.double(forKey: pKey("resumeEditedAt.", film.key)))
+    }
+
+    func canClearResumePosition(for film: Film) -> Bool {
+        if let percent = episodeRewatchProgress(film) { return EpisodeSelection.hasPausedResume(percent) }
+        return isWatched(film) && hasPausedResume(film)
+    }
+
+    func clearResumePosition(for film: Film) {
+        if let percent = episodeRewatchProgress(film), EpisodeSelection.hasPausedResume(percent),
+           var pass = seriesRewatch(film) {
+            pass.record(0, for: rewatchEpisode(film), at: Date().timeIntervalSinceReferenceDate)
+            saveSeriesRewatch(pass, for: film)
+        } else if isWatched(film), hasPausedResume(film) {
+            progress[film.id] = 100
+            defaults.set(100.0, forKey: pKey("resume.", film.key))
+            defaults.removeObject(forKey: pKey("resumeEditedAt.", film.key))
+            mirrorStateByMediaID(film, progress: 100, watched: true, lastWatched: nil)
+            pushCloudState(for: film)
+        }
+    }
+
+    enum SeriesAction: String { case play = "Play", resume = "Resume", rewatch = "Rewatch" }
+
+    struct TitlePlaybackState {
+        let action: SeriesAction
+        let progress: Double
+        let isComplete: Bool
+        let permanentlyCompleted: Bool
+        let singleResume: Film?
+        let continueWatching: Bool
+    }
+
+    func titlePlaybackState(_ film: Film, episodes: [Film]) -> TitlePlaybackState {
+        if film.episode == nil {
+            let watched = isWatched(film)
+            let paused = hasPausedResume(film)
+            let complete = watched && !paused
+            return .init(action: paused ? .resume : (watched ? .rewatch : .play),
+                         progress: complete ? 100 : (progress[film.id] ?? 0), isComplete: complete,
+                         permanentlyCompleted: watched, singleResume: paused ? film : nil, continueWatching: paused)
+        }
+        let regular = episodes.filter { ($0.season ?? 1) > 0 }
+        let relevant = regular.isEmpty ? episodes : regular
+        let available = availableRewatchEpisodes(episodes)
+        let availableRegular = available.filter { ($0.season ?? 1) > 0 }
+        let playable = regular.isEmpty ? available : availableRegular
+        let realPercent = permanentSeriesProgress(film, episodes: relevant)
+        let complete = realPercent >= 100
+        if let pass = seriesRewatch(film, available: available) {
+            return .init(action: .resume, progress: pass.percent(for: available.map(rewatchEpisode)), isComplete: false,
+                         permanentlyCompleted: complete, singleResume: nil, continueWatching: true)
+        }
+        if let oneOff = playable.filter({ isWatched($0) && hasPausedResume($0) })
+            .max(by: { resumeActivityDate(for: $0) < resumeActivityDate(for: $1) }) {
+            return .init(action: .resume, progress: progress[oneOff.id] ?? 0, isComplete: false,
+                         permanentlyCompleted: complete, singleResume: oneOff, continueWatching: true)
+        }
+        let started = relevant.contains { isWatched($0) || hasPausedResume($0) }
+        let exhausted = !playable.isEmpty && playable.allSatisfy(isWatched)
+        let unfinished = relevant.contains { !isWatched($0) }
+        return .init(action: complete || exhausted ? .rewatch : (started || realPercent > 0 ? .resume : .play),
+                     progress: realPercent, isComplete: complete, permanentlyCompleted: complete,
+                     singleResume: nil, continueWatching: unfinished && (started || realPercent > 0))
+    }
+
+    func isSeriesFullyCompleted(_ film: Film, episodes: [Film]) -> Bool {
+        titlePlaybackState(film, episodes: episodes).permanentlyCompleted
+    }
+
+    func playSeries(_ film: Film, episodes: [Film]) {
+        guard !playing else { return }
+        let available = availableRewatchEpisodes(episodes)
+        if let pass = seriesRewatch(film, available: available), let target = rewatchTarget(pass, in: available) {
+            play(target)
+            return
+        }
+        if storedSeriesRewatch(film) != nil { endSeriesRewatch(film) }
+        let state = titlePlaybackState(film, episodes: episodes)
+        if state.action == .rewatch {
+            startSeriesRewatch(film)
+        } else if let target = state.singleResume {
+            play(target)
+        } else {
+            play(episodeChoice(available, fallback: film).target)
+        }
+    }
+
+    func startSeriesRewatch(_ film: Film, season: Int? = nil) {
+        let available = availableRewatchEpisodes(episodes(for: film))
+        let pass = SeriesRewatch(season: season, now: Date().timeIntervalSinceReferenceDate)
+        guard let first = rewatchTarget(pass, in: available) else { return }
+        play(first, restart: true, startingSeriesRewatch: pass)
+    }
+
     func episodeChoice(_ episodes: [Film], fallback film: Film, withinSeason: Int? = nil) -> (target: Film, missing: String?) {
+        if let pass = seriesRewatch(film) {
+            return (rewatchTarget(pass, in: episodes) ?? episodes.first ?? film, nil)
+        }
         let items = episodes.map { ep in
             EpisodeSelection.Item(season: ep.season ?? 1, number: ep.episode ?? 0,
                 watched: self.isWatched(ep), progress: self.progress[ep.id] ?? 0,
-                updated: self.lastWatchedDate(for: ep))
+                updated: self.hasPausedResume(ep) ? self.resumeActivityDate(for: ep) : self.lastWatchedDate(for: ep))
         }
         let downloaded = Set(items.map { "S\($0.season)E\($0.number)" })
         var latest: EpisodeSelection.Item?
@@ -653,10 +838,18 @@ final class Library: ObservableObject {
     }
 
     func skippedEpisodeLabel(next: Film, selected: Film) -> String? {
-        guard let nextNumber = next.episode, let selectedNumber = selected.episode else { return nil }
-        let counts = seriesID(next).flatMap { seriesSummaries[$0]?.counts } ?? [:]
+        guard let nextNumber = next.episode, let selectedNumber = selected.episode,
+              !isWatched(next), !isWatched(selected) else { return nil }
+        let id = seriesID(next)
+        let counts = id.flatMap { seriesSummaries[$0]?.releasedCounts } ?? [:]
+        let local = Set(episodes(for: next).filter(isWatched).map(rewatchEpisode))
         return EpisodeSelection.skippedEpisodeLabel(
-            from: (next.season ?? 1, nextNumber), to: (selected.season ?? 1, selectedNumber), seasonCounts: counts)
+            from: (next.season ?? 1, nextNumber), to: (selected.season ?? 1, selectedNumber),
+            seasonCounts: counts, rewatching: isRewatchingSeries(next)) { season, number in
+                let episode = SeriesRewatch.Episode(season: season, number: number)
+                if local.contains(episode) || watchedOnTrakt(next, season: season, episode: number) { return true }
+                return id.map { defaults.bool(forKey: pKey("watched.", "tmdb.tv.\($0).\(episode.key)")) } ?? false
+            }
     }
 
     func knownSeasons(for film: Film) -> [Int] {
@@ -698,15 +891,23 @@ final class Library: ObservableObject {
 
     func remainingSeriesTime(_ film: Film, episodes: [Film], percent: Double,
                              duration: (Film) -> Double?) -> Double? {
-        guard let id = seriesID(film), let summary = seriesSummaries[id] else { return nil }
-        var runtimes: [String: Double] = [:]
-        for ep in episodes {
-            guard let season = ep.season, season > 0, let number = ep.episode, number > 0,
-                  let seconds = duration(ep) ?? ep.remoteDuration, seconds.isFinite, seconds > 60 else { continue }
-            runtimes["\(season):\(number)"] = seconds
+        let state = titlePlaybackState(film, episodes: episodes)
+        if let single = state.singleResume, let runtime = duration(single) ?? single.remoteDuration {
+            return runtime * (1 - state.progress / 100)
         }
-        let typical = runtimes.isEmpty ? summary.runtimeSeconds : runtimes.values.reduce(0, +) / Double(runtimes.count)
-        return EpisodeSelection.remainingSeriesTime(counts: summary.counts, percent: percent, typicalRuntime: typical)
+        let summary = seriesID(film).flatMap { seriesSummaries[$0] }
+        let available = availableRewatchEpisodes(episodes)
+        let pass = seriesRewatch(film, available: available)
+        let scope = pass.map { Set($0.scoped(available.map(rewatchEpisode))) }
+        let candidates = scope.map { keys in available.filter { keys.contains(rewatchEpisode($0)) } } ?? episodes
+        var runtimes: [SeriesRewatch.Episode: Double] = [:]
+        for episode in candidates {
+            guard let seconds = duration(episode) ?? episode.remoteDuration, seconds.isFinite, seconds > 60 else { continue }
+            runtimes[rewatchEpisode(episode)] = seconds
+        }
+        let typical = runtimes.isEmpty ? summary?.runtimeSeconds : runtimes.values.reduce(0, +) / Double(runtimes.count)
+        let counts = scope.map { [1: $0.count] } ?? summary?.releasedCounts ?? [:]
+        return EpisodeSelection.remainingSeriesTime(counts: counts, percent: percent, typicalRuntime: typical)
     }
 
     func seriesRating(for film: Film, match: Match?) -> Int {
@@ -730,12 +931,15 @@ final class Library: ObservableObject {
         if !isGuestProfile, !isPrivate(film), let id { trakt.sendSeriesRating(showID: id, season: nil, rating: value) }
     }
 
-    func posterProgress(_ film: Film, episodes: [Film]) -> Double {
-        guard film.episode != nil else {
-            let raw = progress[film.id] ?? 0
-            return isWatched(film) && !(raw > 0 && raw < 95) ? 100 : raw
+    private func permanentSeriesProgress(_ film: Film, episodes: [Film]) -> Double {
+        guard let id = seriesID(film), let counts = seriesSummaries[id]?.releasedCounts, !counts.isEmpty else {
+            let identities = Dictionary(grouping: episodes, by: rewatchEpisode)
+            guard !identities.isEmpty else { return 0 }
+            return identities.values.reduce(0.0) { result, copies in
+                let percent = copies.map { isWatched($0) ? 100 : (progress[$0.id] ?? 0) }.max() ?? 0
+                return result + percent
+            } / Double(identities.count)
         }
-        guard let id = seriesID(film), let counts = seriesSummaries[id]?.counts else { return 0 }
         let local = episodes.map { ep in
             EpisodeSelection.Item(season: ep.season ?? 1, number: ep.episode ?? 0,
                 watched: isWatched(ep), progress: progress[ep.id] ?? 0, updated: 0)
@@ -772,8 +976,14 @@ final class Library: ObservableObject {
     }
 
     private func nextPlaybackItem(after film: Film) -> Film? {
-        upNextQueue.first(where: { $0.id != film.id && playableInQueue($0) })
-            ?? nextEpisode(after: film)
+        if let queued = upNextQueue.first(where: { $0.id != film.id && playableInQueue($0) }) { return queued }
+        if film.episode != nil {
+            let available = availableRewatchEpisodes(episodes(for: film))
+            if let pass = seriesRewatch(film, available: available) {
+                return rewatchTarget(pass, in: available, excluding: film)
+            }
+        }
+        return nextEpisode(after: film)
     }
 
     func enqueueNext(_ film: Film) {
@@ -1079,6 +1289,7 @@ final class Library: ObservableObject {
     private var active = [String: URL]()
     private var scanner: Task<Void, Never>?
     private var previewPreloader: Task<Void, Never>?
+    private var selectedCropPreloader: Task<Void, Never>?
     private let folderWatcher = FolderWatcher()
     private var lastScan = Date.distantPast
     @Published private var traktSnapshot: TraktHistorySync.Snapshot?
@@ -1452,7 +1663,8 @@ final class Library: ObservableObject {
             rating: defaults.integer(forKey: "rating." + film.key),
             audioDelay: defaults.double(forKey: "audiodelay." + film.key),
             subDelay: defaults.double(forKey: "subdelay." + film.key),
-            updatedAt: max(defaults.double(forKey: "cloudUpdated." + film.key), defaults.double(forKey: "lastWatched." + film.key))
+            updatedAt: max(defaults.double(forKey: "cloudUpdated." + film.key), resumeActivityDate(for: film)),
+            watchedAt: isWatched(film) ? lastWatchedDate(for: film) : nil
         )
     }
 
@@ -1531,13 +1743,21 @@ final class Library: ObservableObject {
         defaults.set(record.rating, forKey: "rating." + film.key)
         defaults.set(record.audioDelay, forKey: "audiodelay." + film.key)
         defaults.set(record.subDelay, forKey: "subdelay." + film.key)
+        let pausedRewatch = record.watched && EpisodeSelection.hasPausedResume(record.progress)
+        let savedWatch = defaults.double(forKey: "lastWatched." + film.key)
+        let timestamp = record.watchedAt ?? (pausedRewatch && savedWatch > 0 ? savedWatch : record.updatedAt)
         if record.progress > 0 || record.watched {
-            defaults.set(record.updatedAt, forKey: "lastWatched." + film.key)
+            defaults.set(timestamp, forKey: "lastWatched." + film.key)
         } else {
             defaults.removeObject(forKey: "lastWatched." + film.key)
         }
+        if pausedRewatch {
+            defaults.set(record.updatedAt, forKey: "resumeEditedAt." + film.key)
+        } else {
+            defaults.removeObject(forKey: "resumeEditedAt." + film.key)
+        }
         mirrorStateByMediaID(film, progress: record.progress, watched: record.watched,
-                             lastWatched: record.updatedAt, rating: record.rating)
+                             lastWatched: record.watched || record.progress > 0 ? timestamp : 0, rating: record.rating)
         if selected == film { rating = record.rating }
     }
 
@@ -1655,6 +1875,9 @@ final class Library: ObservableObject {
 
     func homeHistory(for film: Film) -> HomeWatchHistory {
         var history = storedHomeHistory(film.key)
+        if hasPausedResume(film) {
+            history.local = max(history.local, defaults.double(forKey: pKey("resumeEditedAt.", film.key)))
+        }
         if history.local <= 0, !isGuestProfile, !isPrivate(film), trakt.connected,
            !hasIndependentProgress(film), let snap = traktSnapshot,
            let entry = lookupTraktEntry(for: film, in: snap),
@@ -1665,6 +1888,7 @@ final class Library: ObservableObject {
     }
 
     func seriesHomeHistory(_ film: Film, episodes: [Film]) -> HomeWatchHistory {
+        if let pass = seriesRewatch(film) { return HomeWatchHistory(local: pass.updatedAt) }
         var history = HomeWatchHistory()
         for episode in episodes { history.include(homeHistory(for: episode)) }
         guard let id = seriesID(film), let counts = seriesSummaries[id]?.counts else { return history }
@@ -1711,7 +1935,8 @@ final class Library: ObservableObject {
         }
         guard let entry else { return }
         let localProg = progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key))
-        let shouldAdoptProgress = localTS <= 0 || entry.updatedAt > localTS + 5.0 || (localProg <= 0.5 && (entry.progress != nil || entry.watched))
+        let localActivity = max(localTS, defaults.double(forKey: pKey("resumeEditedAt.", film.key)))
+        let shouldAdoptProgress = localActivity <= 0 || entry.updatedAt > localActivity + 5.0 || (localProg <= 0.5 && entry.updatedAt >= localTS && (entry.progress != nil || entry.watched))
 
         let continuityDate = activeProfileID == "default" ? cloudRecords[continuityKey(film)]?.updatedAt ?? 0 : 0
         let resetAt = defaults.double(forKey: pKey("watchResetAt.", film.key))
@@ -1731,11 +1956,21 @@ final class Library: ObservableObject {
                 }
                 defaults.set(entry.updatedAt, forKey: pKey("lastWatched.", film.key))
             }
-            if let p = entry.progress, !entry.watched, p > 0.5 && p < 95.0 {
+            if let p = entry.progress, !entry.watched || entry.updatedAt > (entry.watchedAt ?? entry.updatedAt),
+               p > 0.5 && p < 95.0 {
+                if entry.watched {
+                    defaults.set(true, forKey: pKey("watched.", film.key))
+                    let completed = max(localTS, entry.watchedAt ?? 0)
+                    defaults.set(completed, forKey: pKey("lastWatched.", film.key))
+                    defaults.set(entry.updatedAt, forKey: pKey("resumeEditedAt.", film.key))
+                    mirrorStateByMediaID(film, progress: p, watched: true, lastWatched: completed)
+                } else {
+                    saveWatchDate()
+                }
                 progress[film.id] = p
                 defaults.set(p, forKey: pKey("resume.", film.key))
-                saveWatchDate()
             } else if entry.watched {
+                defaults.removeObject(forKey: pKey("resumeEditedAt.", film.key))
                 progress[film.id] = 100.0
                 defaults.set(100.0, forKey: pKey("resume.", film.key))
                 defaults.set(true, forKey: pKey("watched.", film.key))
@@ -1833,7 +2068,9 @@ final class Library: ObservableObject {
         if !pendingTrash.isEmpty { rescanAfterTrash = true; return }
         let previousID = selected.flatMap { preferredCopies[$0.id]?.id ?? $0.id }
         let previousOfflineIDs = Set(films.filter(\.isCataloguePlaceholder).map(\.id))
+        let previousFilms = films
         films = library
+        discardFinishedRewatches(in: library, previous: previousFilms)
         if previousOfflineIDs != Set(library.filter(\.isCataloguePlaceholder).map(\.id)) { generation += 1 }
         markIndependentMovieVersions()
         progress = Dictionary(uniqueKeysWithValues: library.map { ($0.id, defaults.double(forKey: pKey("resume.", $0.key))) })
@@ -1986,7 +2223,7 @@ final class Library: ObservableObject {
         let fm = FileManager.default
 
         for key in keySet {
-            for prefix in ["resume.", "duration.", "rating.", "ratingEditedAt.", "watched.", "lastWatched.", "traktWatchDates.", "cloudUpdated.",
+            for prefix in ["resume.", "duration.", "rating.", "ratingEditedAt.", "watched.", "lastWatched.", "resumeEditedAt.", "traktWatchDates.", "cloudUpdated.",
                            "audio.", "sub.", "subdelay.", "subdelaymap.", "subsynced.", "audiodelay.",
                            "subMode.", "subSize.", "subPosScreen.", "subPosPicture.", "subBackdrop.", "bookmarks."] {
                 defaults.removeObject(forKey: prefix + key)
@@ -1994,6 +2231,7 @@ final class Library: ObservableObject {
             try? fm.removeItem(at: cache.appendingPathComponent(key + ".jpg"))
             try? fm.removeItem(at: cache.appendingPathComponent(key + "-ratings.json"))
             try? fm.removeItem(at: cache.appendingPathComponent("episode-ui-" + key))
+            try? fm.removeItem(at: MovieSceneCropScanner.cachePath(in: cache, key: key))
             for ver in ["bars9-", "bars8-", "bars7-", "bars6-"] {
                 try? fm.removeItem(at: cache.appendingPathComponent("\(ver)\(key).json"))
             }
@@ -2111,7 +2349,9 @@ final class Library: ObservableObject {
 
 
         defaults.set(hidden.sorted(), forKey: "hiddenServerTitles")
+        let previousFilms = films
         films.removeAll { hidden.contains($0.id) }
+        discardFinishedRewatches(in: films, previous: previousFilms)
         if let selected, hidden.contains(selected.id) { select(films.first) }
         guard !trashed.isEmpty else { return }
         let removedIDs = Set(trashed.map(\.id))
@@ -2136,7 +2376,9 @@ final class Library: ObservableObject {
     private func finishTrash(_ trashed: [Film], removedIDs: Set<String>) {
         if preferredCopies.values.contains(where: { removedIDs.contains($0.id) }) { scan() }
         purgeData(for: trashed.map(\.key), filmIDs: Array(removedIDs))
+        let previousFilms = films
         films.removeAll { removedIDs.contains($0.id) }
+        discardFinishedRewatches(in: films, previous: previousFilms)
         if let current = selected, removedIDs.contains(current.id) {
             select(films.first)
         }
@@ -2153,6 +2395,7 @@ final class Library: ObservableObject {
         if !isGuestProfile { trakt.removeWatchHistory(for: film, match: info[film.id], clearRating: wasRated) }
         progress[film.id] = 0
         defaults.removeObject(forKey: pKey("resume.", film.key))
+        defaults.removeObject(forKey: pKey("resumeEditedAt.", film.key))
         defaults.removeObject(forKey: pKey("watched.", film.key))
         defaults.removeObject(forKey: pKey("lastWatched.", film.key))
         defaults.removeObject(forKey: pKey("traktWatchDates.", film.key))
@@ -2328,8 +2571,26 @@ final class Library: ObservableObject {
 
     func select(_ film: Film?) {
         if let film, !isAllowedForActiveProfile(film) || (!privateFoldersUnlocked && isPrivate(film)) { return }
+        let selectionChanged = selected?.id != film?.id
         selected = film
         rating = film.map { defaults.integer(forKey: pKey("rating.", $0.key)) } ?? 0
+        guard selectionChanged else { return }
+        selectedCropPreloader?.cancel()
+        guard let film, film.url.isFileURL, !film.isBluRayDisc, !film.isDVDDisc,
+              !defaults.bool(forKey: "keepBlackBars"), !playing else { return }
+        let path = MovieSceneCropScanner.cachePath(in: cache, key: film.key)
+        let duration = defaults.double(forKey: "duration." + film.key)
+        let percent = progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key))
+        let resumeTime = percent < 95 ? duration * percent / 100 : 0
+        selectedCropPreloader = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            while !Task.isCancelled, self?.playing == false, self?.selected?.id == film.id {
+                guard let map = await MovieSceneCropScanner.shared.scan(source: film.url, at: path,
+                                                                        position: resumeTime, segmentBudget: 1),
+                      !map.isComplete else { return }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 
     func isWatched(_ film: Film) -> Bool {
@@ -2429,7 +2690,8 @@ final class Library: ObservableObject {
         }
     }
 
-    func play(_ requested: Film, restart: Bool = false, subtitle: URL? = nil, bluRayTitle: BluRayTitle? = nil) {
+    func play(_ requested: Film, restart: Bool = false, subtitle: URL? = nil, bluRayTitle: BluRayTitle? = nil,
+              startingSeriesRewatch: SeriesRewatch? = nil) {
         guard !playing else { return }
         let film = currentServerFilm(preferredCopies[requested.id] ?? requested)
         guard isAllowedForActiveProfile(film), privateFoldersUnlocked || !isPrivate(film) else {
@@ -2459,12 +2721,57 @@ final class Library: ObservableObject {
         } else if !restart {
             playedQueue.removeAll()
         }
-        let offset = restart ? 0 : (progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key)))
-        let lastTS = lastWatchedDate(for: film)
-        let resumeRewind: Double = (!restart && offset > 0 && offset < 95 && lastTS > 0
+        let wasAlreadyWatched = isWatched(film)
+        let episode = rewatchEpisode(film)
+        let available = film.episode == nil ? [] : availableRewatchEpisodes(episodes(for: film))
+        let keys = available.map(rewatchEpisode)
+        var activePass = seriesRewatch(film, available: available)
+        if let stored = storedSeriesRewatch(film), startingSeriesRewatch == nil,
+           !wasAlreadyWatched || activePass == nil || !stored.scoped(keys).contains(episode) {
+            endSeriesRewatch(film)
+            activePass = nil
+        }
+        var pendingSeriesRewatch = startingSeriesRewatch
+        var pass = pendingSeriesRewatch ?? activePass
+        var rewatchProgress = pass?.progress(for: episode)
+        if rewatchProgress == 100 {
+            pass = nil
+            rewatchProgress = nil
+        }
+        let rewatchID = pass?.id
+        if pendingSeriesRewatch == nil, var pass, rewatchID != nil {
+            pass.advanceCursor(to: episode.season, number: episode.number, available: keys,
+                               at: Date().timeIntervalSinceReferenceDate)
+            if pass.updatedAt != activePass?.updatedAt { saveSeriesRewatch(pass, for: film) }
+        }
+        let storedOffset = rewatchProgress ?? progress[film.id] ?? defaults.double(forKey: pKey("resume.", film.key))
+        let offset = restart ? 0 : storedOffset
+        let oneOff = wasAlreadyWatched && rewatchID == nil
+        var committedOneOff = EpisodeSelection.hasPausedResume(offset)
+        let lastTS = rewatchID != nil ? (pass?.updatedAt ?? 0) : resumeActivityDate(for: film)
+        let resumeRewind: Double = (!restart && EpisodeSelection.hasPausedResume(offset) && lastTS > 0
             && (Date().timeIntervalSinceReferenceDate - lastTS) >= 120) ? 3.0 : 0.0
-        let upNext = nextPlaybackItem(after: film)
+        let upNext = pendingSeriesRewatch.flatMap {
+            rewatchTarget($0, in: available, excluding: film)
+        } ?? (pendingSeriesRewatch == nil ? nextPlaybackItem(after: film) : nil)
+
+        let updatePass: (Double, TimeInterval) -> Void = { [weak self] percent, date in
+            guard let self, let rewatchID else { return }
+            let current = self.availableRewatchEpisodes(self.episodes(for: film)).map(self.rewatchEpisode)
+            if var pending = pendingSeriesRewatch {
+                guard pending.scoped(current).contains(episode) else { return }
+                pending.advanceCursor(to: episode.season, number: episode.number, available: current, at: date)
+                pending.record(percent, for: episode, at: date)
+                pendingSeriesRewatch = nil
+                saveSeriesRewatch(pending.isComplete(for: current) ? nil : pending, for: film)
+            } else if var saved = storedSeriesRewatch(film), saved.id == rewatchID,
+                      saved.scoped(current).contains(episode),
+                      saved.record(percent, for: episode, at: date) {
+                saveSeriesRewatch(saved.isComplete(for: current) ? nil : saved, for: film)
+            }
+        }
         var creditsCompleted = false
+        var replayingAfterCredits = false
         var lastServerCheckpoint = Date.distantPast
         var lastCloudCheckpoint = Date.distantPast
         let viewerID = activeProfileID
@@ -2485,20 +2792,35 @@ final class Library: ObservableObject {
                     guard self.activeProfileID == viewerID else { return }
                     guard self.playback?.film.id == (localCopy ?? film).id, self.playableInQueue(next) else { return }
                     self.playback?.close()
-                    self.play(next)
+                    if rewatchID != nil, !self.upNextQueue.contains(next) {
+                        guard let pass = self.seriesRewatch(film),
+                              let target = self.rewatchTarget(pass, in: self.availableRewatchEpisodes(self.episodes(for: film)),
+                                                              excluding: film) else { return }
+                        self.play(target)
+                    } else {
+                        self.play(next)
+                    }
                 }
             }
-        ) { [weak self] event, value in
+        ) { [weak self] rawEvent, value in
             guard let self, activeProfileID == viewerID else { return }
+            let event = rawEvent == "replay" ? "start" : rawEvent
+            if rawEvent == "replay" {
+                replayingAfterCredits = true
+                creditsCompleted = false
+                completionRating = nil
+            }
             if event == "error" { message = "Playback failed. See playback.log in ~/Library/Caches/Mavlo." }
             if TraktPlaybackPolicy.isCompletedViewing(event: event, progress: value), !creditsCompleted {
                 creditsCompleted = true
-                if film.episode != nil { completionRating = film }
+                if film.episode != nil { completionRating = personalRating(for: film) == 0 ? film : nil }
                 if !self.isGuestProfile {
-                    WatchStatsStore.shared.recordCompletion(filmKey: film.key)
+                    WatchStatsStore.shared.recordCompletion(filmKey: film.key, rewatch: wasAlreadyWatched || replayingAfterCredits)
                     WatchStatsStore.shared.flush()
                 }
                 let ts = Date().timeIntervalSinceReferenceDate
+                updatePass(100, ts)
+                defaults.removeObject(forKey: pKey("resumeEditedAt.", film.key))
                 progress[film.id] = 100
                 defaults.set(100.0, forKey: pKey("resume.", film.key))
                 defaults.set(true, forKey: pKey("watched.", film.key))
@@ -2519,22 +2841,43 @@ final class Library: ObservableObject {
             if !creditsCompleted && event != "error" && event != "cancel" {
                 let effectiveValue = min(99.0, TraktPlaybackPolicy.normalizedProgress(value))
                 let ts = Date().timeIntervalSinceReferenceDate
-                progress[film.id] = effectiveValue
-                defaults.set(effectiveValue, forKey: pKey("resume.", film.key))
-                defaults.set(ts, forKey: pKey("lastWatched.", film.key))
-                mirrorStateByMediaID(film, progress: effectiveValue, watched: nil, lastWatched: ts)
+                let recordsPosition = ["progress", "pause", "stop"].contains(event)
+                let qualifies = EpisodeSelection.commitsRewatch(time: playback?.time ?? 0, percent: effectiveValue)
+                let partial = EpisodeSelection.hasPausedResume(effectiveValue)
+                let savesOneOff = oneOff && partial && recordsPosition && (committedOneOff || qualifies)
+                if rewatchID != nil {
+                    if recordsPosition && (pendingSeriesRewatch == nil || qualifies) {
+                        let passPosition = effectiveValue >= 95 ? 94.99 : effectiveValue
+                        updatePass(passPosition, ts)
+                    }
+                } else if !oneOff || savesOneOff {
+                    if savesOneOff {
+                        committedOneOff = true
+                        defaults.set(ts, forKey: pKey("resumeEditedAt.", film.key))
+                    } else {
+                        defaults.set(ts, forKey: pKey("lastWatched.", film.key))
+                    }
+                    progress[film.id] = effectiveValue
+                    defaults.set(effectiveValue, forKey: pKey("resume.", film.key))
+                    mirrorStateByMediaID(film, progress: effectiveValue, watched: nil, lastWatched: oneOff ? nil : ts)
+                }
+                let syncPosition = rewatchID == nil && (!oneOff || savesOneOff)
+                let scrobblePosition = rewatchID != nil || oneOff
+                    ? (event == "start" && EpisodeSelection.hasPausedResume(offset) ? offset :
+                        (savesOneOff ? effectiveValue : (rewatchID == nil && committedOneOff ? min(effectiveValue, 94.99) : 0)))
+                    : effectiveValue
                 if !self.isGuestProfile {
                     if event == "progress" { WatchStatsStore.shared.recordPlaybackSeconds(3.0) }
                     else if event == "pause" || event == "stop" { WatchStatsStore.shared.flush() }
                 }
                 if event == "progress", !isGuestProfile, playback?.paused == false {
-                    trakt.retryLiveStart(film, info[film.id], progress: effectiveValue)
+                    trakt.retryLiveStart(film, info[film.id], progress: scrobblePosition)
                 }
-                if event == "progress", Date().timeIntervalSince(lastCloudCheckpoint) >= 30 {
+                if syncPosition, event == "progress", Date().timeIntervalSince(lastCloudCheckpoint) >= 30 {
                     lastCloudCheckpoint = Date()
                     pushCloudState(for: film)
                 }
-                if event == "progress", let watchScope, Date().timeIntervalSince(lastServerCheckpoint) >= 30 {
+                if syncPosition, event == "progress", let watchScope, Date().timeIntervalSince(lastServerCheckpoint) >= 30 {
                     lastServerCheckpoint = Date()
                     queueServerWatch(film, event: .start, progress: effectiveValue,
                                      duration: playback?.duration ?? 0, scope: watchScope, deferFlush: true)
@@ -2543,13 +2886,13 @@ final class Library: ObservableObject {
                     if !isGuestProfile {
                         // Once credits already sent a 100% Trakt scrobble/stop, don't overwrite it with pause/start/stop.
                         if trakt.connected {
-                            trakt.send(film, info[film.id], event: event, progress: effectiveValue)
+                            trakt.send(film, info[film.id], event: event, progress: scrobblePosition)
                         }
                         if activeProfileID == "default" {
-                            self.pushCloudState(for: film)
-                            if let watchScope {
+                            if syncPosition { self.pushCloudState(for: film) }
+                            if (syncPosition || event == "start"), let watchScope {
                                 let action: ServerWatchChange.Event = event == "pause" ? .pause : (event == "stop" ? .stop : .start)
-                                queueServerWatch(film, event: action, progress: effectiveValue,
+                                queueServerWatch(film, event: action, progress: scrobblePosition,
                                                  duration: playback?.duration ?? 0, scope: watchScope)
                             }
                         }
@@ -2558,7 +2901,7 @@ final class Library: ObservableObject {
             }
             if ["end", "stop", "error", "cancel"].contains(event) {
                 let completedNaturally = (event == "end")
-                if creditsCompleted, film.episode == nil { completionRating = film }
+                if creditsCompleted, film.episode == nil { completionRating = personalRating(for: film) == 0 ? film : nil }
                 playback = nil
                 if completedNaturally {
                     Task { @MainActor in
@@ -2576,7 +2919,11 @@ final class Library: ObservableObject {
                             self.playedQueue.removeAll()
                             self.enqueueCollection(repeated)
                         }
-                        let next = self.upNextQueue.first(where: self.playableInQueue) ?? self.nextEpisode(after: film)
+                        let next = self.upNextQueue.first(where: self.playableInQueue)
+                            ?? (rewatchID == nil ? self.nextPlaybackItem(after: film) :
+                                self.seriesRewatch(film).flatMap {
+                                    self.rewatchTarget($0, in: self.availableRewatchEpisodes(self.episodes(for: film)), excluding: film)
+                                })
                         if let next, self.playableInQueue(next),
                            EpisodeAutoplay.allows(enabled: defaults.bool(forKey: "autoplayNextEpisode"),
                                                   currentEpisode: film.episode, nextEpisode: next.episode) {

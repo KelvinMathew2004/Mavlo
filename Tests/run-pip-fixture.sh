@@ -7,7 +7,7 @@ trap 'rm -rf "$work"' EXIT
 fixtures=()
 for size in 640x480 640x360 860x360; do
     fixture="$work/$size.mp4"
-    ffmpeg -v error -f lavfi -i "color=c=lime:size=${size}:rate=24:duration=18" -c:v libx264 -pix_fmt yuv420p "$fixture"
+    ffmpeg -v error -f lavfi -i "color=c=lime:size=${size}:rate=24:duration=120" -c:v libx264 -pix_fmt yuv420p "$fixture"
     fixtures+=("$fixture")
 done
 mkdir -p "$work/PiPFixture.app/Contents/MacOS"

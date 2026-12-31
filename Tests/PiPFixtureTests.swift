@@ -148,7 +148,8 @@ struct PiPFixtureTests {
         print("Native PiP window \(id), render size \(controller.lastRenderSize)")
     }
 
-    @MainActor private static func verifyVisibleVideo(_ controller: PiPController, label: String) throws {
+    @MainActor private static func verifyVisibleVideo(_ controller: PiPController, label: String,
+                                                        subtitleAtTop: Bool? = nil) throws {
         guard ProcessInfo.processInfo.environment["MAVLO_PIP_VISUAL_TEST"] == "1",
               let id = controller.viewportWindowID else { return }
         let directory = ProcessInfo.processInfo.environment["MAVLO_PIP_VISUAL_DIR"] ?? NSTemporaryDirectory()
@@ -199,8 +200,26 @@ struct PiPFixtureTests {
                 }
             }
         }
-        guard total == 64, green >= 50, greenByQuadrant.allSatisfy({ $0 >= 11 }) else {
+        // A 4:3 or 2.37:1 image occupies six of eight sample columns or rows in 16:9 PiP.
+        let fitted = label == "side-bars" || label == "letterbox"
+        guard total == 64, green >= (fitted ? 48 : 50), greenByQuadrant.allSatisfy({ $0 >= 11 }) else {
             throw FixtureFailure("PiP image coverage is too small: \(green)/\(total) green interior samples, quadrant totals \(greenByQuadrant)")
+        }
+        if let subtitleAtTop {
+            // White glyphs on a solid green fixture make both position and a
+            // position-only change of the same text observable in the final window.
+            var white = [0, 0]
+            for y in stride(from: 0, to: bitmap.pixelsHigh, by: 2) {
+                for x in stride(from: bitmap.pixelsWide / 3, to: 2 * bitmap.pixelsWide / 3, by: 2) {
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                          min(color.redComponent, color.greenComponent, color.blueComponent) > 0.85 else { continue }
+                    if y < bitmap.pixelsHigh / 3 { white[0] += 1 }
+                    if y > 2 * bitmap.pixelsHigh / 3 { white[1] += 1 }
+                }
+            }
+            guard white[subtitleAtTop ? 0 : 1] > 10, white[subtitleAtTop ? 1 : 0] < 10 else {
+                throw FixtureFailure("PiP subtitle in wrong region, top/bottom samples \(white)")
+            }
         }
         print("PASS: visible video coverage \(green)/\(total) at \(bitmap.pixelsWide)×\(bitmap.pixelsHigh)")
     }
@@ -223,6 +242,7 @@ struct PiPFixtureTests {
             window.close()
         }
         let started = await movie.start(path, options: ["vo": "libmpv", "config": "no", "osc": "no", "ao": "null",
+                                                        "mavlo-auto-crop": "yes",
                                                         "pause": "yes", "keep-open": "yes"], audioDevice: nil, enableBitstream: false)
         guard started else { throw FixtureFailure("MovieView could not open fixture") }
         try await waitFor("No decoded fixture video") { !movie.read("video-params/w").isEmpty }
@@ -256,7 +276,18 @@ struct PiPFixtureTests {
         var transitions = [Bool]()
         var unwantedPauses = 0
         for cycle in 1...3 {
-            controller.enter(movieView: movie, aspect: aspect, paused: false,
+            var entryAspect = aspect
+            if width == 640, height == 360, cycle > 1 {
+                // Re-enter while a different crop is already active.
+                entryAspect = cycle == 2 ? 1.5 : aspect
+                movie.send(["set", "pause", "no"])
+                movie.send(["set", "mavlo-crop-map", cycle == 2 ? "640,360,18;0,50,0,50,0" : "640,360,18;0,0,0,0,0"])
+                movie.send(["seek", "0.5", "absolute+exact"])
+                try await waitFor("Crop did not settle before PiP entry") {
+                    abs((Double(movie.read("video-out-params/aspect")) ?? 0) - entryAspect) < 0.001
+                }
+            }
+            controller.enter(movieView: movie, aspect: entryAspect, paused: false,
                              duration: 12, onTogglePlayPause: {}, onPause: { unwantedPauses += 1 }, onStateChange: { transitions.append($0) })
             try await waitFor("Cycle \(cycle) did not enter PiP") { controller.active }
             guard transitions.last == true else { throw FixtureFailure("Missing PiP entry callback") }
@@ -267,10 +298,38 @@ struct PiPFixtureTests {
             try await verifyViewport(controller, host: host)
             try await Task.sleep(for: .milliseconds(700))
             try verifyVisibleVideo(controller, label: "\(width)x\(height)-cycle-\(cycle)")
+            let viewport = controller.lastRenderSize
+            guard abs(viewport.width / viewport.height - entryAspect) < 0.05 else {
+                throw FixtureFailure("PiP did not open at the active aspect \(entryAspect)")
+            }
+            if cycle == 1, width == 640, height == 360 {
+                for (crop, nextAspect, name) in [("640,360,18;0,80,0,80,0", 4.0 / 3, "side-bars"),
+                                                 ("640,360,18;0,0,45,0,45", 640.0 / 270, "letterbox"),
+                                                 ("640,360,18;0,0,0,0,0", aspect, "full-frame")] {
+                    movie.send(["set", "mavlo-crop-map", crop])
+                    movie.send(["seek", "0.5", "absolute+exact"])
+                    try await waitFor("The fixture did not switch aspect for \(name)") {
+                        abs((Double(movie.read("video-out-params/aspect")) ?? 0) - nextAspect) < 0.001
+                    }
+                    controller.update(paused: false, aspect: nextAspect, duration: 12)
+                    try await Task.sleep(for: .milliseconds(500))
+                    try await verifyViewport(controller, host: host)
+                    try verifyVisibleVideo(controller, label: name)
+                }
+                movie.send(["set", "pause", "yes"])
+                try await waitFor("Fixture did not pause") { movie.read("pause") == "yes" }
+                for top in [true, false] {
+                    controller.updateSubtitle("Test subtitle", italic: false, backdrop: true, position: top ? 0.95 : 0.05)
+                    try await Task.sleep(for: .milliseconds(350))
+                    try verifyVisibleVideo(controller, label: top ? "top" : "bottom", subtitleAtTop: top)
+                }
+                controller.updateSubtitle("", italic: false, backdrop: false)
+                movie.send(["set", "pause", "no"])
+            }
             if cycle == 1, let id = controller.viewportWindowID,
                let floatingWindow = NSApp.windows.first(where: { $0.windowNumber == Int(id) }) {
                 let original = floatingWindow.frame
-                for (index, factor) in [1.50, 0.75, 1.35].enumerated() {
+                for factor in [1.50, 0.75, 1.35] {
                     movie.setLiveResizing(true)
                     let oldSize = controller.lastRenderSize
                     var resized = original

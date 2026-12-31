@@ -586,7 +586,7 @@ final class PiPLayerHostView: NSView {
     }
 
     private func configureDisplayLayer(size: CGSize) {
-        // PiP CVPixelBuffers from MovieView are already cropped to the exact movie aspect ratio.
+        // MovieView fits the cropped picture into a stable canvas for this PiP session.
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = CGColor.clear
         displayLayer.anchorPoint = .zero
@@ -705,6 +705,8 @@ private final class PiPOverlayState: ObservableObject {
     @Published var subtitleBackdrop = false
     @Published var subtitleFontDesign: Font.Design = .default
     @Published var subtitleFontSize = CGFloat(SubtitlePresets.minimumSize)
+    @Published var subtitlePosition = 0.05
+    var subtitleInPicture = false
 
 }
 
@@ -757,8 +759,8 @@ private struct PiPSwiftUIOverlay: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 if !state.subtitleText.isEmpty {
-                    VStack {
-                        Spacer()
+                    GeometryReader { container in
+                        let position = CGFloat(state.subtitlePosition)
                         let base = state.subtitleItalic ? Text(state.subtitleText).italic() : Text(state.subtitleText)
                         base
                             .font(.system(size: state.subtitleFontSize, weight: .semibold, design: state.subtitleFontDesign))
@@ -769,7 +771,10 @@ private struct PiPSwiftUIOverlay: View {
                             .padding(.vertical, state.subtitleBackdrop ? 5 : 2)
                             .background(state.subtitleBackdrop ? Color.black.opacity(0.62) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
                             .padding(.horizontal, 14)
-                            .padding(.bottom, 12)
+                            .frame(maxWidth: .infinity)
+                            .visualEffect { content, text in
+                                content.offset(y: 8 + max(0, container.size.height - text.size.height - 16) * (1 - position))
+                            }
                     }
                     .allowsHitTesting(false)
                 }
@@ -1202,6 +1207,7 @@ final class PiPController: NSObject {
     private let pipSyncState = OSAllocatedUnfairLock(initialState: PiPSyncSnapshot())
     private var isPausedState = false
     private var currentAspect = 16.0 / 9.0
+    private var systemCanvasAspect = 16.0 / 9.0
     private var subtitleBaseSize: CGFloat = 28
     private var subtitleScale: CGFloat = 28.0 / 720.0
     private var isTransitioning = false
@@ -1237,22 +1243,30 @@ final class PiPController: NSObject {
             let pointSize = PiPSubtitleSizing.pointSize(baseSize: subtitleBaseSize, scale: naturalScale,
                                                          videoHeight: videoHeight)
             overlayState.subtitleFontSize = pointSize
-            subtitleScale = pointSize / videoHeight
+            // The subtitle bitmap spans the whole session canvas, even when
+            // a wider scene leaves space above and below the active picture.
+            subtitleScale = pointSize / viewport.height
         }
         let design = overlayState.subtitleFontDesign
         let designTag = design == .serif ? "serif" : (design == .rounded ? "rounded" : "sans")
+        let pictureHeight = overlayState.subtitleInPicture
+            ? movieView?.piPPictureHeightFraction(forAspect: systemCanvasAspect) ?? 1
+            : 1
         movieView?.setPiPSubtitleText(overlayState.subtitleText, italic: overlayState.subtitleItalic,
                                       backdrop: overlayState.subtitleBackdrop, fontDesign: designTag,
-                                      fontScale: Double(subtitleScale))
+                                      fontScale: Double(subtitleScale), position: overlayState.subtitlePosition,
+                                      pictureAspect: overlayState.subtitleInPicture ? systemCanvasAspect / pictureHeight : 0)
     }
 
     func updateSubtitle(_ text: String, italic: Bool, backdrop: Bool, fontDesign: Font.Design = .default,
-                        baseSize: CGFloat = 28) {
+                        baseSize: CGFloat = 28, position: Double = 0.05, inPicture: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         overlayState.subtitleText = trimmed
         overlayState.subtitleItalic = italic
         overlayState.subtitleBackdrop = backdrop
         overlayState.subtitleFontDesign = fontDesign
+        overlayState.subtitlePosition = position
+        overlayState.subtitleInPicture = inPicture
         subtitleBaseSize = baseSize
         updateSubtitleScale()
     }
@@ -1291,18 +1305,18 @@ final class PiPController: NSObject {
             let pipHost = host.pipLayerHost
             windowsBeforePiP = Set(visiblePiPWindows().map(\.id))
             viewportWindowID = nil
-            // AVKit can retain an opaque placeholder at the initial source-layer size.
-            // Begin with a subpixel source and expand it to the native viewport on entry.
-            // The actual video buffers retain their full PiP resolution throughout.
-            let initW: CGFloat = 0.125 * CGFloat(safeAspect)
-            let initH: CGFloat = 0.125
+            let canvasAspect = max(0.75, min(3, safeAspect))
+            // AVKit can keep an opaque placeholder at the source size. Use a
+            // small, on-screen source that survives its coordinate rounding.
+            let initialSize = CGSize(width: max(2, 2 * canvasAspect), height: 2)
             pipHost.isPiPActive = true
-            pipHost.frame = NSRect(x: -initW, y: -initH, width: initW, height: initH)
-            let initialSize = CGSize(width: initW, height: initH)
+            pipHost.frame = NSRect(origin: .zero, size: initialSize)
             let reusable = avPiP.flatMap { controller in
-                controller.contentSource?.sampleBufferDisplayLayer === pipHost.displayLayer
+                abs(systemCanvasAspect - canvasAspect) < 0.005
+                    && controller.contentSource?.sampleBufferDisplayLayer === pipHost.displayLayer
                     && !controller.isPictureInPictureActive ? controller : nil
             }
+            systemCanvasAspect = canvasAspect
             if reusable == nil {
                 releaseSystemController(awaitingStop: false)
                 pipHost.prepareDisplayLayer(size: initialSize)
@@ -1310,7 +1324,7 @@ final class PiPController: NSObject {
                 pipHost.setRenderSize(initialSize)
             }
             pipFeeder = PiPBufferFeeder()
-            self.lastRenderSize = CGSize(width: initW, height: initH)
+            self.lastRenderSize = initialSize
             self.debugWindowSource = "initial"
             let layer = pipHost.displayLayer
             self.pipDisplayLayer = layer
@@ -1352,7 +1366,7 @@ final class PiPController: NSObject {
                         if controller.isPictureInPictureActive {
                             self.completeSystemEntry(controller)
                         } else {
-                            self.fallbackFromSystem(controller, awaitingStop: true)
+                            self.cancelSystemEntry(controller, awaitingStop: true)
                         }
                         return
                     }
@@ -1360,12 +1374,12 @@ final class PiPController: NSObject {
                     try? await Task.sleep(for: .milliseconds(50))
                 }
                 guard let self, !Task.isCancelled, !self.active else { return }
-                self.fallbackFromSystem(controller, awaitingStop: false)
+                self.cancelSystemEntry(controller, awaitingStop: false)
             }
             return
         }
 
-        enterFallbackPanel(movieView: movieView, aspect: aspect, paused: paused)
+        onStateChange(false)
     }
 
     private func completeSystemEntry(_ controller: AVPictureInPictureController) {
@@ -1438,7 +1452,7 @@ final class PiPController: NSObject {
             viewportWindowID = nil
             let newWindows = candidates.filter { !windowsBeforePiP.contains($0.id) }
             let matching = newWindows.filter {
-                abs(log(Double($0.size.width / $0.size.height) / currentAspect)) < 0.35
+                abs(log(Double($0.size.width / $0.size.height) / systemCanvasAspect)) < 0.35
             }
             if matching.filter(\.own).count == 1 {
                 window = matching.first(where: \.own)
@@ -1495,7 +1509,7 @@ final class PiPController: NSObject {
         windowsBeforePiP.removeAll()
     }
 
-    private func fallbackFromSystem(_ controller: AVPictureInPictureController, awaitingStop: Bool) {
+    private func cancelSystemEntry(_ controller: AVPictureInPictureController, awaitingStop: Bool) {
         guard usingSystemAVPiP, avPiP === controller, !active, let movieView else { return }
         startPollTask?.cancel()
         startPollTask = nil
@@ -1507,7 +1521,7 @@ final class PiPController: NSObject {
         movieView.setPiPFrameHandler(nil)
         pipFeeder.flush()
         pipFeeder.attach(nil)
-        enterFallbackPanel(movieView: movieView, aspect: currentAspect, paused: isPausedState)
+        onStateChange?(false)
     }
 
     var transitioning: Bool { isTransitioning }
@@ -1521,11 +1535,9 @@ final class PiPController: NSObject {
             if let d = nextDur, d > 1.0 { $0.duration = d }
         }
         if usingSystemAVPiP {
-            if aspect.isFinite, abs(aspect - currentAspect) > 0.025 {
+            if aspect.isFinite, abs(aspect - currentAspect) > 0.005 {
                 currentAspect = max(0.5, min(3.5, aspect))
-                updateSubtitle(overlayState.subtitleText, italic: overlayState.subtitleItalic,
-                               backdrop: overlayState.subtitleBackdrop, fontDesign: overlayState.subtitleFontDesign,
-                               baseSize: subtitleBaseSize)
+                updateSubtitleScale()
             }
             if let time { syncTimebase(time: time, paused: paused, speed: speed) }
             if changedPause { avPiP?.invalidatePlaybackState() }
@@ -1535,7 +1547,7 @@ final class PiPController: NSObject {
         overlayState.paused = paused
         guard aspect.isFinite else { return }
         let safeAspect = max(0.5, min(3.5, aspect))
-        guard abs(safeAspect - currentAspect) > 0.025, let p = panel else { return }
+        guard safeAspect != currentAspect, let p = panel else { return }
         currentAspect = safeAspect
         containerView?.aspectRatio = CGFloat(safeAspect)
         p.aspectRatio = NSSize(width: safeAspect * 100.0, height: 100.0)
@@ -1543,13 +1555,11 @@ final class PiPController: NSObject {
         p.maxSize = NSSize(width: 860, height: max(260, round(860 / CGFloat(safeAspect))))
         let cur = p.frame
         let newH = round(cur.width / CGFloat(safeAspect))
+        guard newH != cur.height else { return }
         let visible = (p.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let margin: CGFloat = 20
         let newY = min(visible.maxY - newH - margin, max(visible.minY + margin, cur.midY - newH / 2))
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.20
-            p.animator().setFrame(NSRect(x: cur.origin.x, y: newY, width: cur.width, height: newH), display: true)
-        }
+        p.setFrame(NSRect(x: cur.origin.x, y: newY, width: cur.width, height: newH), display: true)
     }
 
     func exit(activateWindow: Bool = false, immediate: Bool = false) {
@@ -1884,7 +1894,7 @@ extension PiPController: AVPictureInPictureControllerDelegate {
 
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         Task { @MainActor [weak self] in
-            self?.fallbackFromSystem(pictureInPictureController, awaitingStop: false)
+            self?.cancelSystemEntry(pictureInPictureController, awaitingStop: false)
         }
     }
 
@@ -2238,18 +2248,6 @@ final class NowPlayingController {
     }
 }
 
-struct EmbeddedSubCueStyle: Equatable, Sendable {
-    var alignment: Int? = nil      // ASS \an1..\an9 (2 = standard bottom-center)
-    var normPosition: CGPoint? = nil // Normalized 0..1 video-frame coordinate from \pos / \move
-    var italic: Bool = false
-
-    var hasCustomPosition: Bool {
-        if normPosition != nil { return true }
-        if let a = alignment, a != 2 { return true }
-        return false
-    }
-}
-
 struct Track: Identifiable, Equatable {
     let id: String
     let title: String
@@ -2379,6 +2377,12 @@ private enum TrackFormatter {
     }
 }
 
+private extension VideoInsets {
+    var ffmpegFilters: [String] {
+        isZero ? [] : ["crop=iw-\(2 * horizontal):ih-\(2 * vertical):\(horizontal):\(vertical)"]
+    }
+}
+
 /// Fast, non-blocking keyframe thumbnail strip + tiny disk cache (~400 KB/movie) for instant hover previews.
 /// All `ffmpeg` calls run detached outside actor isolation so hover lookups never wait for background prewarming.
 actor ThumbnailPreviewer {
@@ -2388,7 +2392,6 @@ actor ThumbnailPreviewer {
     private var prewarmedKeys = Set<String>()
     private var stepSeconds = [String: Double]()
     private let limit = 240
-    private var cropTimelines = [String: MovieCropTimeline]()
 
     private static let hasZscaleTonemap: Bool = {
         let task = Process()
@@ -2462,24 +2465,15 @@ actor ThumbnailPreviewer {
         prewarmedKeys.insert(cKey)
 
         let dir = cache.appendingPathComponent("thumbs-\(cKey)", isDirectory: true)
-        let timelinePath = cache.appendingPathComponent("crop-timeline-v2-\(film.key).json")
-        if let cached = MovieCropTimeline.load(from: timelinePath, source: film.url) {
-            cropTimelines[film.key] = cached
-        }
         let loaded = loadDiskThumbnails(into: cKey, dir: dir, step: step)
-        if loaded >= max(16, Int(duration / step) - 2), cropTimelines[film.key] != nil { return }
+        if loaded >= max(16, Int(duration / step) - 2) { return }
 
         let filmPath = film.url.path
-        let result = await Task.detached(priority: .utility) { () -> (Bool, MovieCropTimeline?) in
+        let result = await Task.detached(priority: .utility) { () -> Bool in
             let fm = FileManager.default
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            func runPass(tonemap: Bool) -> (Bool, MovieCropTimeline?) {
-                var vfParts = [
-                    "cropdetect=limit=0.094:round=2:skip=0:reset=1",
-                    "metadata=mode=print:file=-"
-                ]
-                vfParts.append("fps=1/\(Int(step))")
-                vfParts.append("scale=240:-2:flags=fast_bilinear")
+            func runPass(tonemap: Bool) -> Bool {
+                var vfParts = ["fps=1/\(Int(step))", "scale=240:-2:flags=fast_bilinear"]
                 if tonemap {
                     vfParts.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
                 }
@@ -2494,43 +2488,21 @@ actor ThumbnailPreviewer {
                     "-q:v", "11", "-y",
                     dir.appendingPathComponent("%04d.jpg").path
                 ]
-                let pipe = Pipe()
-                task.standardOutput = pipe
+                task.standardOutput = FileHandle.nullDevice
                 task.standardError = FileHandle.nullDevice
-                let signature = MovieCropTimeline.signature(for: film.url)
-                do { try task.run() } catch { return (false, nil) }
-                let metadata = pipe.fileHandleForReading.readDataToEndOfFile()
+                do { try task.run() } catch { return false }
                 task.waitUntilExit()
-                guard task.terminationStatus == 0 else { return (false, nil) }
-                let timeline = signature.flatMap {
-                    MovieCropTimeline.parse(metadata: metadata, signature: $0, source: film.url)
-                }
-                return (true, timeline)
+                return task.terminationStatus == 0
             }
-            if useTonemap {
-                let mapped = runPass(tonemap: true)
-                if mapped.0 { return mapped }
-            }
+            if useTonemap, runPass(tonemap: true) { return true }
             return runPass(tonemap: false)
         }.value
 
-        if result.0 {
-            if let timeline = result.1 {
-                cropTimelines[film.key] = timeline
-                timeline.save(to: timelinePath)
-            }
+        if result {
             _ = loadDiskThumbnails(into: cKey, dir: dir, step: step)
         } else {
             prewarmedKeys.remove(cKey)
         }
-    }
-
-    func cropTimeline(for film: Film) -> MovieCropTimeline? {
-        if let timeline = cropTimelines[film.key] { return timeline }
-        let path = cache.appendingPathComponent("crop-timeline-v2-\(film.key).json")
-        let loaded = MovieCropTimeline.load(from: path, source: film.url)
-        cropTimelines[film.key] = loaded
-        return loaded
     }
 
     func thumbnail(for film: Film, at seconds: Double, cropInset: Int, cropHeight: Int, isHDR: Bool = false) async -> Data? {
@@ -3991,8 +3963,7 @@ actor SpeakerLookaheadPlanner {
                       subDelay: Double,
                       currentTime: Double,
                       videoAspect: Double,
-                      cropInset: Int,
-                      cropHeight: Int,
+                      cropInsets: VideoInsets,
                       audioFFIndex: Int?,
                       audioChannels: Int) async -> [CueLookaheadPlan] {
         if mediaPath != lastMediaPath {
@@ -4032,8 +4003,7 @@ actor SpeakerLookaheadPlanner {
             endTime: decodeEnd,
             width: outW,
             height: outH,
-            cropInset: cropInset,
-            cropHeight: cropHeight
+            cropInsets: cropInsets
         )
         guard !frames.isEmpty else { return cachedPlans }
         lastDecodedWindowEnd = max(lastDecodedWindowEnd, decodeEnd)
@@ -4083,17 +4053,13 @@ actor SpeakerLookaheadPlanner {
                               endTime: Double,
                               width: Int,
                               height: Int,
-                              cropInset: Int,
-                              cropHeight: Int) async -> [SampledFrame] {
+                              cropInsets: VideoInsets) async -> [SampledFrame] {
         let span = max(0.4, endTime - startTime)
         let fps = 2.5
 
         if let ffmpeg = Self.ffmpegExecutable {
             return await Task.detached(priority: .utility) {
-                var vfParts = [String]()
-                if cropInset > 0 && cropHeight > 32 {
-                    vfParts.append("crop=iw:min(ih-\(cropInset),\(cropHeight)):0:min(ih-2,\(cropInset))")
-                }
+                var vfParts = cropInsets.ffmpegFilters
                 vfParts.append("fps=\(fps)")
                 vfParts.append("scale=\(width):\(height):flags=fast_bilinear")
 
@@ -4586,12 +4552,13 @@ final class Playback: ObservableObject {
 
     private var sleepActivity: NSObjectProtocol?
     private var started = false
-    private var liveLetterbox = LiveLetterbox()
-    private var cropTimeline: MovieCropTimeline?
-    private var lastCropTimelineCheck = Date.distantPast
-    private var observedCrops = [Int: Int]()
-    private var liveLetterboxEnabled = false
-    private var lastLetterboxSample = Date.distantPast
+    private var sceneCropEnabled = false
+    private var sceneCropSuspended = false
+    private var sceneCropMapComplete = false
+    private var pausedCropScan: Task<Void, Never>?
+    private var fadeProbe: Task<Void, Never>?
+    private var lastFadeProbe: Double?
+    private var sceneCropFilterInstalled = false
     private var resolvedAudioDevice: CoreAudioDevice?
     private var dv5ShaderActive = false
     private var hwdecFallbackTried = false
@@ -4673,6 +4640,7 @@ final class Playback: ObservableObject {
     private var lastAppliedSwresample: String?
     private var lastAppliedColorSignature = ""
     private var lastSeekAt = Date.distantPast
+    private var replayBoundary: Double?
     private var lastPauseCommandAt = Date.distantPast
     private var droppedFramesBaseline = 0
     private var lastRawDroppedFrames = 0
@@ -4743,9 +4711,10 @@ final class Playback: ObservableObject {
     private var reconnectPosition: Double?
     private var reconnectStableSince: Date?
     @Published var ready = false
-    @Published var cropped = false
-    @Published var cropInset = 0
-    @Published var cropHeight = 0
+    @Published private(set) var cropInsets = VideoInsets.zero
+    private(set) var cropWidth = 0
+    private(set) var cropHeight = 0
+    var cropInset: Int { cropInsets.vertical }
     @Published var paused = false
     @Published var muted = false
     @Published var time = 0.0
@@ -4831,6 +4800,7 @@ final class Playback: ObservableObject {
     @Published var speakerLayout: SpeakerLayout?
     @Published var pinnedOnTop = false
     @Published var videoAspect = 16.0 / 9.0
+    private var sourceVideoAspect = 16.0 / 9.0
     @Published var ambientEnabled = !defaults.bool(forKey: "disableAmbient")
     @Published var bitstream = false
     @Published var chapters = false
@@ -5224,8 +5194,7 @@ final class Playback: ObservableObject {
                             subDelay: self.subDelay,
                             nowT: self.time,
                             aspect: self.videoAspect,
-                            cropY: self.cropInset,
-                            cropH: self.cropHeight,
+                            crop: self.cropInsets,
                             src: self.activeSubtitleSource(),
                             cachedKey: self.lookaheadCuesKey,
                             cues: self.lookaheadCues
@@ -5250,8 +5219,7 @@ final class Playback: ObservableObject {
                             subDelay: state.subDelay,
                             currentTime: state.nowT,
                             videoAspect: state.aspect,
-                            cropInset: state.cropY,
-                            cropHeight: state.cropH,
+                            cropInsets: state.crop,
                             audioFFIndex: state.src.audioFFIndex,
                             audioChannels: state.src.audioChannels
                         )
@@ -5601,8 +5569,8 @@ final class Playback: ObservableObject {
             let motionSmoothing = cinemaSettings.smoothingEnabled(bitstream: route.bitstream)
             let wirelessAudio = isAirPlayAudio || route.device?.isBluetooth == true
             let interpolate = !wirelessAudio && (motionSmoothing || (autoCadencePacingActive && !route.bitstream))
-            applyCadence(sync: wirelessAudio || (route.bitstream && !motionSmoothing) ? "audio" : "display-resample",
-                         interpolation: interpolate)
+            applyCadence(sync: wirelessAudio || useSourceCadence || (route.bitstream && !motionSmoothing) ? "audio" : "display-resample",
+                         interpolation: interpolate && !useSourceCadence)
 
             var selectedDevice = "auto"
             if let dev = route.device {
@@ -5939,18 +5907,14 @@ final class Playback: ObservableObject {
         let ambientSpread = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
         surface.setAmbientEnabled(ambientEnabled, brightness: ambientBrightness, spread: ambientSpread)
 
-        var initialVideoCrop: String?
-        if !keepBars && film.url.isFileURL {
-            if let cached = await Letterbox.shared.cached(for: film) {
-                if cached.inset > 0 && cached.inset <= cached.height / 4 {
-                    liveLetterbox.seed(cached.inset)
-                    cropHeight = cached.height
-                    cropInset = cached.inset
-                    initialVideoCrop = "\(cached.width)x\(cached.height - 2 * cached.inset)+0+\(cached.inset)"
-                    cropped = true
-                }
-            }
-        }
+        sceneCropEnabled = !isAudioSyncTest && !film.isBluRayDisc && !film.isDVDDisc
+        sceneCropSuspended = keepBars
+        let cropMapPath = MovieSceneCropScanner.cachePath(in: cache, key: film.key)
+        let source = film.url
+        let cropMap = sceneCropEnabled && !keepBars && source.isFileURL
+            ? await MovieSceneCropScanner.shared.cached(source: source, at: cropMapPath)
+            : nil
+        sceneCropMapComplete = cropMap?.isComplete == true
         guard !Task.isCancelled && !finished else { return }
 
         // Automatically adapt to the real cinema display—including when mirrored to an HDMI projector/TV.
@@ -5993,7 +5957,7 @@ final class Playback: ObservableObject {
         let exclusiveDAC = shouldUseExclusiveDAC(device: route.device, bitstream: route.bitstream)
         let isAirPlayAudio = route.device?.transport == "AirPlay"
         let isBluetoothAudio = route.device?.isBluetooth == true
-        let initialCadence = (sync: isBluetoothAudio || isAirPlayAudio || (route.bitstream && !motionSmoothing) ? "audio" : "display-resample",
+        let initialCadence = (sync: isBluetoothAudio || isAirPlayAudio || useSourceCadence || (route.bitstream && !motionSmoothing) ? "audio" : "display-resample",
                               interpolation: motionSmoothing && !isBluetoothAudio && !isAirPlayAudio)
         lastAppliedCadence = initialCadence
         var options: [String: String] = [
@@ -6069,9 +6033,16 @@ final class Playback: ObservableObject {
             options["vf"] = "lavfi=[pullup]"
             options["deinterlace"] = "no"
         }
-        if !keepBars && !film.isBluRayDisc && !film.isDVDDisc {
-            options["vf"] = [options["vf"], LiveLetterbox.filter].compactMap { $0 }.joined(separator: ",")
-            liveLetterboxEnabled = true
+        if sceneCropEnabled { options["mavlo-verify-crop"] = "yes" }
+        if sceneCropEnabled && !keepBars {
+            options["mavlo-auto-crop"] = "yes"
+            if let cropMap {
+                options["mavlo-crop-map"] = cropMap.mpvValue
+            }
+            if cropMap?.isComplete != true {
+                sceneCropFilterInstalled = true
+                options["vf"] = [options["vf"], LiveLetterbox.filter].compactMap { $0 }.joined(separator: ",")
+            }
         }
         if !alang.isEmpty { options["alang"] = alang }
         if !slang.isEmpty { options["slang"] = slang }
@@ -6102,7 +6073,6 @@ final class Playback: ObservableObject {
         if isBluRayISOFile { options["bluray-device"] = film.url.path }
         if let dvd = film.dvdRoot { options["dvd-device"] = dvd.path }
         else if isDVDISOFile { options["dvd-device"] = film.url.path }
-        if let initialVideoCrop { options["video-crop"] = initialVideoCrop }
         if offset > 0 && offset < 95 {
             let knownDur = defaults.double(forKey: "duration." + film.key)
             if knownDur > 30 && resumeRewindSeconds > 0 {
@@ -6459,7 +6429,7 @@ final class Playback: ObservableObject {
             airPlayModeLabel = ""
             let b = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
             let s = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
-            surface.setAmbientEnabled(!inPiP && !fillFrame && ambientEnabled, brightness: b, spread: s)
+            surface.setAmbientEnabled(!fillFrame && ambientEnabled, brightness: b, spread: s)
             seek(to: resumeAt)
             surface.send(["set", "pause", "no"])
             updateSpatialAudioState(forceRestart: true)
@@ -6521,7 +6491,7 @@ final class Playback: ObservableObject {
         chromecastDeviceName = ""
         let b = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
         let sp = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
-        surface.setAmbientEnabled(!inPiP && !fillFrame && ambientEnabled, brightness: b, spread: sp)
+        surface.setAmbientEnabled(!fillFrame && ambientEnabled, brightness: b, spread: sp)
         seek(to: resumeAt)
         surface.send(["set", "pause", "no"])
         updateSpatialAudioState(forceRestart: true)
@@ -6583,7 +6553,7 @@ final class Playback: ObservableObject {
         dlnaDeviceName = ""
         let b = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
         let sp = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
-        surface.setAmbientEnabled(!inPiP && !fillFrame && ambientEnabled, brightness: b, spread: sp)
+        surface.setAmbientEnabled(!fillFrame && ambientEnabled, brightness: b, spread: sp)
         seek(to: resumeAt)
         surface.send(["set", "pause", "no"])
         updateSpatialAudioState(forceRestart: true)
@@ -6600,7 +6570,7 @@ final class Playback: ObservableObject {
         airPlayModeLabel = ""
         let b = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
         let s = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
-        surface.setAmbientEnabled(!inPiP && !fillFrame && ambientEnabled, brightness: b, spread: s)
+        surface.setAmbientEnabled(!fillFrame && ambientEnabled, brightness: b, spread: s)
         seek(to: resumeAt)
         surface.send(["set", "pause", "no"])
         updateSpatialAudioState(forceRestart: true)
@@ -6649,18 +6619,13 @@ final class Playback: ObservableObject {
 
     func seek(to target: Double) {
         let clamped = duration > 0 ? max(0, min(duration, target)) : max(0, target)
+        if creditsCompletedSent {
+            replayBoundary = min(time, playbackCreditsStarts.filter {
+                TraktPlaybackPolicy.validCreditsStart($0, duration: duration)
+            }.min() ?? duration)
+        }
         lastSeekAt = Date()
         nearEndCompletionObserved = false
-        if liveLetterboxEnabled {
-            let known = observedCrops[Int(clamped.rounded())] ?? cropTimeline?.estimate(at: clamped)
-            let proposed = known ?? (abs(clamped - time) <= 15 ? cropInset : 0)
-            liveLetterbox.seed(proposed)
-            if proposed == 0 { restoreFrame() }
-            else if proposed != cropInset, let width = Int(surface.read("video-params/w")),
-                    let height = Int(surface.read("video-params/h")), proposed <= height / 4 {
-                applyCropFilter(width: width, height: height, inset: proposed)
-            }
-        }
         pendingSeek = (clamped, Date().addingTimeInterval(0.9))
         time = clamped
         if inAirPlayVideo {
@@ -6675,7 +6640,7 @@ final class Playback: ObservableObject {
             dlna.seek(to: clamped)
             return
         }
-        surface.send(["seek", String(clamped), "absolute"])
+        surface.send(["seek", String(clamped), "absolute+exact"])
         watchParty.broadcastLocalAction(time: clamped, paused: paused, speed: speed)
         sharePlay.broadcastLocalAction(time: clamped, paused: paused, speed: speed)
         if nativeAppleHDRActive { nativeHDR.seek(to: clamped) }
@@ -7034,15 +6999,19 @@ final class Playback: ObservableObject {
         }
     }
 
-    private func syncPiPSubtitle() {
+    fileprivate func syncPiPSubtitle() {
         guard inPiP else { return }
         let showText = subsVisible && !currentTrackUsesMpvSubRenderer && captions != "no" && !captions.isEmpty
+        let cue = subtitleCueStyle.placed(mode: subPlacementMode, alwaysBottom: defaults.bool(forKey: "subAlwaysBottom"))
+        let inPicture = subPlacementMode == "picture"
         pipController.updateSubtitle(
             showText ? subtitleText : "",
             italic: subtitleCueStyle.italic,
             backdrop: subBackdrop,
             fontDesign: resolvedSubtitleFontDesign(),
-            baseSize: CGFloat(subtitleFontSize)
+            baseSize: CGFloat(subtitleFontSize),
+            position: cue.pipPosition(percent: inPicture ? subPosPicture : subPosScreen),
+            inPicture: inPicture
         )
     }
 
@@ -7052,9 +7021,10 @@ final class Playback: ObservableObject {
         if inPiP || pipTransitioning {
             pipController.exit()
         } else {
+            let pictureAspect = surface.videoAspect()
             pipController.enter(
                 movieView: surface,
-                aspect: videoAspect,
+                aspect: pictureAspect > 0.2 ? pictureAspect : videoAspect,
                 paused: paused,
                 time: time,
                 duration: max(1, duration),
@@ -7072,9 +7042,8 @@ final class Playback: ObservableObject {
                     self.inPiP = isActive
                     let b = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
                     let s = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
-                    self.surface.setAmbientEnabled(!isActive && !self.fillFrame && self.ambientEnabled, brightness: b, spread: s)
+                    self.surface.setAmbientEnabled(!self.fillFrame && self.ambientEnabled, brightness: b, spread: s)
                     self.syncNativeSubVisibility()
-                    self.syncPiPSubtitle()
                     self.updateSpeakerTracking()
                     self.updateNativeAppleHDREngine()
                 }
@@ -7088,7 +7057,7 @@ final class Playback: ObservableObject {
         surface.send(["set", "panscan", fillFrame ? "1.0" : "0.0"])
         let b = defaults.object(forKey: "ambientBrightness") as? Double ?? 0.75
         let s = defaults.object(forKey: "ambientSpread") as? Double ?? 0.95
-        surface.setAmbientEnabled(!inPiP && !fillFrame && ambientEnabled, brightness: b, spread: s)
+        surface.setAmbientEnabled(!fillFrame && ambientEnabled, brightness: b, spread: s)
         updateWindowAspectHug()
         showSyncStatus(fillFrame ? "Zoom to Fill" : "Original Aspect Ratio")
     }
@@ -7603,8 +7572,7 @@ final class Playback: ObservableObject {
         let outFile = desktop.appendingPathComponent("\(safeTitle.isEmpty ? "Mavlo" : safeTitle) \(Int(startSec))s-\(Int(endSec))s Sub.mp4")
         let srcPath = primaryMediaPath
         let hdrFlag = isHDR
-        let inset = cropInset
-        let cropH = cropHeight
+        let insets = cropInsets
         let delayVal = subDelay
         let speedVal = subSpeed
         showSyncStatus("Exporting shareable subtitled clip…")
@@ -7620,10 +7588,7 @@ final class Playback: ObservableObject {
             }
             let tempSRT = FileManager.default.temporaryDirectory.appendingPathComponent("mavlo-clip-\(UUID().uuidString).srt")
             defer { try? FileManager.default.removeItem(at: tempSRT) }
-            var vf = [String]()
-            if inset > 0 && cropH > inset * 2 {
-                vf.append("crop=iw:\(cropH - 2 * inset):0:\(inset)")
-            }
+            var vf = insets.ffmpegFilters
             if hdrFlag {
                 vf.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
             }
@@ -7673,8 +7638,7 @@ final class Playback: ObservableObject {
         if isHDR && film.url.isFileURL {
             let srcPath = primaryMediaPath
             let at = max(0, time)
-            let inset = cropInset
-            let cropH = cropHeight
+            let insets = cropInsets
             showSyncStatus("Saving tone-mapped HDR screenshot…")
             let reportStatus: @MainActor @Sendable (String) -> Void = { [weak self] msg in self?.showSyncStatus(msg) }
             let fallback: @MainActor @Sendable () -> Void = { [weak self] in
@@ -7682,10 +7646,7 @@ final class Playback: ObservableObject {
                 self?.showSyncStatus("Screenshot saved to Desktop")
             }
             Task.detached(priority: .userInitiated) {
-                var vf = [String]()
-                if inset > 0 && cropH > inset * 2 {
-                    vf.append("crop=iw:\(cropH - 2 * inset):0:\(inset)")
-                }
+                var vf = insets.ffmpegFilters
                 vf.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=rgb24")
                 let task = Process()
                 task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
@@ -7734,17 +7695,13 @@ final class Playback: ObservableObject {
         }
         let path = primaryMediaPath
         let nowSec = time
-        let inset = cropInset
-        let cropH = cropHeight
+        let insets = cropInsets
         showSyncStatus("Scanning on-screen text…")
         let reportStatus: @MainActor @Sendable (String) -> Void = { [weak self] msg in
             self?.showSyncStatus(msg)
         }
         Task.detached(priority: .userInitiated) {
-            var vf = [String]()
-            if inset > 0 && cropH > inset * 2 {
-                vf.append("crop=iw:\(cropH - 2 * inset):0:\(inset)")
-            }
+            var vf = insets.ffmpegFilters
             vf.append("scale=1280:-2:flags=bilinear")
             let task = Process()
             task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
@@ -8509,7 +8466,8 @@ final class Playback: ObservableObject {
         let fullScreen = win.styleMask.contains(.fullScreen)
         if started && !finished && !fullScreen && !inPiP && !ambientEnabled && !fillFrame && videoAspect > 0.4 {
             let content = win.contentLayoutRect.size
-            let ar = CGFloat(videoAspect)
+            let sourceAspect = surface.videoCanvasAspect()
+            let ar = CGFloat(sourceAspect > 0.2 ? sourceAspect : videoAspect)
             if content.width > 100 && content.height > 100 {
                 let currentAR = content.width / content.height
                 if abs(currentAR - ar) > 0.04 {
@@ -8529,20 +8487,20 @@ final class Playback: ObservableObject {
                     win.setFrame(NSRect(origin: centeredOrigin, size: newFrame.size), display: true, animate: true)
                 }
             }
-            win.contentAspectRatio = NSSize(width: videoAspect * 1000.0, height: 1000.0)
+            win.contentAspectRatio = NSSize(width: ar * 1000.0, height: 1000.0)
         } else {
             win.resizeIncrements = NSSize(width: 1, height: 1)
         }
     }
 
     func updateAmbient(brightness: Double, spread: Double) {
-        surface.setAmbientEnabled(!inPiP && !fillFrame && ambientEnabled, brightness: brightness, spread: spread)
+        surface.setAmbientEnabled(!fillFrame && ambientEnabled, brightness: brightness, spread: spread)
         updateWindowAspectHug()
     }
 
     func toggleAmbient(brightness: Double, spread: Double) {
         ambientEnabled.toggle()
-        surface.setAmbientEnabled(!inPiP && !fillFrame && ambientEnabled, brightness: brightness, spread: spread)
+        surface.setAmbientEnabled(!fillFrame && ambientEnabled, brightness: brightness, spread: spread)
         updateWindowAspectHug()
     }
 
@@ -8657,6 +8615,8 @@ final class Playback: ObservableObject {
                 applyMpvSubtitleStyle()
                 syncNativeSubVisibility()
                 maybeAutoFetchMissingSubtitles()
+                updateSourceVideoAspect()
+                readSceneCrop()
                 readVideoAspect()
                 checkDolbyVisionProfile5(forceMasteringUpdate: true)
                 updateSpatialAudioState()
@@ -8666,6 +8626,8 @@ final class Playback: ObservableObject {
                 tracksChanged = true
             case "video-reconfig":
                 checkHardwareDecodeFastPath()
+                updateSourceVideoAspect()
+                readSceneCrop()
                 readVideoAspect()
                 checkDolbyVisionProfile5()
                 if showSpecs { refreshSpecs() }
@@ -8695,6 +8657,8 @@ final class Playback: ObservableObject {
                 }
                 checkHardwareDecodeFastPath()
                 applyAudioFilterChain()
+                updateSourceVideoAspect()
+                readSceneCrop()
                 readVideoAspect()
                 checkDolbyVisionProfile5()
                 updateSpatialAudioState()
@@ -8753,6 +8717,7 @@ final class Playback: ObservableObject {
             return
         }
         readTime()
+        readSceneCrop()
         readVideoAspect()
         if !debandChecked { checkAutoDeband() }
         if !bwdifApplied { checkAutoBWDIF() }
@@ -8790,7 +8755,6 @@ final class Playback: ObservableObject {
                 if showSpecs { refreshSpecs() }
             }
         }
-        updateLiveLetterbox()
         if !prewarmStarted && duration > 15 && film.url.isFileURL {
             prewarmStarted = true
             let f = film
@@ -8798,11 +8762,8 @@ final class Playback: ObservableObject {
             let inset = cropInset
             let h = cropHeight
             let hdrFlag = isHDR
-            prewarmTask = Task(priority: .utility) { [weak self] in
-                self?.cropTimeline = await ThumbnailPreviewer.shared.cropTimeline(for: f)
+            prewarmTask = Task(priority: .utility) {
                 await ThumbnailPreviewer.shared.prewarm(for: f, duration: dur, cropInset: inset, cropHeight: h, isHDR: hdrFlag)
-                guard !Task.isCancelled else { return }
-                self?.cropTimeline = await ThumbnailPreviewer.shared.cropTimeline(for: f)
             }
         }
         let isPaused = surface.read("pause") == "yes"
@@ -8820,6 +8781,7 @@ final class Playback: ObservableObject {
             sharePlay.broadcastLocalAction(time: time, paused: paused, speed: speed)
             report(paused ? "pause" : "start", percent)
         }
+        updatePausedCropScan()
         checkSpatialHandoff()
         if spatialAudioActive {
             // Sample at the point of comparison, after any slow UI or metadata work.
@@ -8879,9 +8841,10 @@ final class Playback: ObservableObject {
 
         if subsVisible && !currentTrackUsesMpvSubRenderer && captions != "no" && !captions.isEmpty {
             let text = surface.read("sub-text").trimmingCharacters(in: .whitespacesAndNewlines)
-            if text != rawSubtitleText {
+            let rawAss = text.isEmpty ? "" : surface.read("sub-text/ass")
+            if text != rawSubtitleText || rawAss != rawSubtitleAss {
                 rawSubtitleText = text
-                rawSubtitleAss = text.isEmpty ? "" : surface.read("sub-text/ass")
+                rawSubtitleAss = rawAss
                 refreshSDHSubtitleCleaning()
             }
         } else {
@@ -9092,6 +9055,13 @@ final class Playback: ObservableObject {
         }
     }
 
+    // A high-refresh display can present a film frame several times. Let the
+    // compositor hold it instead of rendering every repeat through GL + Metal.
+    private var useSourceCadence: Bool {
+        ((surface.window?.screen ?? mainWindow?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 60) >= 90
+            && !cinemaSettings.motionSmoothing
+    }
+
     private func applyCadence(sync: String, interpolation: Bool) {
         if lastAppliedCadence?.sync != sync { surface.send(["set", "video-sync", sync]) }
         if lastAppliedCadence?.interpolation != interpolation {
@@ -9102,7 +9072,7 @@ final class Playback: ObservableObject {
 
     private func applySmartCadencePacing(exactRefreshMatched: Bool) {
         let wirelessAudio = resolvedAudioDevice?.isBluetooth == true || resolvedAudioDevice?.transport == "AirPlay"
-        if wirelessAudio || (gpuNextActive && (mainWindow?.screen?.maximumFramesPerSecond ?? 60) >= 90) {
+        if wirelessAudio || useSourceCadence || (gpuNextActive && (mainWindow?.screen?.maximumFramesPerSecond ?? 60) >= 90) {
             autoCadencePacingActive = false
             applyCadence(sync: "audio", interpolation: false)
             return
@@ -9321,12 +9291,32 @@ final class Playback: ObservableObject {
         applyStoredSubDelay(for: captions)
     }
 
+    private func updateSourceVideoAspect() {
+        let aspect = surface.videoCanvasAspect()
+        if aspect > 0.2, abs(aspect - sourceVideoAspect) > 0.001 {
+            sourceVideoAspect = aspect
+            updateWindowAspectHug()
+        }
+    }
+
     private func readVideoAspect() {
+        if sceneCropEnabled {
+            let keepBars = defaults.bool(forKey: "keepBlackBars")
+            if keepBars != sceneCropSuspended {
+                sceneCropSuspended = keepBars
+                if !keepBars && !sceneCropFilterInstalled && !sceneCropMapComplete {
+                    surface.send(["vf", "add", LiveLetterbox.filter])
+                    sceneCropFilterInstalled = true
+                }
+                surface.send(["set", "mavlo-auto-crop", keepBars ? "no" : "yes"])
+                if keepBars { cropInsets = .zero }
+            }
+        }
         if let ar = Double(surface.read("video-out-params/aspect")), ar > 0.2 {
             if abs(ar - videoAspect) > 0.005 {
                 videoAspect = ar
                 pipController.update(paused: paused, aspect: ar)
-                updateWindowAspectHug()
+                if !sceneCropEnabled || sceneCropSuspended { updateWindowAspectHug() }
             }
             return
         }
@@ -9342,58 +9332,68 @@ final class Playback: ObservableObject {
 
     // MARK: - Letterbox Cropping, Track Selection & Subtitle Sync
 
-    private func applyCropFilter(width: Int, height: Int, inset: Int) {
-        surface.send(["set", "video-crop", "\(width)x\(height - 2 * inset)+0+\(inset)"])
-        cropHeight = height
-        cropInset = inset
-        cropped = true
-        updateNativeAppleHDREngine()
-    }
-
-    private func updateLiveLetterbox() {
-        guard liveLetterboxEnabled, ready, !finished, !inAirPlayVideo, !inChromecast, !inDLNA else { return }
-        if defaults.bool(forKey: "keepBlackBars") {
-            liveLetterbox.reset()
-            restoreFrame()
+    // A second VideoToolbox decoder must not race playback for the same film.
+    // Uncached frames use the inline detector until an idle scan covers them.
+    private func updatePausedCropScan() {
+        guard paused, sceneCropEnabled, !sceneCropSuspended, !sceneCropMapComplete,
+              film.url.isFileURL, !finished else {
+            pausedCropScan?.cancel()
+            pausedCropScan = nil
             return
         }
-        let now = Date()
-        if cropTimeline == nil && now.timeIntervalSince(lastCropTimelineCheck) >= 5 {
-            lastCropTimelineCheck = now
-            let source = film
-            Task { [weak self] in
-                self?.cropTimeline = await ThumbnailPreviewer.shared.cropTimeline(for: source)
+        guard pausedCropScan == nil else { return }
+        let source = film.url
+        let path = MovieSceneCropScanner.cachePath(in: cache, key: film.key)
+        let position = time
+        pausedCropScan = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            var scanned = 0
+            while !Task.isCancelled, self?.paused == true, self?.finished == false {
+                guard let map = await MovieSceneCropScanner.shared.scan(
+                    source: source, at: path, position: position, segmentBudget: 1
+                ), !Task.isCancelled, self?.paused == true, self?.finished == false else { return }
+                if scanned % 8 == 0 || map.isComplete {
+                    self?.surface.send(["set", "mavlo-crop-map", map.mpvValue])
+                }
+                scanned += 1
+                if map.isComplete {
+                    self?.sceneCropMapComplete = true
+                    return
+                }
+                try? await Task.sleep(for: .seconds(1))
             }
         }
-        guard now.timeIntervalSince(lastLetterboxSample) >= 0.1, pendingSeek == nil else { return }
-        lastLetterboxSample = now
-        guard let width = Int(surface.read("video-params/w")),
-              let height = Int(surface.read("video-params/h")), width >= 160, height >= 120 else { return }
-        if cropped && height != cropHeight {
-            liveLetterbox.reset()
-            restoreFrame()
-        }
-        guard let top = Int(surface.read("vf-metadata/mavlo-letterbox/lavfi.cropdetect.y1")),
-              let bottomEdge = Int(surface.read("vf-metadata/mavlo-letterbox/lavfi.cropdetect.y2")),
-              top >= 0, bottomEdge >= top, bottomEdge < height else {
-            liveLetterbox.discardSample()
-            return
-        }
-        let inset = liveLetterbox.observe(top: top, bottom: height - 1 - bottomEdge, height: height, at: now)
-        if time.isFinite, time >= 0, time < 24 * 3600 {
-            observedCrops[Int(time.rounded())] = inset
-        }
-        guard inset != cropInset else { return }
-        if inset == 0 { restoreFrame() }
-        else { applyCropFilter(width: width, height: height, inset: inset) }
     }
 
-    func restoreFrame() {
-        guard cropped else { return }
-        surface.send(["set", "video-crop", ""])
-        cropInset = 0
-        cropped = false
-        updateNativeAppleHDREngine()
+    private func readSceneCrop() {
+        guard sceneCropEnabled, !sceneCropSuspended,
+              let width = Int(surface.read("video-out-params/w")),
+              let height = Int(surface.read("video-out-params/h")) else { return }
+        if film.url.isFileURL, fadeProbe == nil, !paused,
+           let pts = Double(surface.read("mavlo-fade-pts")), pts.isFinite, pts >= 0,
+           lastFadeProbe.map({ pts < $0 - 0.25 || pts >= $0 + 12 }) ?? true {
+            let source = film.url
+            lastFadeProbe = pts
+            fadeProbe = Task { [weak self] in
+                let hint = await Task.detached(priority: .utility) {
+                    MovieFadePreview.hint(source: source, at: pts, width: width, height: height)
+                }.value
+                guard let self else { return }
+                self.fadeProbe = nil
+                guard !Task.isCancelled, !self.finished, !self.sceneCropSuspended,
+                      let hint, let current = Double(self.surface.read("mavlo-fade-pts")),
+                      current >= pts, current - pts < 1.5 else { return }
+                self.surface.send(["set", "mavlo-fade-hint", hint])
+            }
+        }
+        let visibleWidth = Int(surface.read("video-out-params/crop-w")) ?? width
+        let visibleHeight = Int(surface.read("video-out-params/crop-h")) ?? height
+        let insets = VideoInsets(horizontal: max(0, (width - visibleWidth) / 2),
+                                 vertical: max(0, (height - visibleHeight) / 2))
+        guard insets != cropInsets || width != cropWidth || height != cropHeight else { return }
+        cropWidth = width
+        cropHeight = height
+        cropInsets = insets
     }
 
     private func readTime() {
@@ -10205,6 +10205,16 @@ final class Playback: ObservableObject {
                 time: time, duration: duration, playing: true, secondsSinceSeek: sinceSeek, starts: starts
             )
         }
+        if let boundary = replayBoundary, !paused, sinceSeek >= 2 {
+            replayBoundary = nil
+            if creditsCompletedSent, TraktPlaybackPolicy.resumesAfterCredits(
+                time: time, duration: duration, boundary: boundary
+            ) {
+                creditsCompletedSent = false
+                creditsAutoplayScheduled = false
+                report("replay", percent)
+            }
+        }
         if !creditsCompletedSent, TraktPlaybackPolicy.completedAtCredits(
             time: time, duration: duration, playing: !paused,
             secondsSinceSeek: sinceSeek, starts: starts
@@ -10239,6 +10249,8 @@ final class Playback: ObservableObject {
             DiagnosticExport.captureFailure(cache: cache)
         }
         finished = true
+        fadeProbe?.cancel()
+        pausedCropScan?.cancel()
         resetServerDecision()
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -10652,8 +10664,7 @@ private struct ChapterThumbView: View {
 private struct PausedLiveTextOverlay: NSViewRepresentable {
     let mediaPath: String
     let time: Double
-    let cropInset: Int
-    let cropHeight: Int
+    let cropInsets: VideoInsets
 
     @MainActor
     final class HostView: NSView {
@@ -10698,10 +10709,10 @@ private struct PausedLiveTextOverlay: NSViewRepresentable {
             return nil
         }
 
-        func update(mediaPath: String, time: Double, cropInset: Int, cropHeight: Int) {
+        func update(mediaPath: String, time: Double, cropInsets: VideoInsets) {
             guard ImageAnalyzer.isSupported else { return }
             let bucket = Int((time * 5.0).rounded())
-            let key = "\(mediaPath)|\(bucket)|\(cropInset)"
+            let key = "\(mediaPath)|\(bucket)|\(cropInsets)"
             guard key != lastKey else { return }
             lastKey = key
             analyzeTask?.cancel()
@@ -10712,10 +10723,7 @@ private struct PausedLiveTextOverlay: NSViewRepresentable {
                 try? await Task.sleep(for: .milliseconds(160))
                 guard !Task.isCancelled else { return }
                 let img: (ns: NSImage, cg: CGImage)? = await Task.detached(priority: .utility) { () -> (NSImage, CGImage)? in
-                    var vf = [String]()
-                    if cropInset > 0 && cropHeight > cropInset * 2 {
-                        vf.append("crop=iw:\(cropHeight - 2 * cropInset):0:\(cropInset)")
-                    }
+                    var vf = cropInsets.ffmpegFilters
                     vf.append("scale=1280:-2:flags=bilinear")
                     let task = Process()
                     task.executableURL = URL(fileURLWithPath: bundledToolPath("ffmpeg"))
@@ -10757,12 +10765,12 @@ private struct PausedLiveTextOverlay: NSViewRepresentable {
 
     func makeNSView(context: Context) -> HostView {
         let host = HostView(frame: .zero)
-        host.update(mediaPath: mediaPath, time: time, cropInset: cropInset, cropHeight: cropHeight)
+        host.update(mediaPath: mediaPath, time: time, cropInsets: cropInsets)
         return host
     }
 
     func updateNSView(_ host: HostView, context: Context) {
-        host.update(mediaPath: mediaPath, time: time, cropInset: cropInset, cropHeight: cropHeight)
+        host.update(mediaPath: mediaPath, time: time, cropInsets: cropInsets)
     }
 }
 
@@ -11005,6 +11013,7 @@ struct Screening: View {
     @AppStorage("subFontDesign") private var subFontDesign = "sans"
     @AppStorage("cleanSDHSubs") private var cleanSDHSubs = false
     @AppStorage("size") private var globalSubSize = 28
+    @AppStorage("subAlwaysBottom") private var subAlwaysBottom = false
     @AppStorage("subPlacementMode") private var globalSubPlacementMode = "screen"
     @AppStorage("subPosPercentPicture") private var globalSubPosPicture = 4.0
     @AppStorage("subPosPercentScreen") private var globalSubPosScreen = 5.0
@@ -11531,6 +11540,10 @@ struct Screening: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                    if subPlacementMode != "speaker" {
+                        Toggle("Always use bottom placement", isOn: $subAlwaysBottom)
+                            .font(.caption)
+                    }
 
                     HStack {
                         Text("Size").font(.caption).foregroundStyle(.secondary)
@@ -12357,15 +12370,9 @@ struct Screening: View {
     private func videoRect(in size: CGSize) -> CGRect {
         guard size.width > 0, size.height > 0 else { return .zero }
         if player.fillFrame { return CGRect(origin: .zero, size: size) }
-        let va = max(0.3, player.videoAspect)
-        let wa = size.width / size.height
-        if va > wa {
-            let h = size.width / va
-            return CGRect(x: 0, y: (size.height - h) / 2, width: size.width, height: h)
-        } else {
-            let w = size.height * va
-            return CGRect(x: (size.width - w) / 2, y: 0, width: w, height: size.height)
-        }
+        let sideways = player.videoRotation % 180 == 90
+        let aspect = sideways ? 1 / player.videoAspect : player.videoAspect
+        return VideoInsets.pictureRect(in: size, aspect: aspect)
     }
 
     private func computeSubtitleBottom(containerHeight: CGFloat, videoFrame: CGRect, estimatedHeight: CGFloat) -> CGFloat {
@@ -12848,13 +12855,16 @@ struct Screening: View {
             && win.occlusionState.contains(.visible)
         let shouldEnterPiP = !NSApp.isActive || !windowInView
         let shouldReturnToWindow = NSApp.isActive && win.isKeyWindow && windowInView
-        if !shouldEnterPiP { autoPiPDismissed = false }
+        if shouldReturnToWindow { autoPiPDismissed = false }
         if !player.inPiP && !player.paused && shouldEnterPiP && !autoPiPDismissed {
             // Spaces can briefly report an occluded window on either side of fullscreen.
             let now = ProcessInfo.processInfo.systemUptime
             guard let since = backgroundSince else { backgroundSince = now; return }
             guard now - since >= 0.45 else { return }
             backgroundSince = nil
+            // A failed start leaves inPiP false, so its change handler cannot
+            // suppress retries. Attempt automatic entry once per excursion.
+            autoPiPDismissed = true
             enteredViaAutoPiP = true
             player.togglePiP()
         } else {
@@ -13084,8 +13094,9 @@ struct Screening: View {
     }
 
     @ViewBuilder
-    private func primarySubtitleOverlay(container: CGSize, videoFrame: CGRect, subtitleBottom: CGFloat, subColor: Color) -> some View {
-        let cue = player.subtitleCueStyle
+    private func primarySubtitleOverlay(container: CGSize, videoFrame: CGRect, subtitleBottom: CGFloat,
+                                        estimatedHeight: CGFloat, subColor: Color) -> some View {
+        let cue = player.subtitleCueStyle.placed(mode: subPlacementMode, alwaysBottom: subAlwaysBottom)
         let hAlign: TextAlignment = {
             switch cue.alignment {
             case 1, 4, 7: return .leading
@@ -13138,7 +13149,11 @@ struct Screening: View {
                 default: return .bottom
                 }
             }()
-            let topPad = max(24, videoFrame.minY + (player.secondarySubtitleText.isEmpty ? 20 : 88))
+            let topPad = subPlacementMode == "speaker"
+                ? max(24, videoFrame.minY + (player.secondarySubtitleText.isEmpty ? 20 : 88))
+                : SubtitlePlacement.top(screenHeight: container.height, picture: videoFrame, height: estimatedHeight,
+                                        percent: activeSubPosition, inPicture: subPlacementMode == "picture",
+                                        hudVisible: isHUDShown, secondaryVisible: !player.secondarySubtitleText.isEmpty)
             let sidePad = max(44, videoFrame.minX + 28)
             subtitleBody
                 .frame(maxWidth: min(container.width * 0.78, max(280, videoFrame.width * 0.80)), alignment: frameAlign)
@@ -13597,8 +13612,8 @@ struct Screening: View {
                 if player.nativeAppleHDRActive && !player.inPiP && !player.inAirPlayVideo && !player.inChromecast && !player.inDLNA {
                     NativeHDRSurface(
                         engine: player.nativeHDR,
-                        cropInset: player.cropInset,
-                        cropHeight: player.cropHeight,
+                        cropInsets: player.cropInsets,
+                        sourceSize: CGSize(width: player.cropWidth, height: player.cropHeight),
                         videoAspect: player.videoAspect,
                         fillFrame: player.fillFrame,
                         ambientEnabled: player.ambientEnabled
@@ -13644,8 +13659,7 @@ struct Screening: View {
                     PausedLiveTextOverlay(
                         mediaPath: player.liveTextMediaPath,
                         time: player.time,
-                        cropInset: player.cropInset,
-                        cropHeight: player.cropHeight
+                        cropInsets: player.cropInsets
                     )
                     .frame(width: vFrame.width, height: vFrame.height)
                     .position(x: vFrame.midX, y: vFrame.midY)
@@ -13680,7 +13694,8 @@ struct Screening: View {
                 }
 
                 if !player.inPiP && !player.inAirPlayVideo && !player.inChromecast && !player.inDLNA && !player.subtitleText.isEmpty {
-                    primarySubtitleOverlay(container: geo.size, videoFrame: vFrame, subtitleBottom: subtitleBottom, subColor: subColor)
+                    primarySubtitleOverlay(container: geo.size, videoFrame: vFrame, subtitleBottom: subtitleBottom,
+                                           estimatedHeight: estimatedHeight, subColor: subColor)
                 }
 
                 if player.ready && !player.inPiP {
@@ -13889,17 +13904,21 @@ struct Screening: View {
         .onChange(of: player.inPiP) { _, active in
             if !active {
                 enteredViaAutoPiP = false
-                autoPiPDismissed = !NSApp.isActive || player.mainWindow?.occlusionState.contains(.visible) != true
+                autoPiPDismissed = true
             }
         }
         .onChange(of: player.subtitleText) { _, _ in
             refreshPinnedPlacement(forceRelock: true)
         }
+        .onChange(of: subAlwaysBottom) { _, _ in player.syncPiPSubtitle() }
         .onChange(of: subPlacementMode) { _, _ in
             player.updateSpeakerTracking()
             refreshPinnedPlacement(forceRelock: true)
         }
-        .onChange(of: activeSubPosition) { _, _ in refreshPinnedPlacement(forceRelock: true) }
+        .onChange(of: activeSubPosition) { _, _ in
+            player.syncPiPSubtitle()
+            refreshPinnedPlacement(forceRelock: true)
+        }
         .onChange(of: subSize) { _, _ in
             refreshPinnedPlacement(forceRelock: true)
         }

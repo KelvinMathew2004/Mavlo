@@ -25,6 +25,18 @@ struct CloudContinuityTests {
         precondition(CloudContinuity.key(fileKey: "Mac1", mediaID: "tmdb.mv.1", independent: true, edition: nil) == "Mac1")
         precondition(CloudContinuity.key(fileKey: "Mac1", mediaID: "tmdb.mv.1", independent: true, edition: "Extended") ==
                      CloudContinuity.key(fileKey: "Mac2", mediaID: "tmdb.mv.1", independent: true, edition: "extended"))
+        var pausedRewatch = original
+        pausedRewatch.progress = 50
+        pausedRewatch.watched = true
+        pausedRewatch.watchedAt = 900
+        let paused = pausedRewatch.succeeding([original], at: date.addingTimeInterval(5))
+        var cleared = paused
+        cleared.progress = 100
+        cleared = cleared.succeeding([paused], at: date.addingTimeInterval(6))
+        let restored = try JSONDecoder().decode(CloudFilmRecord.self, from: JSONEncoder().encode(cleared))
+        precondition(restored.watched && restored.progress == 100 && restored.watchedAt == 900)
+        precondition(restored.updatedAt > paused.updatedAt)
+        precondition(CloudContinuity.selection([paused, restored]) == restored)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let files = CloudContinuityFiles(directory: dir)

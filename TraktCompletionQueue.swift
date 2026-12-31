@@ -10,6 +10,28 @@ struct TraktCompletion: Codable, Equatable, Identifiable {
     let season: Int?
     let episode: Int?
     let watchedAt: Date
+    // Older queues decode with no submission. Never repeat a successful history
+    // write just because Trakt's read model hasn't caught up.
+    var submittedAt: Date?
+    var historySubmitted: Bool?
+    var verifyAfter: Date?
+
+    var historyStart: Date {
+        Date(timeIntervalSince1970: floor(watchedAt.timeIntervalSince1970 / 60) * 60)
+    }
+
+    func matchesViewing(_ entry: [String: Any]) -> Bool {
+        guard matchesHistory(entry), let stamp = entry["watched_at"] as? String else { return false }
+        let format = ISO8601DateFormatter()
+        var date = format.date(from: stamp)
+        if date == nil {
+            format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            date = format.date(from: stamp)
+        }
+        // Trakt can store watch times at minute precision.
+        guard let date else { return false }
+        return date >= historyStart && date < watchedAt.addingTimeInterval(60)
+    }
 
     init(profile: String, mediaKey: String, title: String, year: Int?, tmdbID: Int?,
          season: Int?, episode: Int?, watchedAt: Date = .now) {
@@ -79,6 +101,18 @@ struct TraktCompletionQueue: Codable {
 
     func pending(for profile: String) -> [TraktCompletion] {
         items.filter { $0.profile == profile }
+    }
+
+    mutating func submitted(_ id: UUID, history: Bool, at date: Date = .now) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].submittedAt = date
+        items[index].historySubmitted = history
+    }
+
+    mutating func deferVerification(_ id: UUID, now: Date = .now) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let age = now.timeIntervalSince(items[index].submittedAt ?? now)
+        items[index].verifyAfter = now.addingTimeInterval(age < 300 ? 45 : (age < 3600 ? 900 : 86400))
     }
 
     mutating func acknowledge(_ id: UUID) {

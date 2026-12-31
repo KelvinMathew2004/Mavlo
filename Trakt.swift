@@ -304,8 +304,9 @@ final class Trakt: ObservableObject {
     }
 
     func flushCompletions() {
-        guard connected, !client.isEmpty, completionTask == nil, Date() >= nextCompletionRetry,
-              !completions.pending(for: activeProfileID).isEmpty else { return }
+        guard connected, !client.isEmpty, completionTask == nil, Date() >= nextCompletionRetry else { return }
+        let batch = completions.pending(for: activeProfileID).filter { ($0.verifyAfter ?? .distantPast) <= Date() }
+        guard !batch.isEmpty else { return }
         let session = sessionID
         let identifier = client
         let profile = activeProfileID
@@ -313,33 +314,58 @@ final class Trakt: ObservableObject {
         let task = Task { [weak self] in
             await previous?.value
             guard let self, self.sessionID == session, self.activeProfileID == profile, !Task.isCancelled else { return }
-            defer { if self.sessionID == session { self.completionTask = nil } }
-            for record in self.completions.pending(for: profile) {
+            defer {
+                if self.sessionID == session {
+                    self.completionTask = nil
+                    // A second title may have finished during this batch.
+                    if !Task.isCancelled && self.client == identifier { self.flushCompletions() }
+                }
+            }
+            for record in batch {
                 guard self.sessionID == session, self.connected, self.client == identifier, !Task.isCancelled else { return }
                 guard self.completions.pending(for: profile).contains(where: { $0.id == record.id }) else { continue }
                 do {
-                    // Recent completions end the current scrobble. Older offline viewings retain their date.
-                    let deferred = Date().timeIntervalSince(record.watchedAt) > 600
-                    let path = deferred ? "sync/history" : "scrobble/stop"
-                    let alreadyRecorded = deferred
-                        ? try await self.completionAlreadyRecorded(record, session: session, identifier: identifier)
-                        : false
-                    let response = alreadyRecorded ? [:] : try await self.postPlayback(path,
-                        body: deferred ? record.historyBody : record.scrobbleBody,
-                        session: session, identifier: identifier, completion: !deferred)
-                    guard self.sessionID == session, self.client == identifier, !Task.isCancelled else { return }
-                    if let missing = response["not_found"] as? JSON,
-                       missing.values.contains(where: { ($0 as? [Any])?.isEmpty == false }) {
-                        throw APIError(message: "Trakt couldn’t match this title.")
+                    var useHistory = record.submittedAt != nil || Date().timeIntervalSince(record.watchedAt) >= 45
+                    if !useHistory {
+                        do {
+                            let response = try await self.postPlayback("scrobble/stop", body: record.scrobbleBody,
+                                session: session, identifier: identifier, completion: true)
+                            guard self.sessionID == session, self.client == identifier, !Task.isCancelled else { return }
+                            guard TraktPlaybackPolicy.confirmedCompletion(action: response["action"] as? String) else {
+                                throw APIError(message: "Trakt did not confirm the completed viewing.")
+                            }
+                            self.completions.submitted(record.id, history: false)
+                            self.persistCompletions()
+                        } catch let error as HTTPFailure where error.code == 409 {
+                            useHistory = true
+                        }
                     }
-                    if deferred {
+
+                    var verified = try await self.completionAlreadyRecorded(record, session: session, identifier: identifier)
+                    guard self.sessionID == session, self.client == identifier, !Task.isCancelled else { return }
+                    guard self.completions.pending(for: profile).contains(where: { $0.id == record.id }) else { continue }
+                    // Allow a delayed scrobble to appear before attempting one dated history insert.
+                    if !verified, useHistory, record.historySubmitted != true,
+                       record.submittedAt.map({ Date().timeIntervalSince($0) >= 120 }) ?? true {
+                        let response = try await self.postPlayback("sync/history", body: record.historyBody,
+                            session: session, identifier: identifier, completion: false)
+                        guard self.sessionID == session, self.client == identifier, !Task.isCancelled else { return }
                         let added = response["added"] as? JSON ?? [:]
                         let kind = record.episode == nil ? "movies" : "episodes"
-                        guard alreadyRecorded || (added[kind] as? Int ?? 0) > 0 else {
-                            throw APIError(message: "Trakt did not confirm the saved history entry.")
+                        guard (added[kind] as? Int ?? 0) > 0 else {
+                            throw APIError(message: "Trakt did not accept the saved history entry.")
                         }
-                    } else if !TraktPlaybackPolicy.confirmedCompletion(action: response["action"] as? String) {
-                        throw APIError(message: "Trakt did not confirm the completed viewing.")
+                        self.completions.submitted(record.id, history: true)
+                        self.persistCompletions()
+                        verified = try await self.completionAlreadyRecorded(record, session: session, identifier: identifier)
+                    }
+                    guard self.sessionID == session, self.client == identifier, !Task.isCancelled else { return }
+                    guard self.completions.pending(for: profile).contains(where: { $0.id == record.id }) else { continue }
+                    guard verified else {
+                        self.completions.deferVerification(record.id)
+                        self.persistCompletions()
+                        self.watchStatus = "Watched in Mavlo. Waiting for a matching play in Trakt history · " + record.title
+                        continue
                     }
                     self.recordConfirmedWatch(for: record.mediaKey, at: record.watchedAt.timeIntervalSinceReferenceDate)
                     if self.playbackStatusKey == record.mediaKey { self.status = "" }
@@ -562,12 +588,12 @@ final class Trakt: ObservableObject {
             let kind = record.episode == nil ? "movies" : "episodes"
             var url = URLComponents(string: "https://api.trakt.tv/sync/history/" + kind)!
             url.queryItems = [
-                URLQueryItem(name: "start_at", value: formatter.string(from: record.watchedAt.addingTimeInterval(-2))),
-                URLQueryItem(name: "end_at", value: formatter.string(from: record.watchedAt.addingTimeInterval(600))),
+                URLQueryItem(name: "start_at", value: formatter.string(from: record.historyStart)),
+                URLQueryItem(name: "end_at", value: formatter.string(from: record.watchedAt.addingTimeInterval(60))),
                 URLQueryItem(name: "page", value: String(page)),
                 URLQueryItem(name: "limit", value: "100")
             ]
-            var request = URLRequest(url: url.url!, timeoutInterval: 15)
+            var request = URLRequest(url: url.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
             request.setValue("2", forHTTPHeaderField: "trakt-api-version")
             request.setValue(identifier, forHTTPHeaderField: "trakt-api-key")
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
@@ -576,7 +602,7 @@ final class Trakt: ObservableObject {
                   let entries = try? JSONSerialization.jsonObject(with: data) as? [JSON] else {
                 throw APIError(message: "Could not verify Trakt history for the queued viewing.")
             }
-            if entries.contains(where: record.matchesHistory) { return true }
+            if entries.contains(where: record.matchesViewing) { return true }
             let pageCount = Int(http.value(forHTTPHeaderField: "X-Pagination-Page-Count") ?? "") ?? 1
             if entries.isEmpty || page >= pageCount { return false }
         }
@@ -597,8 +623,6 @@ final class Trakt: ObservableObject {
             guard sessionID == session, client == identifier, !Task.isCancelled else { throw CancellationError() }
             do {
                 return try await post(path, body, token: token)
-            } catch let error as HTTPFailure where completion && error.code == 409 {
-                return ["action": "scrobble"]
             } catch let error as HTTPFailure where error.code == 401 && !refreshed {
                 refreshed = true
                 refresh = true
@@ -715,6 +739,26 @@ final class Trakt: ObservableObject {
         return (path, ["movies": [title]])
     }
 
+    // Check once after an accepted start. Only an explicit "nothing playing"
+    // warrants another start. A different active device must be left alone.
+    private func verifyLiveStart(_ key: String, generation: UUID, session: UUID, identifier: String) {
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(7))
+            guard let self, self.sessionID == session, self.liveRetry.generation == generation,
+                  self.connected, self.client == identifier, let token = try? await self.access(),
+                  self.sessionID == session, self.liveRetry.generation == generation else { return }
+            var request = URLRequest(url: URL(string: "https://api.trakt.tv/users/me/watching")!,
+                                     cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            request.setValue("2", forHTTPHeaderField: "trakt-api-version")
+            request.setValue(identifier, forHTTPHeaderField: "trakt-api-key")
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            guard let (_, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 204,
+                  self.sessionID == session, self.client == identifier else { return }
+            self.liveRetry.failed(key, generation: generation)
+        }
+    }
+
     func retryLiveStart(_ film: Film, _ match: Match?, progress: Double) {
         guard connected, liveRetry.take(film.key) else { return }
         send(film, match, event: "start", progress: progress, retrying: true)
@@ -770,6 +814,13 @@ final class Trakt: ObservableObject {
                 } else if let rating {
                     status = rating == 0 ? "Rating removed from Trakt" : "Rating synced to Trakt"
                 } else {
+                    if event == "start" {
+                        guard liveRetry.generation == generation else { return }
+                        guard response["action"] as? String == "start" else {
+                            throw APIError(message: "Trakt didn't confirm live playback.")
+                        }
+                        if !retrying { verifyLiveStart(film.key, generation: generation, session: session, identifier: identifier) }
+                    }
                     status = "Trakt · " + (response["action"] as? String ?? event)
                     playbackStatusKey = film.key
                 }
@@ -781,11 +832,11 @@ final class Trakt: ObservableObject {
                 } else if rating != nil {
                     status = "Rating update failed · " + detail
                 } else {
-                    if event == "start", let network = error as? URLError,
-                       [.networkConnectionLost, .timedOut, .notConnectedToInternet, .cannotConnectToHost,
-                        .cannotFindHost, .dnsLookupFailed].contains(network.code) {
+                    let failure = error as? HTTPFailure
+                    if event == "start", error is URLError || failure?.code == 429 ||
+                        (500...599).contains(failure?.code ?? 0) {
                         guard liveRetry.generation == generation else { return }
-                        liveRetry.failed(film.key, generation: generation)
+                        liveRetry.failed(film.key, generation: generation, retryAfter: failure?.retryAfter ?? 0)
                         status = "Live tracking interrupted. Retrying during playback · " + detail
                     } else {
                         status = "Live playback update failed · " + detail

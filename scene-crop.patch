@@ -1,0 +1,833 @@
+diff --git a/filters/f_lavfi.c b/filters/f_lavfi.c
+index 9c514f0eb..5b9e88889 100644
+--- a/filters/f_lavfi.c
++++ b/filters/f_lavfi.c
+@@ -703,6 +703,12 @@ static bool check_stuck_eagain_on_eof_bug(struct lavfi *c)
+     return true;
+ }
+ 
++static int crop_metadata_edge(AVFrame *frame, const char *key)
++{
++    AVDictionaryEntry *entry = av_dict_get(frame->metadata, key, NULL, 0);
++    return entry ? atoi(entry->value) : -1;
++}
++
+ static bool read_output_pads(struct lavfi *c)
+ {
+     bool progress = false;
+@@ -746,6 +752,14 @@ static bool read_output_pads(struct lavfi *c)
+                 struct mp_image *vframe = frame.data;
+                 vframe->nominal_fps =
+                     av_q2d(av_buffersink_get_frame_rate(pad->buffer));
++                if (strstr(c->graph_string, "cropdetect@mavlo=")) {
++                    vframe->mavlo_crop_measurement = (struct mp_rect){
++                        .x0 = crop_metadata_edge(c->tmp_frame, "lavfi.cropdetect.x1"),
++                        .y0 = crop_metadata_edge(c->tmp_frame, "lavfi.cropdetect.y1"),
++                        .x1 = crop_metadata_edge(c->tmp_frame, "lavfi.cropdetect.x2") + 1,
++                        .y1 = crop_metadata_edge(c->tmp_frame, "lavfi.cropdetect.y2") + 1,
++                    };
++                }
+             }
+             av_frame_unref(c->tmp_frame);
+             if (frame.type) {
+diff --git a/include/mpv/render.h b/include/mpv/render.h
+index d55135a2c..cb09850c6 100644
+--- a/include/mpv/render.h
++++ b/include/mpv/render.h
+@@ -463,6 +463,8 @@ typedef enum mpv_render_param_type {
+      * Ignored with MPV_RENDER_API_TYPE_SW.
+      */
+     MPV_RENDER_PARAM_RENDERER = 23,
++    // Mavlo output parameter: int[4] containing the displayed x0,y0,x1,y1.
++    MPV_RENDER_PARAM_MAVLO_RECT = 0x4d56,
+ } mpv_render_param_type;
+ 
+ /**
+diff --git a/options/options.c b/options/options.c
+index 89eef562b..28ff10b35 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -485,6 +485,10 @@ const struct m_sub_options filter_conf = {
+ #define OPT_BASE_STRUCT struct MPOpts
+ 
+ static const m_option_t mp_opts[] = {
++    {"mavlo-verify-crop", OPT_BOOL(mavlo_verify_crop)},
++    {"mavlo-auto-crop", OPT_BOOL(mavlo_auto_crop), .flags = UPDATE_IMGPAR},
++    {"mavlo-crop-map", OPT_STRING(mavlo_crop_map)},
++    {"mavlo-fade-hint", OPT_STRING(mavlo_fade_hint)},
+     // handled in command line pre-parser (parse_commandline.c)
+     {"v", &m_option_type_dummy_flag, M_OPT_NOCFG | M_OPT_NOPROP,
+      .offset = -1},
+diff --git a/options/options.h b/options/options.h
+index 063fef833..d485f5a7a 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -174,6 +174,9 @@ struct dvda_opts {
+ };
+ 
+ typedef struct MPOpts {
++    bool mavlo_auto_crop;
++    bool mavlo_verify_crop;
++    char *mavlo_crop_map, *mavlo_fade_hint;
+     bool property_print_help;
+     bool use_terminal;
+     char *dump_stats;
+diff --git a/player/command.c b/player/command.c
+index ab2b30c47..caa19ba33 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -2666,6 +2666,14 @@ static struct mp_image_params get_video_out_params(struct MPContext *mpctx)
+ 
+     struct mp_image_params o_params = mpctx->vo_chain->filter->output_params;
+     if (mpctx->video_out) {
++        if (mpctx->opts->mavlo_auto_crop) {
++            struct vo *vo = mpctx->video_out;
++            mp_mutex_lock(&vo->params_mutex);
++            if (vo->params)
++                o_params = *vo->params;
++            mp_mutex_unlock(&vo->params_mutex);
++            return o_params;
++        }
+         struct m_geometry *gm = &mpctx->video_out->opts->video_crop;
+         if (gm->xy_valid || (gm->wh_valid && (gm->w > 0 || gm->h > 0)))
+         {
+@@ -2774,6 +2782,16 @@ static int mp_property_vd_imgparams(void *ctx, struct m_property *prop,
+     return M_PROPERTY_UNAVAILABLE;
+ }
+ 
++static int mp_property_mavlo_fade(void *ctx, struct m_property *prop,
++                                  int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct vo_chain *chain = mpctx->vo_chain;
++    if (!chain || !chain->mavlo_live_w || !chain->mavlo_needs_preview)
++        return M_PROPERTY_UNAVAILABLE;
++    return m_property_double_ro(action, arg, chain->mavlo_last_pts);
++}
++
+ static int mp_property_video_frame_info(void *ctx, struct m_property *prop,
+                                         int action, void *arg)
+ {
+@@ -4811,6 +4829,7 @@ static const struct m_property mp_properties_base[] = {
+     {"video-dec-params", mp_property_dec_imgparams},
+     {"video-params", mp_property_vd_imgparams},
+     {"video-frame-info", mp_property_video_frame_info},
++    {"mavlo-fade-pts", mp_property_mavlo_fade},
+     M_PROPERTY_ALIAS("video-format", "current-tracks/video/codec"),
+     M_PROPERTY_ALIAS("video-codec", "current-tracks/video/codec-desc"),
+     M_PROPERTY_ALIAS("dwidth", "video-out-params/dw"),
+diff --git a/player/core.h b/player/core.h
+index 2e800197c..29a885bdb 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -163,8 +163,23 @@ static inline bool track_has_program(const struct track *track, int program_id)
+ }
+ 
+ // Summarizes video filtering and output.
++struct mavlo_crop_point {
++    double pts;
++    struct mp_rect crop;
++};
++
+ struct vo_chain {
+     struct mp_log *log;
++    char *mavlo_crop_map_source;
++    struct mavlo_crop_point *mavlo_crop_points;
++    int mavlo_crop_count;
++    int mavlo_crop_w, mavlo_crop_h;
++    double mavlo_crop_end;
++    struct mp_rect mavlo_live_crop, mavlo_prior_crop;
++    struct mp_rect mavlo_pending_box;
++    double mavlo_box_since, mavlo_last_pts;
++    bool mavlo_needs_preview, mavlo_fade_resolved;
++    int mavlo_live_w, mavlo_live_h;
+ 
+     struct mp_output_chain *filter;
+ 
+diff --git a/player/video.c b/player/video.c
+index 7043f5658..095440b23 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -94,6 +94,7 @@ static void vo_chain_reset_state(struct vo_chain *vo_c)
+     vo_seek_reset(vo_c->vo);
+     vo_c->underrun = false;
+     vo_c->underrun_signaled = false;
++    vo_c->mavlo_live_w = vo_c->mavlo_live_h = 0;
+ }
+ 
+ void reset_video_state(struct MPContext *mpctx)
+@@ -1072,6 +1073,426 @@ static void calculate_frame_duration(struct MPContext *mpctx)
+     MP_STATS(mpctx, "value %f frame-duration-approx", MPMAX(0, approx_duration));
+ }
+ 
++// Symmetry is a confidence check, but the accepted rectangle keeps both
++// measured edges independently. This includes a one-pixel one-sided matte.
++static bool mavlo_crop_valid(struct mp_rect crop, int w, int h)
++{
++    if (crop.x0 < 0 || crop.y0 < 0 || crop.x1 > w || crop.y1 > h ||
++        crop.x1 <= crop.x0 || crop.y1 <= crop.y0)
++        return false;
++    int right = w - crop.x1, bottom = h - crop.y1;
++    int x = MPMIN(crop.x0, right), y = MPMIN(crop.y0, bottom);
++    return x <= w / 4 && y <= h / 4 &&
++           abs(crop.x0 - right) <= MPMAX(4, w / 200) &&
++           abs(crop.y0 - bottom) <= MPMAX(4, h / 200);
++}
++
++// The app sends a compact set of exact presentation timestamps, with the
++// coded size and the end of the verified range in the header.
++static void load_mavlo_crop_map(struct vo_chain *chain, const char *map)
++{
++    map = map ? map : "";
++    if (chain->mavlo_crop_map_source && !strcmp(chain->mavlo_crop_map_source, map))
++        return;
++
++    talloc_free(chain->mavlo_crop_map_source);
++    chain->mavlo_crop_map_source = talloc_strdup(chain, map);
++    TA_FREEP(&chain->mavlo_crop_points);
++    chain->mavlo_crop_count = 0;
++
++    int used = 0;
++    if (sscanf(map, "%d,%d,%lf;%n", &chain->mavlo_crop_w, &chain->mavlo_crop_h,
++               &chain->mavlo_crop_end, &used) != 3 || !used ||
++        chain->mavlo_crop_w < 160 || chain->mavlo_crop_h < 120 ||
++        !isfinite(chain->mavlo_crop_end))
++        return;
++
++    map += used;
++    double previous = -1;
++    while (*map && chain->mavlo_crop_count < 2000000) {
++        struct mavlo_crop_point point;
++        int left, top, right, bottom;
++        if (sscanf(map, "%lf,%d,%d,%d,%d%n", &point.pts, &left, &top,
++                   &right, &bottom, &used) != 5 ||
++            !isfinite(point.pts) || point.pts <= previous ||
++            point.pts > chain->mavlo_crop_end ||
++            (map[used] && map[used] != ';')) {
++            chain->mavlo_crop_count = 0;
++            return;
++        }
++        if (left == -1 && top == -1 && right == -1 && bottom == -1) {
++            point.crop = (struct mp_rect){-1, -1, -1, -1};
++        } else {
++            if (right < 0 || bottom < 0) {
++                chain->mavlo_crop_count = 0;
++                return;
++            }
++            point.crop = (struct mp_rect){left, top, chain->mavlo_crop_w - right,
++                                          chain->mavlo_crop_h - bottom};
++            if (!mavlo_crop_valid(point.crop, chain->mavlo_crop_w, chain->mavlo_crop_h)) {
++                chain->mavlo_crop_count = 0;
++                return;
++            }
++        }
++        MP_TARRAY_APPEND(chain, chain->mavlo_crop_points, chain->mavlo_crop_count, point);
++        previous = point.pts;
++        map += used;
++        if (*map)
++            map++;
++    }
++    if (*map)
++        chain->mavlo_crop_count = 0;
++}
++
++// Check both ends of each axis independently. A dark fade can fool a
++// line-average detector on one axis while the other has real black bars.
++static int mavlo_edge(struct mp_image *img, bool row, bool reverse, int bytes, int shift)
++{
++    int length = row ? img->w : img->h;
++    int depth = row ? img->h : img->w;
++    int black = img->params.repr.levels == PL_COLOR_LEVELS_FULL ? 0 : 16;
++    int step = MPMAX(1, length / 384);
++    int samples = (length + step - 1) / step;
++    ptrdiff_t across = row ? bytes : img->stride[0];
++    ptrdiff_t inward = row ? img->stride[0] : bytes;
++    for (int i = 0; i <= depth * 2 / 5; i++) {
++        const uint8_t *line = img->planes[0] + (reverse ? depth - i - 1 : i) * inward;
++        int bright = 0, dim = 0;
++        for (int k = 0; k < length; k += step) {
++            const uint8_t *p = line + k * across;
++            int y = bytes == 1 ? *p : (*(const uint16_t *)p >> shift);
++            bright += y > black + 7;
++            dim += y > black + 3;
++            if (bright > samples / 100 || dim > samples / 10)
++                return i;
++        }
++    }
++    return -1;
++}
++
++// A real matte has a flat black exterior and a distinct boundary. Check
++// the interior a pixel past compression ringing at the transition.
++static bool mavlo_boundary(struct mp_image *img, bool row, bool reverse,
++                           int edge, int bytes, int shift)
++{
++    if (edge <= 0)
++        return false;
++    int length = row ? img->w : img->h;
++    int depth = row ? img->h : img->w;
++    int black = img->params.repr.levels == PL_COLOR_LEVELS_FULL ? 0 : 16;
++    ptrdiff_t across = row ? bytes : img->stride[0];
++    ptrdiff_t inward = row ? img->stride[0] : bytes;
++    const uint8_t *base = img->planes[0];
++    if (reverse) {
++        base += (depth - 1) * inward;
++        inward = -inward;
++    }
++    int contrast = 0, noise = 0, count = 0;
++    for (int i = 0; i < length; i += MPMAX(1, length / 192)) {
++        const uint8_t *p = base + i * across;
++        const uint8_t *outer = p + (edge / 2) * inward;
++        const uint8_t *inner = p + (edge + 1) * inward;
++        int a = bytes == 1 ? *outer : (*(const uint16_t *)outer >> shift);
++        int b = bytes == 1 ? *inner : (*(const uint16_t *)inner >> shift);
++        noise += abs(a - black) > 1;
++        contrast += b > black + 10;
++        count++;
++    }
++    return noise * 10 <= count && contrast * 25 >= count;
++}
++
++struct mavlo_axis {
++    int a, b;
++    bool sharp, paired;
++};
++
++static struct mavlo_axis mavlo_measure(struct mp_image *img, bool row)
++{
++    int bytes = img->fmt.comps[0].size / 8;
++    int shift = img->fmt.comps[0].size + MPMIN(0, img->fmt.comps[0].pad) - 8;
++    int a = mavlo_edge(img, row, false, bytes, shift);
++    int b = mavlo_edge(img, row, true, bytes, shift);
++    if (a < 0 && b < 0)
++        return (struct mavlo_axis){-1, -1};
++    bool paired = a >= 0 && b >= 0 && abs(a - b) <= 1;
++    // Never cut past the first visible content to match a darker edge.
++    if (!paired)
++        a = b = a < 0 ? b : b < 0 ? a : MPMIN(a, b);
++    bool first = mavlo_boundary(img, row, false, a, bytes, shift);
++    bool second = mavlo_boundary(img, row, true, b, bytes, shift);
++    return (struct mavlo_axis){a, b, first || second, paired && first && second};
++}
++
++static bool mavlo_readable(struct mp_image *img)
++{
++    int flags = img->fmt.flags;
++    int bits = img->fmt.comps[0].size;
++    return (flags & (MP_IMGFLAG_YUV_P | MP_IMGFLAG_YUV_NV)) &&
++           !(flags & MP_IMGFLAG_HWACCEL) && img->planes[0] &&
++           (bits == 8 || (bits == 16 && (flags & MP_IMGFLAG_NE)));
++}
++
++// A weak, compressed boundary may move by one sample on either side.
++// A coordinated two-pixel change on both sides is a real ramp.
++static bool mavlo_same_edges(int a, int b, int left, int right)
++{
++    if (a == left && b == right)
++        return true;
++    if (MPMIN(MPMIN(a, b), MPMIN(left, right)) <= 2)
++        return false;
++    int dl = abs(a - left), dr = abs(b - right);
++    return dl <= 2 && dr <= 2 && dl + dr <= 3;
++}
++
++// Use the previous accepted framing and only already queued video. No
++// extra decode or wait on a seek. A cut takes effect on its own frame.
++static void mavlo_resolve_axis(struct mp_image *image, struct mp_image *ahead,
++                               bool row, int prev_a, int prev_b, int old_a, int old_b,
++                               int hint_a, int hint_b,
++                               int *out_a, int *out_b)
++{
++    struct mavlo_axis now = mavlo_measure(image, row);
++    *out_a = old_a;
++    *out_b = old_b;
++    if (now.a < 0)
++        return;
++    if (now.a == old_a && now.b == old_b)
++        return;
++
++    bool near = mavlo_same_edges(old_a, old_b, now.a, now.b);
++    struct mavlo_axis after = {-1, -1};
++    if (ahead && (!near || now.paired))
++        after = mavlo_measure(ahead, row);
++    // A one-pixel ramp can have one blurred edge. Use the prediction
++    // only when the queued frame also continues the same motion.
++    int step = old_a - prev_a;
++    if (abs(step) == 1 && step == old_b - prev_b && now.paired &&
++        now.a != now.b && after.paired && after.a == old_a + 2 * step &&
++        after.b == old_b + 2 * step && abs(now.a - old_a - step) <= 1 &&
++        abs(now.b - old_b - step) <= 1) {
++        now.a = old_a + step;
++        now.b = old_b + step;
++    }
++    bool consistent = after.a >= 0 && after.sharp &&
++        mavlo_same_edges(now.a, now.b, after.a, after.b);
++    int delta = now.a - old_a;
++    bool ramp = now.paired && delta && delta == now.b - old_b &&
++        ((after.sharp && delta == after.a - now.a && delta == after.b - now.b) ||
++         (delta == old_a - prev_a && delta == old_b - prev_b));
++    // An isolated dark band between two matching frames is not a cut.
++    if (!ramp && now.a > old_a + 2 && now.b > old_b + 2 &&
++        after.a == old_a && after.b == old_b)
++        return;
++    if (near && !ramp)
++        return;
++
++    // If the edges disappear, expose the picture immediately. A new
++    // crop needs contrast on the boundary, not just a dim central patch.
++    if ((now.a || now.b) && !now.paired && !ramp) {
++        bool supported = now.sharp && (consistent || !ahead ||
++            mavlo_same_edges(hint_a, hint_b, now.a, now.b));
++        if (!supported) {
++            if (now.a >= old_a && now.b >= old_b)
++                return;
++            now.a = now.b = 0;
++        }
++    }
++    *out_a = now.a;
++    *out_b = now.b;
++}
++
++// Sample the coded canvas, not the bounding box of the letters. Stagger
++// samples so a regular line pitch cannot align with every row of the grid.
++// A dim, textured picture (e.g. a horizon at dusk) has many shadow values
++// between black and the highlights, unlike white type on a black field.
++static bool mavlo_sparse(struct mp_image *img, bool *blackout, bool *titles)
++{
++    int bytes = img->fmt.comps[0].size / 8;
++    int shift = img->fmt.comps[0].size + MPMIN(0, img->fmt.comps[0].pad) - 8;
++    int black = img->params.repr.levels == PL_COLOR_LEVELS_FULL ? 0 : 16;
++    int lit = 0, shadows = 0, highlights = 0;
++    for (int j = 0; j < 16; j++) {
++        for (int i = 0; i < 32; i++) {
++            int x = (32 * i + (13 * j + 7 * i) % 32) * img->w / 1024;
++            int y = (32 * j + (19 * i + 3 * j) % 32) * img->h / 512;
++            const uint8_t *p = img->planes[0] + y * img->stride[0] + x * bytes;
++            int v = (bytes == 1 ? *p : (*(const uint16_t *)p >> shift)) - black;
++            lit += v > 7;
++            highlights += v > 64;
++            shadows += v > 3 && v <= 24;
++        }
++    }
++    *titles = highlights >= 8 && highlights * 2 >= lit;
++    *blackout = lit <= 1 && shadows <= 3;
++    return lit < 113 && shadows < 32;
++}
++
++// In sparse frames the only safe change is to expose text outside the
++// current matte. Open that axis once, never chase individual text lines.
++static bool mavlo_overflow(struct mp_image *img, bool row, int a, int b)
++{
++    int bytes = img->fmt.comps[0].size / 8;
++    int shift = img->fmt.comps[0].size + MPMIN(0, img->fmt.comps[0].pad) - 8;
++    int black = img->params.repr.levels == PL_COLOR_LEVELS_FULL ? 0 : 16;
++    int length = row ? img->w : img->h;
++    int depth = row ? img->h : img->w;
++    ptrdiff_t across = row ? bytes : img->stride[0];
++    ptrdiff_t inward = row ? img->stride[0] : bytes;
++    for (int i = 0; i < a + b; i++) {
++        const uint8_t *line = img->planes[0] + (i < a ? i : depth - 1 - (i - a)) * inward;
++        int hits = 0;
++        for (int k = 0; k < length; k += MPMAX(1, length / 640)) {
++            const uint8_t *p = line + k * across;
++            int v = bytes == 1 ? *p : (*(const uint16_t *)p >> shift);
++            if (v > black + 32 && ++hits >= 2)
++                return true;
++        }
++    }
++    return false;
++}
++
++// Only borrow framing while the picture is virtually black. The next
++// map run must start within this scanned interval and persist long enough
++// to rule out a ramp. Never bridge a missing range or follow a windowbox.
++static bool mavlo_fade_crop(struct MPContext *mpctx, double pts, int lo,
++                            int w, int h, struct mp_rect *result)
++{
++    struct vo_chain *c = mpctx->vo_chain;
++    // A scan starting in black has no previous rectangle. Its first
++    // observation still proves coverage back to that 30 s segment start.
++    if (lo < c->mavlo_crop_count && w == c->mavlo_crop_w && h == c->mavlo_crop_h &&
++        (lo ? c->mavlo_crop_points[lo - 1].crop.x0 >= 0
++            : floor(pts / 30) == floor(c->mavlo_crop_points[0].pts / 30))) {
++        struct mavlo_crop_point point = c->mavlo_crop_points[lo];
++        double end = lo + 1 < c->mavlo_crop_count
++            ? c->mavlo_crop_points[lo + 1].pts : c->mavlo_crop_end;
++        if (point.pts - pts <= 12 && end - point.pts >= 0.5 &&
++            point.crop.x0 >= 0 && (!point.crop.x0 || !point.crop.y0)) {
++            *result = point.crop;
++            return true;
++        }
++    }
++
++    // An uncached seek can supply a short-lived, two-keyframe prediction.
++    const char *hint = mpctx->opts->mavlo_fade_hint;
++    int width, height, x, y;
++    double start;
++    if (!hint || sscanf(hint, "%lf,%d,%d,%d,%d", &start, &width, &height, &x, &y) != 5 ||
++        !isfinite(start) || pts < start || pts > start + 1.5 ||
++        width != w || height != h || x < 0 || y < 0 || (x && y) ||
++        x > w / 4 || y > h / 4)
++        return false;
++    *result = (struct mp_rect){x, y, w - x, h - y};
++    return true;
++}
++
++static struct mp_rect mavlo_frame_crop(struct MPContext *mpctx)
++{
++    struct vo_chain *chain = mpctx->vo_chain;
++    struct mp_image *image = mpctx->next_frames[0];
++    int w = image->w, h = image->h;
++    if (chain->mavlo_live_w != w || chain->mavlo_live_h != h) {
++        chain->mavlo_fade_resolved = chain->mavlo_needs_preview = false;
++        chain->mavlo_live_w = w;
++        chain->mavlo_live_h = h;
++        chain->mavlo_live_crop = (struct mp_rect){0, 0, w, h};
++        chain->mavlo_prior_crop = chain->mavlo_live_crop;
++        chain->mavlo_box_since = chain->mavlo_last_pts = MP_NOPTS_VALUE;
++    }
++
++    load_mavlo_crop_map(chain, mpctx->opts->mavlo_crop_map);
++    double pts = image->pts * mpctx->play_dir;
++    int lo = 0, hi = chain->mavlo_crop_count;
++    if (w == chain->mavlo_crop_w && h == chain->mavlo_crop_h &&
++        image->pts != MP_NOPTS_VALUE && pts <= chain->mavlo_crop_end + 0.0005) {
++        while (lo < hi) {
++            int middle = lo + (hi - lo) / 2;
++            if (chain->mavlo_crop_points[middle].pts <= pts + 0.0005)
++                lo = middle + 1;
++            else
++                hi = middle;
++        }
++    }
++    struct mp_rect old = chain->mavlo_live_crop, next = old;
++    if (lo && chain->mavlo_crop_points[lo - 1].crop.x0 >= 0) {
++        next = chain->mavlo_crop_points[lo - 1].crop;
++    } else if (mavlo_crop_valid(image->mavlo_crop_measurement, w, h)) {
++        next = image->mavlo_crop_measurement;
++    }
++
++    if (mpctx->opts->mavlo_verify_crop && mavlo_readable(image)) {
++        struct mp_image *ahead = mpctx->num_next_frames > 1 ? mpctx->next_frames[1] : NULL;
++        if (ahead && (ahead->w != w || ahead->h != h || !mavlo_readable(ahead)))
++            ahead = NULL;
++        if (pts != MP_NOPTS_VALUE && pts == chain->mavlo_last_pts)
++            return old;
++        struct mp_rect prev = chain->mavlo_prior_crop;
++        int l = old.x0, r = w - old.x1, t = old.y0, b = h - old.y1;
++        bool blackout, titles;
++        chain->mavlo_needs_preview = false;
++        if (mavlo_sparse(image, &blackout, &titles)) {
++            // Black between bright, sparse cards belongs to the same
++            // sequence. Do not borrow a later shot until real picture returns.
++            if (titles)
++                chain->mavlo_fade_resolved = true;
++            if (blackout && !chain->mavlo_fade_resolved && pts >= 0 &&
++                mpctx->play_dir > 0) {
++                struct mp_rect predicted;
++                if (mavlo_fade_crop(mpctx, pts, lo, w, h, &predicted)) {
++                    chain->mavlo_fade_resolved = true;
++                    if (!mavlo_overflow(image, false, predicted.x0, w - predicted.x1) &&
++                        !mavlo_overflow(image, true, predicted.y0, h - predicted.y1)) {
++                        l = predicted.x0;
++                        r = w - predicted.x1;
++                        t = predicted.y0;
++                        b = h - predicted.y1;
++                    }
++                } else {
++                    chain->mavlo_needs_preview = true;
++                }
++            }
++            chain->mavlo_box_since = MP_NOPTS_VALUE;
++            if (mavlo_overflow(image, false, l, r))
++                l = r = 0;
++            if (mavlo_overflow(image, true, t, b))
++                t = b = 0;
++        } else {
++            chain->mavlo_fade_resolved = false;
++            mavlo_resolve_axis(image, ahead, false, prev.x0, w - prev.x1,
++                               old.x0, w - old.x1, next.x0, w - next.x1, &l, &r);
++            mavlo_resolve_axis(image, ahead, true, prev.y0, h - prev.y1,
++                               old.y0, h - old.y1, next.y0, h - next.y1, &t, &b);
++            // A bright rectangle within a dark scene needs sustained evidence
++            // on all sides. Single-axis cuts and ramps never wait for this.
++            struct mp_rect box = {l, t, w - r, h - b};
++            if (l && r && t && b && !mp_rect_equals(&box, &old)) {
++                if (!mp_rect_equals(&box, &chain->mavlo_pending_box) ||
++                    chain->mavlo_box_since == MP_NOPTS_VALUE) {
++                    chain->mavlo_pending_box = box;
++                    chain->mavlo_box_since = pts;
++                }
++                if (pts - chain->mavlo_box_since < 3) {
++                    l = MPMIN(l, old.x0);
++                    r = MPMIN(r, w - old.x1);
++                    t = MPMIN(t, old.y0);
++                    b = MPMIN(b, h - old.y1);
++                }
++            } else {
++                chain->mavlo_box_since = MP_NOPTS_VALUE;
++            }
++        }
++        chain->mavlo_prior_crop = old;
++        chain->mavlo_last_pts = pts;
++        chain->mavlo_live_crop = (struct mp_rect){l, t, w - r, h - b};
++        return chain->mavlo_live_crop;
++    }
++
++    if (!mavlo_same_edges(old.x0, w - old.x1, next.x0, w - next.x1) ||
++        !mavlo_same_edges(old.y0, h - old.y1, next.y0, h - next.y1))
++        chain->mavlo_live_crop = next;
++    return chain->mavlo_live_crop;
++}
++
+ static void apply_video_crop(struct MPContext *mpctx, struct vo *vo)
+ {
+     for (int n = 0; n < mpctx->num_next_frames; n++) {
+@@ -1231,12 +1652,22 @@ void write_video(struct MPContext *mpctx)
+         }
+     }
+ 
+-    // Inject vo crop to notify and reconfig if needed
+-    apply_video_crop(mpctx, vo);
++    // Apply framing before this frame can reach the video output.
++    struct mp_image_params *p = &mpctx->next_frames[0]->params;
++    if (opts->mavlo_auto_crop) {
++        struct mp_rect crop = mavlo_frame_crop(mpctx);
++        if (crop.x0 || crop.y0 || crop.x1 < p->w || crop.y1 < p->h || vo_c->mavlo_crop_count)
++            p->crop = crop;
++    } else {
++        apply_video_crop(mpctx, vo);
++    }
+ 
+     // Filter output is different from VO input?
+-    struct mp_image_params *p = &mpctx->next_frames[0]->params;
+-    if (!vo->params || !mp_image_params_static_equal(p, vo->params)) {
++    bool frame_crop = opts->mavlo_auto_crop && (vo->driver->caps & VO_CAP_FRAME_CROP);
++    struct mp_image_params config = *p;
++    if (frame_crop && vo->params)
++        config.crop = vo->params->crop;
++    if (!vo->params || !mp_image_params_static_equal(&config, vo->params)) {
+         // Changing config deletes the current frame; wait until it's finished.
+         if (vo_still_displaying(vo)) {
+             vo_request_wakeup_on_done(vo);
+@@ -1266,6 +1697,8 @@ void write_video(struct MPContext *mpctx)
+     } else {
+         // Update parameters that don't require reconfiguring the VO.
+         mp_mutex_lock(&vo->params_mutex);
++        if (frame_crop)
++            vo->params->crop = p->crop;
+         mp_image_params_update_dynamic(vo->params, p, vo->has_peak_detect_values);
+         mp_mutex_unlock(&vo->params_mutex);
+     }
+diff --git a/video/mp_image.c b/video/mp_image.c
+index a90c1273c..a15c4f1a5 100644
+--- a/video/mp_image.c
++++ b/video/mp_image.c
+@@ -564,6 +564,7 @@ void mp_image_copy_attributes(struct mp_image *dst, struct mp_image *src)
+     dst->params.light = src->params.light;
+     dst->params.chroma_location = src->params.chroma_location;
+     dst->params.crop = src->params.crop;
++    dst->mavlo_crop_measurement = src->mavlo_crop_measurement;
+     dst->nominal_fps = src->nominal_fps;
+     dst->params.primaries_orig = src->params.primaries_orig;
+     dst->params.transfer_orig = src->params.transfer_orig;
+diff --git a/video/mp_image.h b/video/mp_image.h
+index f5c156281..4dd06e81b 100644
+--- a/video/mp_image.h
++++ b/video/mp_image.h
+@@ -97,6 +97,8 @@ typedef struct mp_image {
+     uint8_t *planes[MP_MAX_PLANES];
+     int stride[MP_MAX_PLANES];
+ 
++    struct mp_rect mavlo_crop_measurement;
++
+     int pict_type; // 0->unknown, 1->I, 2->P, 3->B
+     int fields;
+ 
+diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
+index 6122e5142..94c2c61c1 100644
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -3442,7 +3442,11 @@ static void gl_video_interpolate_frame(struct gl_video *p, struct vo_frame *t,
+ 
+         struct mp_image *f = t->frames[i];
+         uint64_t f_id = t->frame_id + i;
+-        if (!mp_image_params_static_equal(&f->params, &p->real_image_params))
++        struct mp_image_params config = f->params;
++        // Resizing resets the interpolation surfaces. Crop does not change
++        // the image format we upload for this output rectangle.
++        config.crop = p->real_image_params.crop;
++        if (!mp_image_params_static_equal(&config, &p->real_image_params))
+             continue;
+ 
+         if (f_id > p->surfaces[p->surface_idx].id) {
+diff --git a/video/out/gpu_next/video.c b/video/out/gpu_next/video.c
+index 6a9238cb0..0cd37e935 100644
+--- a/video/out/gpu_next/video.c
++++ b/video/out/gpu_next/video.c
+@@ -706,7 +706,10 @@ static bool slot_reconfig(struct mppl_video *p, struct hwdec_slot *s,
+                           const struct mp_image_params *par)
+ {
+     if (s->mapper) {
+-        if (mp_image_params_static_equal(par, &s->mapper->src_params)) {
++        struct mp_image_params config = *par;
++        // The mapper imports the whole surface independently of the crop.
++        config.crop = s->mapper->src_params.crop;
++        if (mp_image_params_static_equal(&config, &s->mapper->src_params)) {
+             s->mapper->src_params.repr.dovi = par->repr.dovi;
+             s->mapper->dst_params.repr.dovi = par->repr.dovi;
+             s->mapper->src_params.color.hdr = par->color.hdr;
+diff --git a/video/out/vo.h b/video/out/vo.h
+index 1ad5d69c2..01ddb532f 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -206,6 +206,8 @@ enum {
+     VO_CAP_FRAMEOWNER   = 1 << 5,
+     // VO does handle mp_image_params.vflip
+     VO_CAP_VFLIP        = 1 << 6,
++    // Read crop geometry from the displayed frame without reconfiguring VO.
++    VO_CAP_FRAME_CROP   = 1 << 7,
+ };
+ 
+ enum {
+diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
+index adff8aac7..8882654d3 100644
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -27,6 +27,7 @@
+ #include "sub/osd.h"
+ #include "video/hwdec.h"
+ #include "video/mp_image.h"
++#include "aspect.h"
+ #include "vo.h"
+ #include "gpu/context.h"
+ #include "gpu_next/context.h"
+@@ -40,8 +41,22 @@ struct priv {
+     struct mppl_video *renderer;
+     bool frame_pending;
+     struct mp_image_params target_params;
++    struct mp_image_params geometry;
+ };
+ 
++static void update_geometry(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct mp_rect src = {0}, dst = {0};
++    struct mp_osd_res osd = {0};
++    if (p->geometry.imgfmt) {
++        mp_get_src_dst_rects(vo->log, vo->opts, vo->driver->caps, &p->geometry,
++                             vo->dwidth, vo->dheight, vo->monitor_par,
++                             &src, &dst, &osd);
++    }
++    mppl_video_resize(p->renderer, src, dst, osd);
++}
++
+ static bool set_colorspace_hint(struct priv *p, struct pl_color_space *hint)
+ {
+     struct ra_swapchain *sw = p->ra_ctx->swapchain;
+@@ -70,6 +85,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     struct priv *p = vo->priv;
+     struct ra_swapchain *sw = p->ra_ctx->swapchain;
+ 
++    if (frame->current && !mp_rect_equals(&p->geometry.crop, &frame->current->params.crop)) {
++        p->geometry.crop = frame->current->params.crop;
++        update_geometry(vo);
++    }
++
+     struct pl_color_space display_csp = {0};
+     // TODO: Implement this for all backends
+     if (sw->fns->target_csp)
+@@ -166,15 +186,12 @@ static struct mp_image *get_image_ts(struct vo *vo, int imgfmt, int w, int h,
+ static void resize(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+-    struct mp_rect src, dst;
+-    struct mp_osd_res osd;
+-    vo_get_src_dst_rects(vo, &src, &dst, &osd);
+     if (vo->dwidth && vo->dheight) {
+         gpu_ctx_resize(p->context, vo->dwidth, vo->dheight);
+         vo->want_redraw = true;
+     }
+ 
+-    mppl_video_resize(p->renderer, src, dst, osd);
++    update_geometry(vo);
+ }
+ 
+ static int reconfig(struct vo *vo, struct mp_image_params *params)
+@@ -183,8 +200,10 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
+     if (!p->ra_ctx->fns->reconfig(p->ra_ctx))
+         return -1;
+ 
+-    if (params)
++    if (params) {
++        p->geometry = *params;
+         mppl_video_config(p->renderer, params);
++    }
+     resize(vo);
+     mp_mutex_lock(&vo->params_mutex);
+     vo->target_params = NULL;
+@@ -356,6 +375,7 @@ const struct vo_driver video_out_gpu_next = {
+     .caps = VO_CAP_ROTATE90 |
+             VO_CAP_FILM_GRAIN |
+             VO_CAP_VFLIP |
++            VO_CAP_FRAME_CROP |
+             0x0,
+     .preinit = preinit,
+     .query_format = query_format,
+diff --git a/video/out/vo_libmpv.c b/video/out/vo_libmpv.c
+index 39fae2cfe..d82958afc 100644
+--- a/video/out/vo_libmpv.c
++++ b/video/out/vo_libmpv.c
+@@ -97,6 +97,7 @@ struct mpv_render_context {
+     bool imgfmt_supported[IMGFMT_END - IMGFMT_START];
+     bool need_reconfig;
+     bool need_resize;
++    struct mp_rect display_crop, display_dst;
+     bool need_reset;
+     bool need_update_external;
+     bool paused;
+@@ -361,8 +362,13 @@ int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
+             return err;
+         }
+ 
++        struct vo_frame *display = ctx->next_frame ? ctx->next_frame : ctx->cur_frame;
++        struct mp_image_params geometry = ctx->img_params;
++        if (display && display->current)
++            geometry.crop = display->current->params.crop;
++
+         if (ctx->vo && (ctx->vp_w != vp_w || ctx->vp_h != vp_h ||
+-                        ctx->need_resize))
++                        ctx->need_resize || !mp_rect_equals(&geometry.crop, &ctx->display_crop)))
+         {
+             ctx->vp_w = vp_w;
+             ctx->vp_h = vp_h;
+@@ -372,10 +378,19 @@ int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
+             struct mp_rect src, dst;
+             struct mp_osd_res osd;
+             mp_get_src_dst_rects(ctx->log, ctx->vo_opts, ctx->renderer->driver_caps,
+-                                &ctx->img_params, vp_w, abs(vp_h),
++                                &geometry, vp_w, abs(vp_h),
+                                 1.0, &src, &dst, &osd);
+ 
+             ctx->renderer->fns->resize(ctx->renderer, &src, &dst, &osd);
++            ctx->display_crop = geometry.crop;
++            ctx->display_dst = dst;
++        }
++        int *output = get_mpv_render_param(params, MPV_RENDER_PARAM_MAVLO_RECT, NULL);
++        if (output && ctx->vo) {
++            output[0] = ctx->display_dst.x0;
++            output[1] = ctx->display_dst.y0;
++            output[2] = ctx->display_dst.x1;
++            output[3] = ctx->display_dst.y1;
+         }
+         ctx->need_resize = false;
+     }
+@@ -773,7 +788,7 @@ static int preinit(struct vo *vo)
+ const struct vo_driver video_out_libmpv = {
+     .description = "render API for libmpv",
+     .name = "libmpv",
+-    .caps = VO_CAP_ROTATE90 | VO_CAP_VFLIP,
++    .caps = VO_CAP_ROTATE90 | VO_CAP_VFLIP | VO_CAP_FRAME_CROP,
+     .preinit = preinit,
+     .query_format = query_format,
+     .reconfig = reconfig,

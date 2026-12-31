@@ -14,7 +14,7 @@ bash build.sh
 open Mavlo.app
 ```
 
-`build.sh` clones a [pinned mpv revision](https://github.com/mpv-player/mpv/tree/412645e6e2cec228d6f3360e0e88f1f6bcdeddb1), applies [`hdmi.patch`](hdmi.patch), and compiles `libmpv.2.dylib`. The project’s `Mavlo.app` link points to a per-checkout build in `~/Library/Developer/Mavlo` so File Provider metadata cannot invalidate the bundle signature. The build verifies and statically links Lua 5.2.4 for mpv scripts. Keep LuaJIT out of the hardened app because its generated code can trigger a code-signing termination during playback startup.
+`build.sh` clones a [pinned mpv revision](https://github.com/mpv-player/mpv/tree/412645e6e2cec228d6f3360e0e88f1f6bcdeddb1), applies [`hdmi.patch`](hdmi.patch) and [`scene-crop.patch`](scene-crop.patch), and compiles `libmpv.2.dylib`. The project’s `Mavlo.app` link points to a per-checkout build in `~/Library/Developer/Mavlo` so File Provider metadata cannot invalidate the bundle signature. The build verifies and statically links Lua 5.2.4 for mpv scripts. Keep LuaJIT out of the hardened app because its generated code can trigger a code-signing termination during playback startup.
 
 - **Local unsigned build:** `MAVLO_SIGNING_IDENTITY="-" bash build.sh`
 - **Build standalone `.dmg` (Developer ID + required notarization):**

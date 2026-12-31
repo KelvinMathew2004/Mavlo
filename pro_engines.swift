@@ -3631,8 +3631,8 @@ final class NativeAppleHDREngine: @unchecked Sendable {
 
 struct NativeHDRSurface: NSViewRepresentable {
     let engine: NativeAppleHDREngine
-    var cropInset: Int = 0
-    var cropHeight: Int = 0
+    var cropInsets = VideoInsets.zero
+    var sourceSize = CGSize.zero
     var videoAspect: Double = 16.0 / 9.0
     var fillFrame: Bool = false
     var ambientEnabled: Bool = false
@@ -3640,8 +3640,8 @@ struct NativeHDRSurface: NSViewRepresentable {
     final class LayerHostView: NSView {
         let displayLayer: AVSampleBufferDisplayLayer
         private let clipLayer = CALayer()
-        var cropInset = 0
-        var cropHeight = 0
+        var cropInsets = VideoInsets.zero
+        var sourceSize = CGSize.zero
         var videoAspect = 16.0 / 9.0
         var fillFrame = false
         var ambientEnabled = false
@@ -3668,30 +3668,31 @@ struct NativeHDRSurface: NSViewRepresentable {
             let h = bounds.height
             guard w > 1, h > 1 else { return }
 
-            let hasCrop = cropInset > 0 && cropHeight > cropInset * 2
-            let hFrac: CGFloat = hasCrop ? CGFloat(cropHeight - 2 * cropInset) / CGFloat(cropHeight) : 1.0
+            let visibleW = sourceSize.width - CGFloat(2 * cropInsets.horizontal)
+            let visibleH = sourceSize.height - CGFloat(2 * cropInsets.vertical)
             let activeAspect = max(0.3, CGFloat(videoAspect))
             let winAspect = w / h
 
-            let tw: CGFloat
-            let th: CGFloat
+            let targetRect: CGRect
             if fillFrame {
-                if activeAspect > winAspect { th = h; tw = h * activeAspect }
-                else { tw = w; th = w / activeAspect }
+                let width = activeAspect > winAspect ? h * activeAspect : w
+                let height = width / activeAspect
+                targetRect = CGRect(x: (w - width) / 2, y: (h - height) / 2, width: width, height: height)
             } else {
-                if activeAspect > winAspect { tw = w; th = w / activeAspect }
-                else { th = h; tw = h * activeAspect }
+                targetRect = VideoInsets.pictureRect(in: bounds.size, aspect: videoAspect)
             }
-            let targetRect = CGRect(x: (w - tw) / 2, y: (h - th) / 2, width: tw, height: th)
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer?.backgroundColor = ambientEnabled ? CGColor.clear : CGColor.black
-            if hasCrop {
-                let fullH = th / max(0.2, hFrac)
+            if !cropInsets.isZero, visibleW > 0, visibleH > 0 {
+                let tw = targetRect.width
+                let th = targetRect.height
+                let fullW = tw * sourceSize.width / visibleW
+                let fullH = th * sourceSize.height / visibleH
                 clipLayer.frame = targetRect
                 displayLayer.videoGravity = .resizeAspect
-                displayLayer.frame = CGRect(x: 0, y: (th - fullH) / 2, width: tw, height: fullH)
+                displayLayer.frame = CGRect(x: (tw - fullW) / 2, y: (th - fullH) / 2, width: fullW, height: fullH)
             } else if ambientEnabled && !fillFrame {
                 clipLayer.frame = targetRect
                 displayLayer.videoGravity = .resizeAspect
@@ -3707,8 +3708,8 @@ struct NativeHDRSurface: NSViewRepresentable {
 
     func makeNSView(context: Context) -> LayerHostView {
         let host = LayerHostView(displayLayer: engine.displayLayer)
-        host.cropInset = cropInset
-        host.cropHeight = cropHeight
+        host.cropInsets = cropInsets
+        host.sourceSize = sourceSize
         host.videoAspect = videoAspect
         host.fillFrame = fillFrame
         host.ambientEnabled = ambientEnabled
@@ -3716,8 +3717,8 @@ struct NativeHDRSurface: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: LayerHostView, context: Context) {
-        nsView.cropInset = cropInset
-        nsView.cropHeight = cropHeight
+        nsView.cropInsets = cropInsets
+        nsView.sourceSize = sourceSize
         nsView.videoAspect = videoAspect
         nsView.fillFrame = fillFrame
         nsView.ambientEnabled = ambientEnabled

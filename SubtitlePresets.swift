@@ -65,7 +65,44 @@ enum PiPSubtitleSizing {
     }
 }
 
+struct EmbeddedSubCueStyle: Equatable, Sendable {
+    var alignment: Int? = nil      // ASS \an1..\an9 (2 = standard bottom-center)
+    var normPosition: CGPoint? = nil // Normalized 0..1 video-frame coordinate from \pos / \move
+    var italic: Bool = false
+
+    var hasCustomPosition: Bool {
+        if normPosition != nil { return true }
+        if let a = alignment, a != 2 { return true }
+        return false
+    }
+
+    func placed(mode: String, alwaysBottom: Bool) -> Self {
+        guard alwaysBottom, mode != "speaker" else { return self }
+        return Self(italic: italic)
+    }
+
+    /// Fraction of available vertical travel, measured from the bottom.
+    func pipPosition(percent: Double) -> Double {
+        let position = min(1, max(0, percent / 100))
+        switch alignment {
+        case 7, 8, 9: return 1 - position
+        case 4, 5, 6: return 0.5
+        default: return position
+        }
+    }
+}
+
 enum SubtitlePlacement {
+    static func top(screenHeight: CGFloat, picture: CGRect, height: CGFloat,
+                    percent: Double, inPicture: Bool, hudVisible: Bool = false,
+                    secondaryVisible: Bool = false) -> CGFloat {
+        let inset = inPicture ? max(0, picture.minY) : 0
+        let travel = max(0, (inPicture ? picture.height : screenHeight) - height - 16)
+        let base = inset + 8 + travel * CGFloat(percent / 100)
+        let lowerLimit = max(0, screenHeight - height - (hudVisible ? 126 : 8))
+        return min(lowerLimit, secondaryVisible ? max(base, picture.minY + 88) : base)
+    }
+
     static func bottom(screenHeight: CGFloat, picture: CGRect, height: CGFloat,
                        percent: Double, inPicture: Bool, hudVisible: Bool = false) -> CGFloat {
         let inset = inPicture ? max(0, screenHeight - picture.maxY) : 0

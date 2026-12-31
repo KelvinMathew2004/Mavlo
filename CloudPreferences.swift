@@ -14,7 +14,7 @@ enum CloudPreferences {
         "autoplayNextEpisode", "autoSkipCredits", "autoSkipMovieCredits", "autoPiPOnBackground",
         "keepBlackBars", "disableAmbient", "ambientBrightness", "ambientSpread",
         "audioLanguage", "language", "size", "subPlacementMode", "subPosPercentPicture",
-        "subPosPercentScreen", "subBackdrop", "cleanSDHSubs", "subFontDesign", "subColorPreset",
+        "subPosPercentScreen", "subBackdrop", "subAlwaysBottom", "cleanSDHSubs", "subFontDesign", "subColorPreset",
         "hideSubs", "smartForcedSubs", "autoFetchMissingSubs", "autoTranslateMissingSubs",
         "disableAutoSyncSubs", "remoteStreamQuality"
     ]

@@ -162,7 +162,8 @@ if leaks:
     print("ERROR: Unbundled external library paths remain:", leaks, file=sys.stderr)
     sys.exit(1)
 print("==> Verified: 0 external /opt/homebrew or /usr/local library references remain.")
-write_notices(app, sorted(bundled_origins.items()), mpv_root, Path("hdmi.patch").resolve())
+write_notices(app, sorted(bundled_origins.items()), mpv_root,
+              Path("hdmi.patch"), Path("scene-crop.patch"))
 PY
 
 # 4. Inside-out code signing

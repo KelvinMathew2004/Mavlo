@@ -1312,14 +1312,21 @@ actor Artwork {
     struct SeriesSummary: Codable {
         let counts: [Int: Int]
         let runtimeSeconds: Double?
+        var releasedCounts: [Int: Int]? = nil
     }
 
     func seriesSummary(showID: Int, token: String) async -> SeriesSummary? {
-        struct Season: Decodable { let season_number: Int; let episode_count: Int }
-        struct Show: Decodable { let seasons: [Season]; let episode_run_time: [Int]? }
+        struct Season: Decodable { let season_number: Int; let episode_count: Int; let air_date: String? }
+        struct AiredEpisode: Decodable { let season_number: Int; let episode_number: Int }
+        struct Show: Decodable {
+            let seasons: [Season]
+            let episode_run_time: [Int]?
+            let last_episode_to_air: AiredEpisode?
+        }
         let file = cache.appendingPathComponent("series-summary-\(showID).json")
         let saved = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(SeriesSummary.self, from: $0) }
-        if let saved, let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+        if let saved, saved.releasedCounts != nil,
+           let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
            date.timeIntervalSinceNow > -86400 { return saved }
         let oldFile = cache.appendingPathComponent("series-counts-\(showID).json")
         let oldCounts = (try? Data(contentsOf: oldFile)).flatMap { try? JSONDecoder().decode([Int: Int].self, from: $0) }
@@ -1337,7 +1344,25 @@ actor Artwork {
         }
         guard !counts.isEmpty else { return fallback }
         let runtime = show.episode_run_time?.first { $0 > 0 }.map { Double($0) * 60 }
-        let result = SeriesSummary(counts: counts, runtimeSeconds: runtime)
+        var released: [Int: Int]? = [:]
+        if let last = show.last_episode_to_air {
+            if last.season_number > 0 {
+                released = EpisodeSelection.releasedCounts(counts, throughSeason: last.season_number, episode: last.episode_number)
+            } else {
+                // A special can be the latest broadcast. Find the latest regular episode separately.
+                let today = String(Date.now.ISO8601Format().prefix(10))
+                if let season = show.seasons.filter({
+                    $0.season_number > 0 && $0.episode_count > 0 && ($0.air_date.map { $0 <= today } ?? false)
+                }).map(\.season_number).max() {
+                    let episodes = await seasonEpisodes(showID: showID, season: season, token: key)
+                    let aired = episodes.values.filter { $0.air_date.map { $0 <= today } ?? false }
+                    released = aired.map(\.episode_number).max().map {
+                        EpisodeSelection.releasedCounts(counts, throughSeason: season, episode: $0)
+                    } ?? fallback?.releasedCounts
+                }
+            }
+        }
+        let result = SeriesSummary(counts: counts, runtimeSeconds: runtime, releasedCounts: released)
         try? JSONEncoder().encode(result).write(to: file, options: .atomic)
         return result
     }

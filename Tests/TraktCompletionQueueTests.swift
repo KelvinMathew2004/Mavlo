@@ -24,6 +24,19 @@ struct TraktCompletionQueueTests {
         let history = movie.historyBody["movies"] as? [[String: Any]]
         precondition(history?.first?["watched_at"] as? String == "2023-11-14T22:13:20Z")
         precondition(JSONSerialization.isValidJSONObject(episode.historyBody))
+        func play(_ timestamp: String) -> [String: Any] {
+            ["movie": ["ids": ["tmdb": 42]], "watched_at": timestamp]
+        }
+        precondition(!movie.matchesViewing(play("2023-11-14T20:57:00.000Z")))
+        precondition(movie.matchesViewing(play("2023-11-14T22:13:00.000Z")))
+        precondition(movie.matchesViewing(play("2023-11-14T22:13:20Z")))
+        precondition(!movie.matchesViewing(play("2023-11-14T22:15:00Z")))
+        precondition(!movie.matchesViewing(play("invalid")))
+        queue.submitted(movie.id, history: true, at: now)
+        queue.deferVerification(movie.id, now: now)
+        queue = try JSONDecoder().decode(TraktCompletionQueue.self, from: JSONEncoder().encode(queue))
+        precondition(queue.items.first?.historySubmitted == true)
+        precondition(queue.items.first?.verifyAfter == now.addingTimeInterval(45))
         queue.acknowledge(movie.id)
         precondition(queue.pending(for: "default").isEmpty)
         queue.remove(profile: "other", mediaKey: "b")

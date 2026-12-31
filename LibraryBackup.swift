@@ -72,7 +72,7 @@ struct LibraryBackup: Codable {
         "enableCinemaUpscaling", "enableIVTC", "blackoutOtherScreens", "enableSkipSegments",
         "autoSkipIntro", "autoplayNextEpisode", "autoSkipCredits", "autoSkipMovieCredits", "autoPiPOnBackground",
         "autoFetchMissingSubs", "autoTranslateMissingSubs", "keepBlackBars", "disableAmbient", "disableAutoSyncSubs",
-        "enableSpatialAudio", "enableDACIntegerMode", "enableLoudnessNorm", "subBackdrop",
+        "enableSpatialAudio", "enableDACIntegerMode", "enableLoudnessNorm", "subBackdrop", "subAlwaysBottom",
         "cleanSDHSubs", "hideSubs", "smartForcedSubs", "keepPlaybackControlsVisible",
         "winterSnowEnabled", "rateOpenLetterboxd", "rateOpenIMDb"
     ]

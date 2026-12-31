@@ -27,6 +27,12 @@ enum TraktPlaybackPolicy {
         return starts.contains { validCreditsStart($0, duration: duration) && time >= $0 }
     }
 
+    // A short rewind within the credits belongs to the same completed viewing.
+    static func resumesAfterCredits(time: Double, duration: Double, boundary: Double) -> Bool {
+        duration.isFinite && duration >= 30 && time >= 0 &&
+            time < min(boundary, duration * 0.95) - min(30, duration * 0.05)
+    }
+
     static func validCreditsStart(_ start: Double, duration: Double) -> Bool {
         start.isFinite && start >= duration * 0.65 && start < duration
     }
@@ -75,10 +81,10 @@ struct TraktLiveRetry {
 
     mutating func reset() { self = Self() }
 
-    mutating func failed(_ media: String, generation request: UUID, now: Date = Date()) {
+    mutating func failed(_ media: String, generation request: UUID, retryAfter: TimeInterval = 0, now: Date = Date()) {
         guard generation == request else { return }
         key = media
-        due = now.addingTimeInterval(delay)
+        due = now.addingTimeInterval(max(delay, retryAfter))
         delay = min(60, delay * 2)
     }
 

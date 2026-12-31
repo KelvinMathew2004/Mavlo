@@ -3772,16 +3772,20 @@ final class WatchStatsStore {
         }
     }
 
-    func recordCompletion(filmKey: String) {
+    func recordCompletion(filmKey: String, rewatch: Bool = false) {
         guard activeProfileID != "guest" else { return }
         let short = String(filmKey.prefix(8))
-        guard !short.isEmpty, !blob.completedShortKeys.contains(short) else {
-            flush()
-            return
-        }
-        blob.completedShortKeys.append(short)
-        if blob.completedShortKeys.count > 1000 {
-            blob.completedShortKeys.removeFirst(blob.completedShortKeys.count - 1000)
+        guard !short.isEmpty else { return }
+        if blob.completedShortKeys.contains(short) {
+            guard rewatch else {
+                flush()
+                return
+            }
+        } else {
+            blob.completedShortKeys.append(short)
+            if blob.completedShortKeys.count > 1000 {
+                blob.completedShortKeys.removeFirst(blob.completedShortKeys.count - 1000)
+            }
         }
         let yearKey = String(Calendar.current.component(.year, from: Date()))
         blob.yearlyCompleted[yearKey, default: 0] += 1

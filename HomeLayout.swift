@@ -74,28 +74,31 @@ struct HomeInterests {
     private var directors = [String: Double]()
     private var relatedMovies = [Int: Double]()
     private var relatedShows = [Int: Double]()
+    private var movieCollections = [Int: Double]()
 
     // Count a series or a movie with multiple editions once.
-    mutating func record(genres names: [String], director: String?, related: [Int],
+    mutating func record(genres names: [String], director: String?, related: [Int], collectionID: Int? = nil,
                          isShow: Bool, rating: Int, ageDays: Double) {
         let preference = rating == 0 ? 1 : Double(rating - 5) / 2
         let weight = preference * (1 + max(0, 1 - ageDays / 30))
         for name in names { genres[name, default: 0] += weight }
         if let director { directors[director, default: 0] += weight }
+        if !isShow, let collectionID { movieCollections[collectionID, default: 0] += weight }
         for id in related {
             if isShow { relatedShows[id, default: 0] += weight }
             else { relatedMovies[id, default: 0] += weight }
         }
     }
 
-    func score(genres names: [String], director: String?, id: Int?, isShow: Bool,
+    func score(genres names: [String], director: String?, id: Int?, collectionID: Int? = nil, isShow: Bool,
                watchlisted: Bool, votes: Double, ageDays: Double) -> Double {
         func affinity(_ weight: Double) -> Double { weight / (abs(weight) + 2) }
         let genre = names.reduce(0.0) { $0 + affinity(genres[$1] ?? 0) } / Double(max(1, names.count))
         let creator = director.flatMap { directors[$0] } ?? 0
         let related = id.flatMap { isShow ? relatedShows[$0] : relatedMovies[$0] } ?? 0
+        let franchise = isShow ? 0 : collectionID.flatMap { movieCollections[$0] } ?? 0
         return (watchlisted ? 14 : 0) + genre * 10 + affinity(creator) * 9
-            + affinity(related) * 12 + votes + max(0, 6 - ageDays * 0.4)
+            + affinity(related) * 12 + affinity(franchise) * 18 + votes + max(0, 6 - ageDays * 0.4)
     }
 }
 

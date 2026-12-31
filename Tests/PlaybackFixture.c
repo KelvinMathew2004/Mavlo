@@ -1,5 +1,7 @@
+#include <stdbool.h>
 /* Exercise the exact libmpv built for Mavlo without requiring a display or AVR. */
 #include <mpv/client.h>
+#include <mpv/render.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,7 +79,282 @@ static void load(mpv_handle *player, const char *path) {
     check(0, "file loaded event");
 }
 
+static void test_scene_crop(const char *path, const char *map)
+{
+    mpv_handle *player = mpv_create();
+    check(player != NULL, "mpv allocation");
+    ok(mpv_set_option_string(player, "config", "no"), "disable config");
+    ok(mpv_set_option_string(player, "vo", "null"), "null video output");
+    ok(mpv_set_option_string(player, "audio", "no"), "disable audio");
+    ok(mpv_set_option_string(player, "pause", "yes"), "pause");
+    ok(mpv_set_option_string(player, "keep-open", "yes"), "keep file open");
+    ok(mpv_set_option_string(player, "mavlo-auto-crop", "yes"), "enable scene crop");
+    if (map) {
+        ok(mpv_set_option_string(player, "mavlo-crop-map", map), "load scene crop map");
+    } else {
+        ok(mpv_set_option_string(player, "vf",
+            "@mavlo-letterbox:lavfi=[cropdetect@mavlo=limit=0.094:round=2:skip=0:reset=1]"),
+            "enable per-frame crop detection");
+    }
+    ok(mpv_initialize(player), "init");
+    load(player, path);
+
+    const double starts[] = {0, 1, 2, 0, 1, 0.958};
+    const int widths[] = {480, 640, 640, 480, 640, 480};
+    const int heights[] = {360, 272, 360, 360, 272, 360};
+    for (int i = 0; i < 6; i++) {
+        char time[32];
+        snprintf(time, sizeof(time), "%.3f", starts[i]);
+        command(player, (const char *[]){"seek", time, "absolute+exact", NULL});
+        wait_until(player, "time-pos", starts[i], 0.004);
+        wait_until(player, "video-out-params/crop-w", widths[i], 0.01);
+        wait_until(player, "video-out-params/crop-h", heights[i], 0.01);
+    }
+    command(player, (const char *[]){"frame-step", NULL});
+    wait_until(player, "time-pos", 1, 0.004);
+    wait_until(player, "video-out-params/crop-w", 640, 0.01);
+    wait_until(player, "video-out-params/crop-h", 272, 0.01);
+    if (map) {
+        // Ignore noisy edges during playback, but honor the exact crop on seek.
+        for (int i = 1; i <= 9; i++) {
+            command(player, (const char *[]){"frame-step", NULL});
+            wait_until(player, "time-pos", 1 + i / 24.0, 0.004);
+            wait_until(player, "video-out-params/crop-h", 272, 0.01);
+        }
+        command(player, (const char *[]){"seek", "1.25", "absolute+exact", NULL});
+        wait_until(player, "time-pos", 1.25, 0.004);
+        wait_until(player, "video-out-params/crop-h", 274, 0.01);
+        printf("PASS: thick matte edge noise suppressed during playback and reset on seek\n");
+    }
+    printf("PASS: %s crop changes on the first frame after a cut or seek\n", map ? "cached" : "live");
+    mpv_terminate_destroy(player);
+}
+
+static void verify_ramp_frame(mpv_handle *player, mpv_render_context *render,
+                              mpv_render_param *target, const unsigned char *pixels, int frame)
+{
+    double deadline = now() + 5;
+    double pts = frame / 25.0;
+    while (now() < deadline) {
+        if (mpv_render_context_update(render) & MPV_RENDER_UPDATE_FRAME) {
+            mpv_render_frame_info info;
+            ok(mpv_render_context_get_info(render, (mpv_render_param){MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info}),
+               "read next frame flags");
+            ok(mpv_render_context_render(render, target), "render crop ramp frame");
+            if ((info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
+                !(info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT)) &&
+                fabs(number(player, "time-pos") - pts) < 0.001)
+                break;
+        }
+        usleep(2000);
+    }
+    check(now() < deadline, "rendered expected crop ramp timestamp");
+    int x = frame < 12 ? 16 - 2 * (frame > 3 ? frame - 3 : 0) : 0;
+    int y = frame >= 12 ? 112 - 8 * (frame > 15 ? frame - 15 : 0) : 0;
+    if (frame == 11) x = 1;
+    if (frame == 31) y = 1;
+    if (frame >= 34) {
+        y = frame < 44 ? 12 + frame - 34 : 18 - (frame - 44);
+        if (y > 18) y = 18;
+        if (y < 12) y = 12;
+    }
+    if (y < 0) y = 0;
+    int width = 640 - 2 * x;
+    int height = 360 - 2 * y;
+    wait_until(player, "video-out-params/crop-w", width, 0.01);
+    wait_until(player, "video-out-params/crop-h", height, 0.01);
+    // A square target distinguishes the actual fitted crop from a coded
+    // frame with baked-in bars. The scaler can round by a pixel or two.
+    int expectedTop = (640 - (int)(640.0 * height / width)) / 2;
+    if (frame == 51) expectedTop += 60 - y; // Dark picture remains inside the crop.
+    int left = 0, top = 0;
+    while (left < 320 && pixels[(320 * 640 + left) * 4] < 100) left++;
+    while (top < 320 && pixels[(top * 640 + 320) * 4] < 100) top++;
+    if (left > 2 || abs(top - expectedTop) > 2) {
+        fprintf(stderr, "frame %d margins expected (0,%d), got (%d,%d)\n",
+                frame, expectedTop, left, top);
+        exit(1);
+    }
+}
+
+static void test_crop_ramp(const char *path, const char *map)
+{
+    mpv_handle *player = mpv_create();
+    check(player != NULL, "mpv allocation");
+    ok(mpv_set_option_string(player, "config", "no"), "disable config");
+    ok(mpv_set_option_string(player, "vo", "libmpv"), "embedded video output");
+    ok(mpv_set_option_string(player, "audio", "no"), "disable audio");
+    ok(mpv_set_option_string(player, "pause", "yes"), "pause");
+    ok(mpv_set_option_string(player, "keep-open", "yes"), "keep file open");
+    ok(mpv_set_option_string(player, "osd-level", "0"), "hide OSD");
+    ok(mpv_set_option_string(player, "mavlo-auto-crop", "yes"), "enable scene crop");
+    ok(mpv_set_option_string(player, "mavlo-verify-crop", "yes"), "verify displayed edges");
+    if (map) {
+        ok(mpv_set_option_string(player, "mavlo-crop-map", map), "load crop ramp map");
+    } else {
+        ok(mpv_set_option_string(player, "vf",
+            "@mavlo-letterbox:lavfi=[cropdetect@mavlo=limit=0.094:round=2:skip=0:reset=1]"),
+            "enable per-frame crop detection");
+    }
+    ok(mpv_initialize(player), "init");
+    ok(mpv_request_log_messages(player, "info"), "track video output configuration");
+    mpv_render_context *render;
+    ok(mpv_render_context_create(&render, player, (mpv_render_param[]){
+        {MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_API_TYPE_SW}, {0}
+    }), "create offscreen renderer");
+    int size[] = {640, 640};
+    size_t stride = 640 * 4;
+    unsigned char *pixels = aligned_alloc(64, stride * 640);
+    check(pixels != NULL, "allocate framebuffer");
+    mpv_render_param target[] = {
+        {MPV_RENDER_PARAM_SW_SIZE, size}, {MPV_RENDER_PARAM_SW_FORMAT, "rgb0"},
+        {MPV_RENDER_PARAM_SW_STRIDE, &stride}, {MPV_RENDER_PARAM_SW_POINTER, pixels}, {0}
+    };
+    load(player, path);
+    for (int frame = 0; frame < 56; frame++) {
+        if (frame > 0) command(player, (const char *[]){"frame-step", NULL});
+        verify_ramp_frame(player, render, target, pixels, frame);
+    }
+    command(player, (const char *[]){"seek", "1.48", "absolute+exact", NULL});
+    verify_ramp_frame(player, render, target, pixels, 37);
+    command(player, (const char *[]){"seek", "0.80", "absolute+exact", NULL});
+    verify_ramp_frame(player, render, target, pixels, 20);
+    command(player, (const char *[]){"seek", "0.44", "absolute+exact", NULL});
+    verify_ramp_frame(player, render, target, pixels, 11);
+
+    int reconfigs = 0;
+    for (mpv_event *event = mpv_wait_event(player, 0); event->event_id != MPV_EVENT_NONE;
+         event = mpv_wait_event(player, 0)) {
+        if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
+            mpv_event_log_message *message = event->data;
+            if (strncmp(message->text, "VO: [libmpv]", 12) == 0) reconfigs++;
+        }
+    }
+    if (reconfigs != 1) {
+        fprintf(stderr, "expected one embedded video output configuration, got %d\n", reconfigs);
+        exit(1);
+    }
+    free(pixels);
+    mpv_render_context_free(render);
+    mpv_terminate_destroy(player);
+    printf("PASS: %s framing on every rendered ramp frame, hard cut, and seek\n", map ? "cached" : "live");
+}
+
+static void test_dark_fade(const char *path, bool cached, bool curtain)
+{
+    mpv_handle *player = mpv_create();
+    check(player != NULL, "allocate fade player");
+    ok(mpv_set_option_string(player, "config", "no"), "disable config");
+    ok(mpv_set_option_string(player, "vo", "null"), "headless video");
+    ok(mpv_set_option_string(player, "pause", "yes"), "pause");
+    ok(mpv_set_option_string(player, "mavlo-auto-crop", "yes"), "auto crop");
+    ok(mpv_set_option_string(player, "mavlo-verify-crop", "yes"), "verify edges");
+    if (cached)
+        ok(mpv_set_option_string(player, "mavlo-crop-map",
+            curtain ? "640,360,1;0,0,21,0,21;0.1,0,0,0,0" : "640,360,1;0,50,130,50,130;0.25,50,40,50,40;0.5,50,0,50,0"), "stale map");
+    else
+        ok(mpv_set_option_string(player, "vf",
+            "@mavlo-letterbox:lavfi=[cropdetect@mavlo=limit=0.094:round=2:skip=0:reset=1]"), "live");
+    ok(mpv_initialize(player), "init");
+    load(player, path);
+    for (int i = 0; i < 25; i++) {
+        if (i == 24)
+            command(player, (const char *[]){"seek", "0.76", "absolute+exact", NULL});
+        else if (i)
+            command(player, (const char *[]){"frame-step", NULL});
+        wait_until(player, "time-pos", i == 24 ? 0.76 : i / 25.0, 0.004);
+        wait_until(player, "video-out-params/crop-w", curtain ? 640 : 540, 0.01);
+        wait_until(player, "video-out-params/crop-h", curtain ? 318 : 360, 0.01);
+    }
+    mpv_terminate_destroy(player);
+    printf("PASS: %s %s keeps its matte during playback and on seek\n", curtain ? "curtain" : "dark fade",
+           cached ? "cached" : "live");
+}
+
+static void test_credits(const char *path, bool cached)
+{
+    mpv_handle *player = mpv_create();
+    check(player != NULL, "allocate credits player");
+    ok(mpv_set_option_string(player, "untimed", "yes"), "step credits without real-time delay");
+    ok(mpv_set_option_string(player, "config", "no"), "disable config");
+    ok(mpv_set_option_string(player, "vo", "null"), "headless video");
+    ok(mpv_set_option_string(player, "pause", "yes"), "pause");
+    ok(mpv_set_option_string(player, "mavlo-auto-crop", "yes"), "auto crop");
+    ok(mpv_set_option_string(player, "mavlo-verify-crop", "yes"), "verify credits");
+    if (cached)
+        ok(mpv_set_option_string(player, "mavlo-crop-map",
+            "640,360,140;0,0,46,0,46;1,100,80,100,80;5,90,0,90,0"), "misleading text boundaries");
+    ok(mpv_initialize(player), "init");
+    load(player, path);
+    for (int i = 0; i < 132; i++) {
+        if (i) command(player, (const char *[]){"frame-step", NULL});
+        wait_until(player, "time-pos", i, 0.004);
+        wait_until(player, "video-out-params/crop-w", i == 130 ? 480 : 640, 0.01);
+        wait_until(player, "video-out-params/crop-h", i < 6 || i == 128 || i == 131 ? 268 : 360, 0.01);
+    }
+    command(player, (const char *[]){"seek", "3", "absolute+exact", NULL});
+    wait_until(player, "time-pos", 3, 0.004);
+    wait_until(player, "video-out-params/crop-w", 640, 0.01);
+    wait_until(player, "video-out-params/crop-h", 360, 0.01);
+    mpv_terminate_destroy(player);
+    printf("PASS: %s confined cards, rolling credits, cold seek and post-credit cuts\n", cached ? "cached" : "live");
+}
+
+static void test_fade_preview(const char *path, int mode)
+{
+    mpv_handle *p = mpv_create();
+    check(p != NULL, "fade preview player");
+    ok(mpv_set_option_string(p, "config", "no"), "disable config");
+    ok(mpv_set_option_string(p, "vo", "null"), "headless video");
+    ok(mpv_set_option_string(p, "pause", "yes"), "pause");
+    ok(mpv_set_option_string(p, "mavlo-auto-crop", "yes"), "auto crop");
+    ok(mpv_set_option_string(p, "mavlo-verify-crop", "yes"), "verify");
+    const char *maps[] = {"640,360,2;0,0,20,0,20;1,50,0,50,0",
+                          "640,360,2;1,50,0,50,0",
+                          "640,360,2;0,0,20,0,20;0.25,-1,-1,-1,-1;1,50,0,50,0"};
+    if (mode < 3) {
+        ok(mpv_set_option_string(p, "mavlo-crop-map", maps[mode]), "fade map");
+    } else {
+        ok(mpv_set_option_string(p, "mavlo-fade-hint", "0.25,640,360,50,0"), "keyframe hint");
+    }
+    ok(mpv_initialize(p), "init");
+    load(p, path);
+    for (int i = 0; i < 30; i++) {
+        if (i) command(p, (const char *[]){"frame-step", NULL});
+        wait_until(p, "time-pos", i / 20.0, 0.004);
+        bool changed = i >= (mode == 2 ? 20 : 5);
+        wait_until(p, "video-out-params/crop-w", changed ? 540 : 640, 0.01);
+        wait_until(p, "video-out-params/crop-h", changed ? 360 : 320, 0.01);
+    }
+    mpv_terminate_destroy(p);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--fade-preview")) {
+        for (int mode = 0; mode < 4; mode++) test_fade_preview(argv[2], mode);
+        puts("PASS: fade predicts incoming shot during black from map or keyframes, respects map gaps");
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--credits")) {
+        test_credits(argv[2], false);
+        test_credits(argv[2], true);
+        return 0;
+    }
+    if (argc == 3 && (!strcmp(argv[1], "--dark-fade") || !strcmp(argv[1], "--curtain"))) {
+        test_dark_fade(argv[2], false, !strcmp(argv[1], "--curtain"));
+        test_dark_fade(argv[2], true, !strcmp(argv[1], "--curtain"));
+        return 0;
+    }
+    if (argc == 4 && strcmp(argv[1], "--crop-ramp") == 0) {
+        test_crop_ramp(argv[2], NULL);
+        test_crop_ramp(argv[2], argv[3]);
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--scene-crop") == 0) {
+        test_scene_crop(argv[2], NULL);
+        test_scene_crop(argv[2], "640,360,2.958;0,80,0,80,0;1,0,44,0,44;1.041,0,43,0,43;1.5,0,44,0,44;2,0,0,0,0");
+        return 0;
+    }
     check(argc == 7 || argc == 10, "Six generated paths and optionally DV profiles 5, 7, and 8 required");
     mpv_handle *player = mpv_create();
     check(player != NULL, "create player");

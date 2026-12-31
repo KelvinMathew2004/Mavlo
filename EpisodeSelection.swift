@@ -1,6 +1,126 @@
 import Foundation
 
+struct SeriesRewatch: Codable {
+    struct Episode: Hashable, Comparable {
+        let season: Int
+        let number: Int
+
+        var key: String { "S\(season)E\(number)" }
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            (lhs.season, lhs.number) < (rhs.season, rhs.number)
+        }
+    }
+
+    let id: UUID
+    let season: Int?
+    private var positions: [String: Double] = [:]
+    private var cursorSeason: Int?
+    private var cursorEpisode: Int?
+    private var resumeEpisode: String?
+    private(set) var updatedAt: TimeInterval
+
+    init(season: Int? = nil, now: TimeInterval) {
+        id = UUID()
+        self.season = season
+        updatedAt = now
+    }
+
+    private var cursor: Episode? {
+        guard let cursorSeason, let cursorEpisode else { return nil }
+        return Episode(season: cursorSeason, number: cursorEpisode)
+    }
+
+    func inScope(season: Int, number: Int) -> Bool {
+        number > 0 && (self.season == nil || self.season == season)
+    }
+
+    func scoped(_ available: [Episode]) -> [Episode] {
+        let ordered = Set(available).sorted().filter { inScope(season: $0.season, number: $0.number) }
+        guard season == nil, ordered.contains(where: { $0.season > 0 }) else { return ordered }
+        return ordered.filter { $0.season > 0 }
+    }
+
+    func progress(for episode: Episode) -> Double {
+        positions[episode.key] ?? 0
+    }
+
+    func percent(for available: [Episode]) -> Double {
+        let episodes = scoped(available)
+        return episodes.reduce(0) { $0 + progress(for: $1) } / Double(max(1, episodes.count))
+    }
+
+    func isComplete(for available: [Episode]) -> Bool {
+        next(available: available) == nil
+    }
+
+    func next(available: [Episode], excluding current: Episode? = nil) -> Episode? {
+        let unfinished = scoped(available).filter { $0 != current && progress(for: $0) < 100 }
+        if let resume = unfinished.first(where: { $0.key == resumeEpisode }) { return resume }
+        guard let cursor else { return unfinished.first }
+        // A cleared or restarted episode remains the target until completed or removed.
+        if unfinished.contains(cursor) { return cursor }
+        return unfinished.first { $0 > cursor } ?? unfinished.first
+    }
+
+    mutating func advanceCursor(to season: Int, number: Int, available: [Episode], at date: TimeInterval) {
+        let target = Episode(season: season, number: number)
+        let episodes = scoped(available)
+        guard episodes.contains(target), progress(for: target) < 100,
+              cursor.map({ $0 < target }) ?? true else { return }
+        for episode in episodes where episode < target {
+            positions[episode.key] = 100
+            if resumeEpisode == episode.key { resumeEpisode = nil }
+        }
+        cursorSeason = season
+        cursorEpisode = number
+        updatedAt = date
+    }
+
+    @discardableResult
+    mutating func record(_ percent: Double, for episode: Episode, at date: TimeInterval) -> Bool {
+        let previous = progress(for: episode)
+        guard inScope(season: episode.season, number: episode.number), previous < 100,
+              percent == 100 || EpisodeSelection.hasPausedResume(percent) || percent == 0,
+              previous != percent else { return false }
+        positions[episode.key] = percent > 0 ? percent : nil
+        if EpisodeSelection.hasPausedResume(percent) {
+            resumeEpisode = episode.key
+        } else if resumeEpisode == episode.key {
+            resumeEpisode = nil
+        }
+        updatedAt = date
+        return true
+    }
+
+    static func preferenceKey(profileID: String) -> String { "seriesRewatchesV2." + profileID }
+    static func legacyPreferenceKey(profileID: String) -> String { "seriesRewatches." + profileID }
+
+    static func load(profileID: String, from defaults: UserDefaults) -> [String: Self] {
+        guard profileID != "guest" else { return [:] }
+        let key = preferenceKey(profileID: profileID)
+        let legacyKey = legacyPreferenceKey(profileID: profileID)
+        let decoder = JSONDecoder()
+        if let data = defaults.data(forKey: key) {
+            return (try? decoder.decode([String: Self].self, from: data)) ?? [:]
+        }
+        // V1's frozen episode list can be ignored when decoding its progress.
+        guard let legacy = defaults.data(forKey: legacyKey),
+              let saved = try? decoder.decode([String: Self].self, from: legacy),
+              let data = try? JSONEncoder().encode(saved) else { return [:] }
+        defaults.set(data, forKey: key)
+        defaults.removeObject(forKey: legacyKey)
+        return saved
+    }
+}
+
 enum EpisodeSelection {
+    static func hasPausedResume(_ percent: Double) -> Bool { percent > 0 && percent < 95 }
+
+    static func commitsRewatch(time: Double, percent: Double) -> Bool {
+        time >= 30 || percent >= 2
+    }
+
     struct Item {
         let season: Int
         let number: Int
@@ -19,9 +139,9 @@ enum EpisodeSelection {
             .max { ($0.updated, $0.season, $0.number) < ($1.updated, $1.season, $1.number) }
         let latestFinish = [localFinish, lastCompleted].compactMap { $0 }
             .max { ($0.updated, $0.season, $0.number) < ($1.updated, $1.season, $1.number) }
-        let resume = order.filter { !items[$0].watched && items[$0].progress > 0 && items[$0].progress < 95 }
+        let resume = order.filter { hasPausedResume(items[$0].progress) }
             .max { items[$0].updated < items[$1].updated }
-        if let resume, latestFinish == nil || items[resume].updated > (latestFinish?.updated ?? 0) {
+        if let resume, latestFinish == nil || items[resume].updated >= (latestFinish?.updated ?? 0) {
             return (resume, nil)
         }
         let unwatched = order.filter { !items[$0].watched }
@@ -44,22 +164,35 @@ enum EpisodeSelection {
 
     static func skippedEpisodeLabel(from next: (season: Int, number: Int),
                                     to selected: (season: Int, number: Int),
-                                    seasonCounts: [Int: Int]) -> String? {
-        guard next.season > 0, next.number > 0, selected.season > 0, selected.number > 0,
-              (next.season, next.number) < (selected.season, selected.number) else { return nil }
-        let start = "S\(next.season) E\(next.number)"
-        let end: (season: Int, number: Int)
-        if selected.number > 1 {
-            end = (selected.season, selected.number - 1)
-        } else {
-            let previous = selected.season - 1
-            guard let count = seasonCounts[previous], count > 0 else {
-                return "Skips from \(start) to before S\(selected.season) E\(selected.number)"
+                                    seasonCounts: [Int: Int],
+                                    rewatching: Bool = false,
+                                    watched: (Int, Int) -> Bool = { _, _ in false }) -> String? {
+        guard !rewatching, next.season > 0, next.number > 0, selected.season > 0, selected.number > 0,
+              (next.season, next.number) < (selected.season, selected.number),
+              !watched(next.season, next.number), !watched(selected.season, selected.number) else { return nil }
+        var ranges: [String] = []
+        for season in next.season...selected.season {
+            let first = season == next.season ? next.number : 1
+            let last = season == selected.season ? selected.number - 1 : seasonCounts[season] ?? first
+            guard last >= first else { continue }
+            var start: Int?
+            for number in first...last {
+                if !watched(season, number), start == nil { start = number }
+                if let lower = start, watched(season, number) || number == last {
+                    let upper = watched(season, number) ? number - 1 : number
+                    ranges.append(lower == upper ? "S\(season) E\(lower)" : "S\(season) E\(lower)–S\(season) E\(upper)")
+                    start = nil
+                }
             }
-            end = (previous, count)
         }
-        if (next.season, next.number) == (end.season, end.number) { return "Skips \(start)" }
-        return "Skips \(start)–S\(end.season) E\(end.number)"
+        return ranges.isEmpty ? nil : "Skips " + ranges.joined(separator: ", ")
+    }
+
+    static func releasedCounts(_ counts: [Int: Int], throughSeason season: Int, episode: Int) -> [Int: Int] {
+        guard season > 0, episode > 0 else { return [:] }
+        var released = counts.filter { $0.key > 0 && $0.key < season && $0.value > 0 }
+        released[season] = min(counts[season] ?? episode, episode)
+        return released
     }
 
     static func seriesPercent(_ counts: [Int: Int], items: [Item], history: (Int, Int) -> Double) -> Double {

@@ -179,13 +179,46 @@ static NSString *const kMetalShadersSource =
  "    return half4(half3(c), half(1.0));\n"
  "}\n"
  "\n"
+ "static inline float3 ambientColor(float2 rel, float dist, texture2d<half> blurNear,\n"
+ "                                 texture2d<half> blurFar, sampler linearSamp,\n"
+ "                                 constant AmbientUniforms &u) {\n"
+ "    float2 m = rel;\n"
+ "    if (m.x < 0.0) m.x = -m.x * 0.55;\n"
+ "    else if (m.x > 1.0) m.x = 1.0 - (m.x - 1.0) * 0.55;\n"
+ "    if (m.y < 0.0) m.y = -m.y * 0.55;\n"
+ "    else if (m.y > 1.0) m.y = 1.0 - (m.y - 1.0) * 0.55;\n"
+ "    m = clamp(m, float2(0.015), float2(0.985));\n"
+ "    float3 nearCol = float3(blurNear.sample(linearSamp, m).rgb);\n"
+ "    float3 farCol  = float3(blurFar.sample(linearSamp,  m).rgb);\n"
+ "    float blend = clamp(dist * 1.15 + 0.25 * u.spread, 0.0, 1.0);\n"
+ "    float3 glow = mix(nearCol, farCol, blend);\n"
+ "    float luma = dot(glow, float3(0.2126, 0.7152, 0.0722));\n"
+ "    glow = mix(float3(luma), glow, 1.16);\n"
+ "    float reach = max(0.22, u.spread * 0.92);\n"
+ "    float fade = exp(-pow(max(dist / reach, 0.0001), 1.55) * 1.50);\n"
+ "    float hdrScale = (u.isHDR > 0.5) ? 0.65 : 1.0;\n"
+ "    float3 col = max(glow, float3(0.0)) * u.brightness * hdrScale * fade;\n"
+ "    return col;\n"
+ "}\n"
  "fragment half4 fragPiPCompose(VertexOut in [[stage_in]],\n"
  "                              texture2d<half> videoTex [[texture(0)]],\n"
  "                              texture2d<half> subTex [[texture(1)]],\n"
+ "                              texture2d<half> blurNear [[texture(2)]],\n"
+ "                              texture2d<half> blurFar [[texture(3)]],\n"
  "                              sampler linearSamp [[sampler(0)]],\n"
  "                              constant AmbientUniforms &u [[buffer(0)]]) {\n"
- "    float2 uv = u.rect.xy + clamp(in.uv, float2(0.0), float2(1.0)) * u.rect.zw;\n"
- "    float3 c = toneMapHDRToSRGB(float3(videoTex.sample(linearSamp, uv).rgb), u.isHDR);\n"
+ "    // Fit the active image inside the fixed AVKit buffer as the movie changes shape.\n"
+ "    float2 rel = (in.uv - 0.5) / u.step + 0.5;\n"
+ "    float3 c = float3(0.0);\n"
+ "    if (all(rel >= 0.0) && all(rel <= 1.0)) {\n"
+ "        float2 uv = u.rect.xy + rel * u.rect.zw;\n"
+ "        c = toneMapHDRToSRGB(float3(videoTex.sample(linearSamp, uv).rgb), u.isHDR);\n"
+ "    } else if (u.brightness > 0.0) {\n"
+ "        float2 pad = max(0.5 * (1.0 - u.step), float2(0.0001));\n"
+ "        float2 outside = abs(rel - clamp(rel, 0.0, 1.0)) * u.step / pad;\n"
+ "        float3 glow = ambientColor(rel, max(outside.x, outside.y), blurNear, blurFar, linearSamp, u);\n"
+ "        c = toneMapHDRToSRGB(glow, u.isHDR);\n"
+ "    }\n"
  "    half4 sub = subTex.sample(linearSamp, in.uv);\n"
  "    float a = clamp(float(sub.a), 0.0, 1.0);\n"
  "    float3 outRGB = c * (1.0 - a) + float3(sub.rgb);\n"
@@ -248,22 +281,7 @@ static NSString *const kMetalShadersSource =
  "    if (in.uv.y < rectMin.y && topPad > 0.0005) dy = (rectMin.y - in.uv.y) / topPad;\n"
  "    else if (in.uv.y > rectMax.y && bottomPad > 0.0005) dy = (in.uv.y - rectMax.y) / bottomPad;\n"
  "    float dist = max(dx, dy);\n"
- "    float2 m = rel;\n"
- "    if (m.x < 0.0) m.x = -m.x * 0.55;\n"
- "    else if (m.x > 1.0) m.x = 1.0 - (m.x - 1.0) * 0.55;\n"
- "    if (m.y < 0.0) m.y = -m.y * 0.55;\n"
- "    else if (m.y > 1.0) m.y = 1.0 - (m.y - 1.0) * 0.55;\n"
- "    m = clamp(m, float2(0.015), float2(0.985));\n"
- "    float3 nearCol = float3(blurNear.sample(linearSamp, m).rgb);\n"
- "    float3 farCol  = float3(blurFar.sample(linearSamp,  m).rgb);\n"
- "    float blend = clamp(dist * 1.15 + 0.25 * u.spread, 0.0, 1.0);\n"
- "    float3 glow = mix(nearCol, farCol, blend);\n"
- "    float luma = dot(glow, float3(0.2126, 0.7152, 0.0722));\n"
- "    glow = mix(float3(luma), glow, 1.16);\n"
- "    float reach = max(0.22, u.spread * 0.92);\n"
- "    float fade = exp(-pow(max(dist / reach, 0.0001), 1.55) * 1.50);\n"
- "    float hdrScale = (u.isHDR > 0.5) ? 0.65 : 1.0;\n"
- "    float3 col = max(glow, float3(0.0)) * u.brightness * hdrScale * fade;\n"
+ "    float3 col = ambientColor(rel, dist, blurNear, blurFar, linearSamp, u);\n"
  "    float noise = fract(sin(dot(in.uv * u.screenSize, float2(12.9898, 78.233))) * 43758.5453) - 0.5;\n"
  "    col = max(col + noise / 512.0, float3(0.0));\n"
  "    if (u.isHDR < 0.5) col = min(col, float3(1.0));\n"
@@ -301,6 +319,7 @@ static NSString *const kMetalShadersSource =
     int displayLinkTickCount;
     int pipW;
     int pipH;
+    double pipSessionAspect;
     os_unfair_lock pipLock;
     void (^pipFrameHandler)(CVPixelBufferRef pixelBuffer);
     NSString *pipSubText;
@@ -308,7 +327,8 @@ static NSString *const kMetalShadersSource =
     BOOL pipSubBackdrop;
     NSString *pipSubFontDesign;
     double pipSubFontScale;
-    BOOL pipSubDirty;
+    double pipSubPosition;
+    double pipSubPictureAspect;
     BOOL pipSubHasContent;
     NSData *pipSubBitmapData;
     int pipSubBitmapW;
@@ -973,10 +993,15 @@ static NSString *const kMetalShadersSource =
 #pragma mark - Native Apple AVPictureInPictureController GPU Frame Feed
 
 - (void)setPiPFrameHandler:(nullable void (^)(CVPixelBufferRef pixelBuffer))handler {
+    // AVKit can pin the image to one corner if the sample dimensions change
+    // during PiP. Pick a new canvas only when starting a new session.
+    double aspect = handler ? [self videoAspect] : 0;
     os_unfair_lock_lock(&pipLock);
+    pipSessionAspect = aspect > 0.2 ? aspect : 16.0 / 9.0;
     pipFrameHandler = [handler copy];
     os_unfair_lock_unlock(&pipLock);
     if (handler) {
+        atomic_store(&forceRedraw, true);
         [self scheduleRender];
     }
 }
@@ -992,13 +1017,15 @@ static NSString *const kMetalShadersSource =
         BOOL italic = NO;
         BOOL backdrop = NO;
         NSString *design = nil;
-        double fontScale = 0;
+        double fontScale = 0, position = 0, pictureAspect = 0;
         os_unfair_lock_lock(&strongSelf->pipLock);
         text = strongSelf->pipSubText;
         italic = strongSelf->pipSubItalic;
         backdrop = strongSelf->pipSubBackdrop;
         design = strongSelf->pipSubFontDesign;
         fontScale = strongSelf->pipSubFontScale;
+        position = strongSelf->pipSubPosition;
+        pictureAspect = strongSelf->pipSubPictureAspect;
         os_unfair_lock_unlock(&strongSelf->pipLock);
 
         NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -1010,7 +1037,10 @@ static NSString *const kMetalShadersSource =
             strongSelf->pipSubUploadDirty = YES;
             BOOL active = (strongSelf->pipFrameHandler != nil);
             os_unfair_lock_unlock(&strongSelf->pipLock);
-            if (active) [strongSelf scheduleRender];
+            if (active) {
+                atomic_store(&strongSelf->forceRedraw, true);
+                [strongSelf scheduleRender];
+            }
             return;
         }
 
@@ -1064,7 +1094,10 @@ static NSString *const kMetalShadersSource =
                                               options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
         CGFloat textW = ceil(bounds.size.width);
         CGFloat textH = ceil(bounds.size.height);
-        CGFloat bottomPad = fmax(22.0, (CGFloat)targetH * 0.055);
+        CGFloat areaH = pictureAspect > 0 ? fmin(targetH, targetW / pictureAspect) : targetH;
+        CGFloat margin = backdrop ? 12 : 8;
+        CGFloat travel = fmax(0, areaH - textH - 2 * margin);
+        CGFloat bottomPad = (targetH - areaH) * 0.5 + margin + travel * position;
         NSRect drawRect = NSMakeRect(((CGFloat)targetW - textW) * 0.5, (CGFloat)targetH - textH - bottomPad, textW, textH);
 
         if (backdrop) {
@@ -1085,26 +1118,32 @@ static NSString *const kMetalShadersSource =
         strongSelf->pipSubUploadDirty = YES;
         BOOL active = (strongSelf->pipFrameHandler != nil);
         os_unfair_lock_unlock(&strongSelf->pipLock);
-        if (active) [strongSelf scheduleRender];
+        if (active) {
+            atomic_store(&strongSelf->forceRedraw, true);
+            [strongSelf scheduleRender];
+        }
     };
     if ([NSThread isMainThread]) { work(); }
     else { dispatch_async(dispatch_get_main_queue(), work); }
 }
 
-- (void)setPiPSubtitleText:(NSString *)text italic:(BOOL)italic backdrop:(BOOL)backdrop fontDesign:(NSString *)fontDesign fontScale:(double)fontScale {
+- (void)setPiPSubtitleText:(NSString *)text italic:(BOOL)italic backdrop:(BOOL)backdrop fontDesign:(NSString *)fontDesign
+                 fontScale:(double)fontScale position:(double)position pictureAspect:(double)pictureAspect {
     NSString *copyText = [text ?: @"" copy];
     NSString *copyDesign = [fontDesign ?: @"sans" copy];
     int curW = 0, curH = 0;
     BOOL changed = NO;
     os_unfair_lock_lock(&pipLock);
-    changed = ![pipSubText isEqualToString:copyText] || pipSubItalic != italic || pipSubBackdrop != backdrop || ![pipSubFontDesign isEqualToString:copyDesign] || fabs(pipSubFontScale - fontScale) > 0.000001;
+    changed = ![pipSubText isEqualToString:copyText] || pipSubItalic != italic || pipSubBackdrop != backdrop || ![pipSubFontDesign isEqualToString:copyDesign]
+        || fabs(pipSubFontScale - fontScale) > 0.000001 || pipSubPosition != position || pipSubPictureAspect != pictureAspect;
     if (changed) {
         pipSubText = copyText;
         pipSubItalic = italic;
         pipSubBackdrop = backdrop;
         pipSubFontDesign = copyDesign;
         pipSubFontScale = fontScale;
-        pipSubDirty = YES;
+        pipSubPosition = position;
+        pipSubPictureAspect = pictureAspect;
     }
     curW = pipW;
     curH = pipH;
@@ -1166,7 +1205,6 @@ static NSString *const kMetalShadersSource =
     os_unfair_lock_lock(&pipLock);
     pipW = targetW;
     pipH = targetH;
-    pipSubDirty = YES;
     os_unfair_lock_unlock(&pipLock);
     [self renderPiPSubtitleBitmapOnMainQueueForWidth:targetW height:targetH];
     return YES;
@@ -1658,49 +1696,29 @@ enableBitstream:(BOOL)enableBitstream
     return 0.0;
 }
 
-- (void)computeActiveVideoRectForWidth:(int)width height:(int)height outRect:(float[4])outRect {
-    double osdW = 0.0, osdH = 0.0;
-    double ml = 0.0, mr = 0.0, mt = 0.0, mb = 0.0;
-    if (player &&
-        mpv_get_property(player, "osd-dimensions/w", MPV_FORMAT_DOUBLE, &osdW) >= 0 &&
-        mpv_get_property(player, "osd-dimensions/h", MPV_FORMAT_DOUBLE, &osdH) >= 0 &&
-        osdW > 0.0 && osdH > 0.0 &&
-        mpv_get_property(player, "osd-dimensions/ml", MPV_FORMAT_DOUBLE, &ml) >= 0 &&
-        mpv_get_property(player, "osd-dimensions/mr", MPV_FORMAT_DOUBLE, &mr) >= 0 &&
-        mpv_get_property(player, "osd-dimensions/mt", MPV_FORMAT_DOUBLE, &mt) >= 0 &&
-        mpv_get_property(player, "osd-dimensions/mb", MPV_FORMAT_DOUBLE, &mb) >= 0) {
-        double activeW = osdW - ml - mr;
-        double activeH = osdH - mt - mb;
-        if (activeW > 16.0 && activeH > 16.0) {
-            double trimX = (ml > 1.0 || mr > 1.0) ? 2.5 : 0.0;
-            double trimY = (mt > 1.0 || mb > 1.0) ? 2.5 : 0.0;
-            double x = fmax(0.0, (ml + trimX) / osdW);
-            double y = fmax(0.0, (mt + trimY) / osdH);
-            double r = fmin(1.0, (osdW - mr - trimX) / osdW);
-            double b = fmin(1.0, (osdH - mb - trimY) / osdH);
-            if (r > x + 0.05 && b > y + 0.05) {
-                outRect[0] = (float)x;
-                outRect[1] = (float)y;
-                outRect[2] = (float)(r - x);
-                outRect[3] = (float)(b - y);
-                return;
-            }
-        }
-    }
+- (double)videoCanvasAspect {
+    int autoCrop = 0;
+    if (!player || mpv_get_property(player, "options/mavlo-auto-crop", MPV_FORMAT_FLAG, &autoCrop) < 0 ||
+        !autoCrop) return [self videoAspect];
 
-    double va = [self videoAspect];
-    double wa = (double)width / (double)height;
-    float padX = 0.0f, padY = 0.0f;
-    if (va > 0.2) {
-        if (va > wa * 1.004) padY = (float)fmin(0.45, fmax(0.0, (1.0 - (wa / va)) * 0.5));
-        else if (wa > va * 1.004) padX = (float)fmin(0.45, fmax(0.0, (1.0 - (va / wa)) * 0.5));
-    }
-    float trimX = (padX > 0.001f) ? (2.5f / (float)width) : 0.0f;
-    float trimY = (padY > 0.001f) ? (2.5f / (float)height) : 0.0f;
-    outRect[0] = padX + trimX;
-    outRect[1] = padY + trimY;
-    outRect[2] = fmaxf(0.05f, 1.0f - 2.0f * (padX + trimX));
-    outRect[3] = fmaxf(0.05f, 1.0f - 2.0f * (padY + trimY));
+    double w = 0, h = 0, par = 1;
+    int64_t rotation = 0;
+    if (mpv_get_property(player, "video-out-params/w", MPV_FORMAT_DOUBLE, &w) < 0 ||
+        mpv_get_property(player, "video-out-params/h", MPV_FORMAT_DOUBLE, &h) < 0 ||
+        w <= 0 || h <= 0) return [self videoAspect];
+    mpv_get_property(player, "video-out-params/par", MPV_FORMAT_DOUBLE, &par);
+    mpv_get_property(player, "video-out-params/rotate", MPV_FORMAT_INT64, &rotation);
+    double aspect = w * (par > 0 ? par : 1) / h;
+    return rotation % 180 == 90 ? 1 / aspect : aspect;
+}
+
+static CGSize fitPiPPicture(double pictureAspect, double canvasAspect) {
+    double ratio = pictureAspect > 0.2 ? pictureAspect / canvasAspect : 1;
+    return CGSizeMake(fmin(1, ratio), fmin(1, 1 / ratio));
+}
+
+- (double)piPPictureHeightFractionForAspect:(double)aspect {
+    return fitPiPPicture([self videoAspect], aspect).height;
 }
 
 - (void)renderNextFrameWithCompletion:(void (^)(void))completion {
@@ -1750,6 +1768,7 @@ enableBitstream:(BOOL)enableBitstream
     [enc setFragmentTexture:t0 atIndex:0];
     if (t1) [enc setFragmentTexture:t1 atIndex:1];
     if (t2) [enc setFragmentTexture:t2 atIndex:2];
+    if (pipeline == pipePiPCompose) [enc setFragmentTexture:blurB1 ?: t0 atIndex:3];
     if (uniforms) [enc setFragmentBytes:uniforms length:sizeof(AmbientUniforms) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
@@ -1823,10 +1842,12 @@ enableBitstream:(BOOL)enableBitstream
     }
 
     int flip = 0;
+    int displayed[4] = {0};
     mpv_opengl_fbo target = {.fbo = (int)ioFBO[slot], .w = renderW, .h = renderH, .internal_format = GL_RGBA16F};
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_OPENGL_FBO, &target},
         {MPV_RENDER_PARAM_FLIP_Y, &flip},
+        {MPV_RENDER_PARAM_MAVLO_RECT, displayed},
         {0}
     };
     mpv_render_context_render(renderer, params);
@@ -1838,6 +1859,7 @@ enableBitstream:(BOOL)enableBitstream
     void (^activePiPHandler)(CVPixelBufferRef) = nil;
     os_unfair_lock_lock(&pipLock);
     activePiPHandler = pipFrameHandler;
+    double canvasAspect = pipSessionAspect;
     os_unfair_lock_unlock(&pipLock);
 
     CAMetalLayer *layer = [self metalLayer];
@@ -1870,19 +1892,39 @@ enableBitstream:(BOOL)enableBitstream
         }
 
         float activeRect[4] = {0.0f, 0.0f, 1.0f, 1.0f};
-        [self computeActiveVideoRectForWidth:width height:height outRect:activeRect];
+        // Use the same render call for pixels and geometry. Synchronous player
+        // queries before report_swap can stall until mpv times out on a cut.
+        if (displayed[2] > displayed[0] && displayed[3] > displayed[1]) {
+            float trimX = !activePiPHandler && displayed[0] > 1 ? 2.5f : 0;
+            float trimY = !activePiPHandler && displayed[1] > 1 ? 2.5f : 0;
+            activeRect[0] = (displayed[0] + trimX) / renderW;
+            activeRect[1] = (displayed[1] + trimY) / renderH;
+            activeRect[2] = (displayed[2] - displayed[0] - 2 * trimX) / renderW;
+            activeRect[3] = (displayed[3] - displayed[1] - 2 * trimY) / renderH;
+        }
         BOOL hasMargins = (activeRect[0] > 0.002f ||
                            activeRect[1] > 0.002f ||
                            (1.0f - (activeRect[0] + activeRect[2])) > 0.002f ||
                            (1.0f - (activeRect[1] + activeRect[3])) > 0.002f);
 
-        BOOL useAmbient = ambientEnabled && ambientReady && hasMargins &&
+        BOOL pipReady = activePiPHandler && pipePiPCompose && [self ensurePiPBuffersForAspect:canvasAspect];
+        CGSize picture = CGSizeMake(1, 1);
+        if (pipReady) {
+            // Use the just-rendered geometry, even when the source window has no drawable.
+            double aspect = activeRect[2] > 0 && activeRect[3] > 0
+                ? (activeRect[2] * renderW) / (activeRect[3] * renderH) : canvasAspect;
+            picture = fitPiPPicture(aspect, (double)pipW / pipH);
+        }
+        BOOL pipMargins = pipReady && (picture.width < 0.9999 || picture.height < 0.9999);
+        BOOL useAmbient = ambientEnabled && (activePiPHandler ? pipMargins : (ambientReady && hasMargins)) &&
                           pipeExtract && pipeBlur && pipeCompose &&
                           blurA1 && blurA2 && blurB1 && blurB2;
 
         // Cropping can expose the bars well after playback starts. Count only
         // drawable glow frames, preserving progress across seeks and IMAX cuts.
         if (!useAmbient) {
+            ambientHistoryValid = NO;
+            lastAmbientUpdateTime = 0.0;
             ambientFadeLastTime = 0.0;
         } else if (ambientFadeProgress < 1.0f) {
             double now = CACurrentMediaTime();
@@ -1906,8 +1948,7 @@ enableBitstream:(BOOL)enableBitstream
         u.dynamicGain = dynamicSceneGain;
         u.shadowToeLift = shadowToeLift;
 
-        if (drawable) {
-        if (!useAmbient) {
+        if (drawable && (!useAmbient || activePiPHandler)) {
             [self encodePassWithCommandBuffer:cmdBuf
                                        target:drawable.texture
                                      pipeline:pipePassthrough
@@ -1915,13 +1956,14 @@ enableBitstream:(BOOL)enableBitstream
                                          tex1:nil
                                          tex2:nil
                                      uniforms:&u];
-        } else {
+        }
+        if (useAmbient) {
             [self encodePassWithCommandBuffer:cmdBuf target:blurA1 pipeline:pipeExtract tex0:sourceTex tex1:nil tex2:nil uniforms:&u];
 
             id<MTLTexture> blurSeed = blurA1;
             if (pipeTemporalBlend && ambientHistA && ambientHistB) {
                 double ambNow = CACurrentMediaTime();
-                if (!ambientHistoryValid) {
+                if (!ambientHistoryValid || ambNow - lastAmbientUpdateTime > 1.0) {
                     u.temporalAlpha = 1.0f;
                 } else {
                     double dt = fmax(0.001, fmin(0.25, ambNow - lastAmbientUpdateTime));
@@ -1958,14 +2000,10 @@ enableBitstream:(BOOL)enableBitstream
                 [self encodePassWithCommandBuffer:cmdBuf target:blurB1 pipeline:pipeBlur tex0:blurB2 tex1:nil tex2:nil uniforms:&u];
             }
 
-            [self encodePassWithCommandBuffer:cmdBuf
-                                       target:drawable.texture
-                                     pipeline:pipeCompose
-                                         tex0:sourceTex
-                                         tex1:blurA1
-                                         tex2:blurB1
-                                     uniforms:&u];
-        }
+            if (drawable && !activePiPHandler) {
+                [self encodePassWithCommandBuffer:cmdBuf target:drawable.texture pipeline:pipeCompose
+                                            tex0:sourceTex tex1:blurA1 tex2:blurB1 uniforms:&u];
+            }
         }
 
         // Capture downscaled active-picture BGRA8 snapshots at ~25 Hz (0.038 s) so CoreML LR-ASD
@@ -2061,7 +2099,11 @@ enableBitstream:(BOOL)enableBitstream
             }];
         }
 
-        if (activePiPHandler && pipePiPCompose && [self ensurePiPBuffersForAspect:[self videoAspect]]) {
+        if (pipReady) {
+            AmbientUniforms pipUniforms = u;
+            pipUniforms.step[0] = picture.width;
+            pipUniforms.step[1] = picture.height;
+            pipUniforms.brightness = useAmbient ? ambientBrightness : 0;
             [self updatePiPSubtitleTextureIfNeeded];
             CVPixelBufferRef pb = NULL;
             if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pipPool, &pb) == kCVReturnSuccess && pb) {
@@ -2080,8 +2122,8 @@ enableBitstream:(BOOL)enableBitstream
                                                  pipeline:pipePiPCompose
                                                      tex0:sourceTex
                                                      tex1:subTex
-                                                     tex2:nil
-                                                 uniforms:&u];
+                                                     tex2:blurA1 ?: sourceTex
+                                                 uniforms:&pipUniforms];
                         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
                             CFRelease(cvTex);
                             if (cb.status == MTLCommandBufferStatusCompleted) activePiPHandler(pb);

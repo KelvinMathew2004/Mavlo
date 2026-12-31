@@ -116,10 +116,14 @@ enableBitstream:(BOOL)enableBitstream
 - (void)renderNextFrameWithCompletion:(void (^)(void))completion;
 
 /// Streams cropped zero-copy GPU CVPixelBuffer frames for Apple's native AVPictureInPictureController.
+- (double)videoAspect;
+- (double)videoCanvasAspect;
+- (double)piPPictureHeightFractionForAspect:(double)aspect NS_SWIFT_NAME(piPPictureHeightFraction(forAspect:));
 - (void)setPiPFrameHandler:(nullable void (^)(CVPixelBufferRef pixelBuffer))handler;
 
 /// Updates crisp CoreText subtitles composited onto native PiP frames (empty string clears).
-- (void)setPiPSubtitleText:(NSString *)text italic:(BOOL)italic backdrop:(BOOL)backdrop fontDesign:(NSString *)fontDesign fontScale:(double)fontScale;
+- (void)setPiPSubtitleText:(NSString *)text italic:(BOOL)italic backdrop:(BOOL)backdrop fontDesign:(NSString *)fontDesign
+                 fontScale:(double)fontScale position:(double)position pictureAspect:(double)pictureAspect;
 
 /// Tears down the Metal/IOSurface bridge, render context, and mpv handle cleanly.
 - (void)shutdown;

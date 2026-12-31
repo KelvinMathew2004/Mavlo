@@ -8,9 +8,11 @@ if [ ! -d "$source_dir" ]; then
     git clone --filter=blob:none https://github.com/mpv-player/mpv.git "$source_dir"
     git -C "$source_dir" checkout 412645e6e2cec228d6f3360e0e88f1f6bcdeddb1
 fi
-if ! git -C "$source_dir" apply --reverse --check "$PWD/hdmi.patch" 2>/dev/null; then
-    git -C "$source_dir" apply "$PWD/hdmi.patch"
-fi
+for patch in hdmi.patch scene-crop.patch; do
+    if ! git -C "$source_dir" apply --reverse --check "$PWD/$patch" 2>/dev/null; then
+        git -C "$source_dir" apply "$PWD/$patch"
+    fi
+done
 export CLANG_MODULE_CACHE_PATH="$TMPDIR/MavloModules"
 bash tools/build-lua.sh "$PWD/.build"
 lua_options=(-Dlua=lua5.2 "-Dpkg_config_path=$PWD/.build")

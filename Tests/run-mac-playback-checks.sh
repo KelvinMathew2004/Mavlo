@@ -13,6 +13,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$work/modules}"
 
+swiftc ArtworkImageCache.swift Tests/ArtworkImageCacheTests.swift -o "$work/artwork"
+"$work/artwork"
 bash Tests/run-media-quality-checks.sh
 bash Tests/run-audio-sync-checks.sh
 for unit in Letterbox PlaybackDiagnostics TheaterSetup AccessibilityValues PlaybackGestures PlaybackShortcuts; do

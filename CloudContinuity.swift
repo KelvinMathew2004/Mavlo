@@ -10,6 +10,7 @@ struct CloudFilmRecord: Codable, Equatable, Sendable {
     var updatedAt: TimeInterval
     var revision: String? = nil
     var ancestry: [String]? = nil
+    var watchedAt: TimeInterval? = nil
 
     var identity: String {
         if let revision { return revision }
@@ -22,11 +23,13 @@ struct CloudFilmRecord: Codable, Equatable, Sendable {
     var isValid: Bool {
         progress.isFinite && (0...100).contains(progress) && (0...10).contains(rating)
             && audioDelay.isFinite && subDelay.isFinite && updatedAt.isFinite
+            && (watchedAt.map { $0.isFinite && $0 >= 0 } ?? true)
     }
 
     func sameState(as other: Self) -> Bool {
         abs(progress - other.progress) < 0.01 && watched == other.watched && rating == other.rating
             && abs(audioDelay - other.audioDelay) < 0.001 && abs(subDelay - other.subDelay) < 0.001
+            && (watchedAt == nil || other.watchedAt == nil || watchedAt == other.watchedAt)
     }
 
     func succeeding(_ previous: [Self], at date: Date = .now) -> Self {

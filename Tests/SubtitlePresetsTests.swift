@@ -12,6 +12,23 @@ struct SubtitlePresetsTests {
         precondition(bottom(50, picture: false) == bottom(50, picture: true))
         precondition(bottom(100, picture: false) == 492 && bottom(100, picture: true) == 422)
         precondition(bottom(0, picture: true, hud: true) == 126)
+        for picture in [false, true] {
+            for percent in [0.0, 5, 25, 50, 100] {
+                precondition(SubtitlePlacement.top(screenHeight: 540, picture: letterbox, height: 40,
+                                                    percent: percent, inPicture: picture) == bottom(percent, picture: picture))
+            }
+        }
+        let top = EmbeddedSubCueStyle(alignment: 8, italic: true)
+        precondition(top.pipPosition(percent: 5) == 0.95)
+        for mode in ["picture", "screen"] {
+            precondition(top.placed(mode: mode, alwaysBottom: false) == top)
+            let forced = top.placed(mode: mode, alwaysBottom: true)
+            precondition(!forced.hasCustomPosition && forced.italic && forced.pipPosition(percent: 5) == 0.05)
+        }
+        precondition(top.placed(mode: "speaker", alwaysBottom: true) == top)
+        precondition(SubtitlePlacement.top(screenHeight: 540, picture: letterbox, height: 40,
+                                           percent: 0, inPicture: false, secondaryVisible: true) == 158)
+        precondition(LibraryBackup.accepts(.flag(true), for: "subAlwaysBottom"))
         let suite = "MavloSubtitleTests." + UUID().uuidString
         let prefs = UserDefaults(suiteName: suite)!
         defer { prefs.removePersistentDomain(forName: suite) }
