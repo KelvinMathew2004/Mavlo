@@ -47,7 +47,12 @@ if version_parts(sys.argv[1]) <= version_parts(sys.argv[2]):
     sys.exit("Release version must exceed the latest GitHub release.")
 PY
     test -s "$source" || { echo "Missing corresponding source bundle: $source" >&2; exit 1; }
-    if [ "$(tar -xOf "$source" "./Mavlo-$version.tar.gz" | gzip -dc | git get-tar-commit-id)" != "$commit" ]; then
+    if ! archived_commit=$(tar -xOf "$source" "./Mavlo-$version.tar.gz" | gzip -dc | {
+        result=0
+        git get-tar-commit-id || result=$?
+        cat >/dev/null
+        exit "$result"
+    }) || [ "$archived_commit" != "$commit" ]; then
         echo "The source bundle does not contain a git archive of $commit." >&2
         exit 1
     fi
